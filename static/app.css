@@ -138,6 +138,10 @@ button.sample-tile:active { transform: scale(0.96); }
 .lot { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; padding: 6px 0; border-top: 1px solid var(--line); }
 .split { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 16px; align-items: start; }
 .choices { display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow: auto; }
+.analysis-plates { display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow: auto; }
+.analysis-plates .choice { grid-template-columns: 18px 1fr; }
+.check { display: inline-flex; align-items: center; gap: 6px; margin-right: 12px; }
+.analysis-plot { width: min(100%, 980px); height: auto; background: white; border: 1px solid var(--line); border-radius: 10px; }
 .choice { display: grid; grid-template-columns: 18px 1fr 88px; gap: 6px; align-items: center; color: var(--ink); font-size: 14px; }
 .choice input[type="text"], .choice input[type="number"] { min-height: 32px; }
 .plate-tray { background: var(--tray); border-radius: 18px; padding: 14px; }

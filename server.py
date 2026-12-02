@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import csv
+import io
 import json
 import mimetypes
 import re
@@ -896,25 +898,48 @@ def save_plate(connection, workflow_id, body, run_id=None):
     return {"id": run_id, "solutions": calc.working_solutions(wells, extra)}
 
 
-def analyze_workflow(connection, workflow_id, body):
+def _cq_points(item, title):
+    raw = item.get("content_base64") or ""
+    if raw:
+        try:
+            blob = base64.b64decode(raw)
+        except Exception as exc:
+            raise ValueError(f"{title} 的结果文件没有读全") from exc
+        if len(blob) > 8_000_000:
+            raise ValueError("结果文件太大")
+        parsed = calc.parse_cq_file(item.get("filename") or "cq.csv", blob)
+        return parsed["points"], item.get("filename") or "cq.csv"
+    points = []
+    for point in item.get("points") or []:
+        parsed = calc.parse_well(f"{point.get('row', '')}{point.get('col', '')}")
+        if not parsed:
+            continue
+        cq = point.get("cq")
+        points.append({
+            "row": parsed[0],
+            "col": parsed[1],
+            "cq": float(cq) if isinstance(cq, (int, float)) else None,
+            "raw_well": f"{parsed[0]}{parsed[1]:02d}",
+            "sample_hint": "",
+        })
+    if not points:
+        raise ValueError(f"先为「{title}」选择含 Well 和 Cq 的文件")
+    return points, item.get("filename") or "已保存的 Cq"
+
+
+def prepare_analysis(connection, workflow_id, body):
     workflow = one(connection, "SELECT * FROM workflows WHERE id=?", (workflow_id,))
     if not workflow:
         raise ValueError("找不到这个流程")
     plates = []
     summaries = []
+    stored_files = []
     for item in body.get("plates") or []:
         run = one(connection, "SELECT * FROM runs WHERE id=?", (int(item.get("run_id")),))
         if not run or run["workflow_id"] != workflow_id or run["step"] != "qpcr":
             raise ValueError("结果文件要对上这条流程里的孔板")
-        try:
-            blob = base64.b64decode(item.get("content_base64") or "")
-        except Exception as exc:
-            raise ValueError(f"{run['title'] or '孔板'} 的结果文件没有读全") from exc
-        if not blob:
-            raise ValueError(f"{run['title'] or '孔板'} 还没有选择结果文件")
-        if len(blob) > 8_000_000:
-            raise ValueError("结果文件太大")
-        parsed = calc.parse_cq_file(item.get("filename") or "cq.csv", blob)
+        title = run["title"] or "孔板"
+        points, filename = _cq_points(item, title)
         design = []
         for well in rows(connection, "SELECT * FROM plate_wells WHERE run_id=?", (run["id"],)):
             sample = one(
@@ -936,31 +961,165 @@ def analyze_workflow(connection, workflow_id, body):
                 "role": well.get("role") or "",
                 "empty": False,
             })
-        aligned = calc.align_results(design, parsed["points"])
+        aligned = calc.align_results(design, points)
         plates.append({
             "plate_id": run["id"],
-            "plate_name": run["title"] or f"孔板 {run['id']}",
+            "plate_name": title,
             "records": aligned["aligned"],
         })
         summaries.append({
             "run_id": run["id"],
-            "title": run["title"] or "",
+            "title": title,
+            "date": run["run_date"] or "",
             "matched": sum(1 for row in aligned["aligned"] if row.get("cq") is not None),
             "missing": sum(1 for row in aligned["aligned"] if row.get("cq") is None),
             "unmatched": len(aligned["unmatched"]),
             "conflicts": aligned["conflicts"][:8],
         })
+        stored_files.append({
+            "run_id": run["id"],
+            "filename": filename,
+            "points": [
+                {"row": point["row"], "col": point["col"], "cq": point.get("cq")}
+                for point in points
+            ],
+        })
     if not plates:
-        raise ValueError("先为至少一块孔板选择 Cq 文件")
-    result = calc.analyze_plates(
-        plates,
-        [text(item) for item in (body.get("references") or [])],
-        text(body.get("control_group")) or "C",
-        body.get("max_cq") or 35,
-        body.get("max_rep_delta") or 0.5,
-    )
-    result["plates"] = summaries
-    return result
+        raise ValueError("先选择这次分析使用的孔板")
+    chosen = text(body.get("dilution"))
+    dilutions = {
+        calc.dilution_key(record.get("dilution"))
+        for plate in plates for record in plate["records"]
+        if record.get("gene") and record.get("role") != "irc"
+    }
+    if not chosen and len(dilutions) > 1:
+        raise ValueError("这几块板有多种稀释，先选择一种再计算")
+    if chosen:
+        wanted = calc.dilution_key(chosen)
+        for plate in plates:
+            plate["records"] = [record for record in plate["records"] if calc.dilution_key(record.get("dilution")) == wanted]
+    references = [text(item) for item in (body.get("references") or []) if text(item)]
+    control = text(body.get("control_group")) or "C"
+    result = calc.analyze_plates(plates, references, control, body.get("max_cq") or 35, body.get("max_rep_delta") or 0.5)
+    labels = {
+        group["code"]: group["name"] or group["code"]
+        for group in rows(connection, "SELECT code, name FROM groups WHERE project_id=?", (workflow["project_id"],))
+    }
+    expression = [
+        {
+            "sample_id": row.get("sample_id"),
+            "label": row.get("label") or "",
+            "group_name": row.get("group_name") or "",
+            "gene": row.get("gene") or "",
+            "dilution": row.get("dilution") or "",
+            "cq_cal": row.get("cq_cal"),
+            "delta_cq": row.get("delta_cq"),
+            "relative_expression": row.get("relative_expression"),
+            "irc_calibrated": bool(row.get("irc_calibrated")),
+        }
+        for row in result["expression"]
+    ]
+    chart = calc.chart_from_expression(expression, control, labels)
+    qc = [
+        {"label": row["label"], "gene": row["gene"], "note": row["note"]}
+        for row in result["technical"]
+        if row["role"] != "irc" and not row["usable"] and row["note"]
+    ][:8]
+    payload = {
+        "plate_ids": [item["run_id"] for item in stored_files],
+        "references": references,
+        "control_group": control,
+        "dilution": chosen,
+        "group_labels": labels,
+        "files": stored_files,
+        "plates": summaries,
+        "irc_scope": result["irc_scope"],
+        "missing_irc": result["missing_irc"][:12],
+        "expression": expression,
+        "qc": qc,
+        "target_genes": chart["genes"],
+    }
+    return payload, chart
+
+
+def analysis_plot(chart):
+    try:
+        import plot_expr
+    except ModuleNotFoundError as exc:
+        raise ValueError("还没有绘图组件。在程序文件夹里双击「安装并启动.bat」，完成后再计算一次。") from exc
+    return plot_expr.render_png(chart)
+
+
+def analysis_csv(payload):
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(["样本", "组", "基因", "稀释", "校正Cq", "ΔCq", "相对表达", "IRC校正"])
+    for row in payload.get("expression") or []:
+        writer.writerow([
+            row.get("label") or "",
+            row.get("group_name") or "",
+            row.get("gene") or "",
+            row.get("dilution") or "",
+            "" if row.get("cq_cal") is None else row["cq_cal"],
+            "" if row.get("delta_cq") is None else row["delta_cq"],
+            "" if row.get("relative_expression") is None else row["relative_expression"],
+            "是" if row.get("irc_calibrated") else "",
+        ])
+    return buffer.getvalue()
+
+
+def save_analysis(connection, workflow_id, body, run_id=None):
+    payload, chart = prepare_analysis(connection, workflow_id, body)
+    if run_id:
+        run = one(connection, "SELECT * FROM runs WHERE id=?", (run_id,))
+        if not run or run["step"] != "analysis" or run["workflow_id"] != workflow_id:
+            raise ValueError("这次记录不是这条流程里的分析")
+        connection.execute(
+            "UPDATE runs SET run_date=?, title=?, note=?, calc_json=? WHERE id=?",
+            (text(body.get("run_date")), text(body.get("title")) or "分析", text(body.get("note")), json.dumps(payload, ensure_ascii=False), run_id),
+        )
+    else:
+        cursor = connection.execute(
+            """INSERT INTO runs (workflow_id, step, run_date, title, note, calc_json, status)
+               VALUES (?,?,?,?,?,?,?)""",
+            (workflow_id, "analysis", text(body.get("run_date")), text(body.get("title")) or "分析", text(body.get("note")), json.dumps(payload, ensure_ascii=False), "已完成"),
+        )
+        run_id = cursor.lastrowid
+    view = dict(payload)
+    view["id"] = run_id
+    if chart["genes"]:
+        view["plot_png"] = base64.b64encode(analysis_plot(chart)).decode("ascii")
+    return view
+
+
+def export_analysis_files(connection, run_id):
+    run = one(connection, "SELECT * FROM runs WHERE id=?", (run_id,))
+    if not run or run["step"] != "analysis" or not run.get("calc_json"):
+        raise ValueError("这次分析还没有结果")
+    payload = json.loads(run["calc_json"])
+    chart = calc.chart_from_expression(payload.get("expression") or [], payload.get("control_group") or "C", payload.get("group_labels") or {})
+    if not chart["genes"]:
+        raise ValueError("这次还没有可导出的柱状图")
+    folder = pdf_export.PRINT_DIR
+    folder.mkdir(exist_ok=True)
+    stem = pdf_export.safe_name(f"分析_{run.get('run_date') or '未填日期'}_{run.get('title') or '分析'}")
+    png_path = folder / f"{stem}.png"
+    csv_path = folder / f"{stem}.csv"
+    number = 2
+    while png_path.exists() or csv_path.exists():
+        png_path = folder / f"{stem}_{number}.png"
+        csv_path = folder / f"{stem}_{number}.csv"
+        number += 1
+    png_path.write_bytes(analysis_plot(chart))
+    csv_path.write_text("\ufeff" + analysis_csv(payload), encoding="utf-8")
+    return {"png": png_path.name, "csv": csv_path.name, "folder": str(folder)}
+
+
+def analyze_workflow(connection, workflow_id, body):
+    payload, chart = prepare_analysis(connection, workflow_id, body)
+    if chart["genes"]:
+        payload["plot_png"] = base64.b64encode(analysis_plot(chart)).decode("ascii")
+    return payload
 
 
 def update_run(connection, run_id, body):
@@ -973,6 +1132,8 @@ def update_run(connection, run_id, body):
         return save_rt(connection, run["workflow_id"], body, run_id)
     if run["step"] == "qpcr":
         return save_plate(connection, run["workflow_id"], body, run_id)
+    if run["step"] == "analysis":
+        return save_analysis(connection, run["workflow_id"], body, run_id)
     raise ValueError("这次记录不能修改")
 
 
@@ -1275,6 +1436,16 @@ def dispatch(method, path, body):
     if len(parts) == 4 and parts[:2] == ["api", "workflows"] and parts[3] == "analyze" and method == "POST":
         with LOCK, connect() as connection:
             return analyze_workflow(connection, int(parts[2]), body)
+    if len(parts) == 4 and parts[:2] == ["api", "workflows"] and parts[3] == "analysis" and method == "POST":
+        with LOCK, connect() as connection:
+            if body.get("save"):
+                result = save_analysis(connection, int(parts[2]), body)
+                connection.commit()
+                return result
+            return analyze_workflow(connection, int(parts[2]), body)
+    if len(parts) == 4 and parts[:2] == ["api", "runs"] and parts[3] == "export-analysis" and method == "POST":
+        with LOCK, connect() as connection:
+            return export_analysis_files(connection, int(parts[2]))
     if parts == ["api", "layout"] and method == "POST":
         return calc.layout_plate(
             body.get("orientation") or "sample_row",
@@ -1291,10 +1462,37 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
+        parts = [part for part in path.split("/") if part]
+        if len(parts) == 4 and parts[:2] == ["api", "runs"] and parts[3] == "plot":
+            self._plot(int(parts[2]))
+            return
         if path.startswith("/api/"):
             self._api("GET")
             return
         self._static(path)
+
+    def _plot(self, run_id):
+        try:
+            with LOCK, connect() as connection:
+                run = one(connection, "SELECT * FROM runs WHERE id=?", (run_id,))
+            if not run or not run.get("calc_json"):
+                raise ValueError("这次分析还没有图")
+            payload = json.loads(run["calc_json"])
+            chart = calc.chart_from_expression(
+                payload.get("expression") or [],
+                payload.get("control_group") or "C",
+                payload.get("group_labels") or {},
+            )
+            png = analysis_plot(chart)
+        except Exception as exc:
+            self._json({"error": str(exc)}, 400)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(len(png)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(png)
 
     def do_POST(self):
         self._api("POST")

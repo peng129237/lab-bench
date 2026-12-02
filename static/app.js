@@ -571,6 +571,7 @@ function renderWorkflow() {
     <div id="step"></div>`;
   $("#step").innerHTML = state.step === "rna" ? rnaStep() : state.step === "rt" ? rtStep() : state.step === "qpcr" ? qpcrStep() : analysisStep();
   if (state.step === "qpcr") { renderGrid(); renderMix(); }
+  if (state.step === "analysis") refreshAnalysisPanels();
 }
 function runCodes(run) {
   const fromInputs = [...new Set((run.inputs || []).map((item) => sampleOf(item.sample_id)?.code).filter(Boolean))];
@@ -578,6 +579,14 @@ function runCodes(run) {
   return codes.sort((a, b) => a.localeCompare(b, "zh", { numeric: true }));
 }
 function runTile(run) {
+  if (run.step === "analysis") {
+    const genes = (run.calc?.target_genes || []).join(" ");
+    return `<button type="button" class="sample-tile" data-act="open-run" data-id="${run.id}">
+      <em>${esc(run.run_date || "未填日期")}</em>
+      <strong>${esc(run.title || "分析")}</strong>
+      <span>${esc(genes || "相对表达")}</span>
+    </button>`;
+  }
   const codes = runCodes(run);
   const shown = codes.slice(0, 6).join(" ");
   const kind = run.step === "qpcr" ? (run.title || "孔板") : run.step === "rt" ? "反转录" : "RNA 提取";
@@ -593,10 +602,17 @@ function completedBoard(step) {
   return `<section class="card"><h2>已完成</h2><div class="sample-grid">${runs.map(runTile).join("")}</div></section>`;
 }
 function runSheet(run) {
-  const kind = run.step === "qpcr" ? (run.title || "孔板") : run.step === "rt" ? "反转录" : "RNA 提取";
-  const codes = runCodes(run);
+  const kind = run.step === "analysis" ? (run.title || "分析") : run.step === "qpcr" ? (run.title || "孔板") : run.step === "rt" ? "反转录" : "RNA 提取";
+  const codes = run.step === "analysis" ? [] : runCodes(run);
   let body = "";
-  if (run.step === "rt" && run.calc) body = rtSummary(run.calc);
+  if (run.step === "analysis") {
+    const calc = run.calc || {};
+    const scope = (calc.irc_scope || []).map((item) => `${item.gene}${item.applied ? " 已做 IRC" : item.plates > 1 ? " 跨板但 IRC 不足" : " 单板"}`).join("；");
+    const plates = (calc.plates || []).map((plate) => plate.title).filter(Boolean).join("、");
+    body = `<p class="help">孔板 ${esc(plates || "未记录")} · 内参 ${esc((calc.references || []).join("、") || "未选")} · 对照 ${esc(calc.control_group || "")}</p>
+      <p class="help">${esc(scope)}</p>
+      ${calc.target_genes?.length ? `<img class="analysis-plot" alt="相对表达柱状图" src="/api/runs/${run.id}/plot">` : `<p>这次没有可绘制的目标基因。</p>`}`;
+  } else if (run.step === "rt" && run.calc) body = rtSummary(run.calc);
   else if (run.step === "qpcr") {
     const genes = [...new Set((run.wells || []).map((well) => well.gene).filter(Boolean))];
     body = `<p class="help">${run.wells.length} 个孔已设计${genes.length ? ` · 基因 ${esc(genes.join("、"))}` : ""}</p>`;
@@ -604,14 +620,16 @@ function runSheet(run) {
     body = `<p class="help">取用 ${run.inputs.map((item) => `${esc(item.lot_code)} ${qty(item.volume_used_ul, item.unit)}`).join("， ") || "无"}</p>
       <p class="help">得到 ${run.outputs.map((item) => `${esc(item.lot_code)} ${qty(item.remaining_ul, item.unit)}${item.concentration ? ` · ${num(item.concentration)} ng/μL` : ""}`).join("， ") || "无"}</p>`;
   }
+  const subtitle = run.step === "analysis" ? (run.note || "相对表达") : (codes.join("、") || "没有样本编号");
   return `<div class="sheet-head"><div><h2>${esc(run.run_date || "未填日期")} · ${esc(kind)}</h2>
-    <p class="help">${esc(codes.join("、") || "没有样本编号")}</p></div>
+    <p class="help">${esc(subtitle)}</p></div>
     <button type="button" class="icon-close" data-act="close-sheet" aria-label="关闭">×</button></div>
     ${body}
     <div class="row" style="margin-top:14px">
       <button type="button" class="btn" data-act="edit-run" data-id="${run.id}">修改</button>
       ${run.step === "qpcr" ? `<button type="button" class="btn-ghost" data-act="print-run" data-id="${run.id}">打印孔板</button><button type="button" class="btn-ghost" data-act="pdf-run" data-id="${run.id}">生成 PDF</button>` : ""}
       ${run.step === "rt" ? `<button type="button" class="btn-ghost" data-act="print-run" data-id="${run.id}">打印八联排</button><button type="button" class="btn-ghost" data-act="pdf-run" data-id="${run.id}">生成 PDF</button>` : ""}
+      ${run.step === "analysis" ? `<button type="button" class="btn-ghost" data-act="export-analysis" data-id="${run.id}">导出图片和数据</button>` : ""}
       <button type="button" class="btn-danger" data-act="delete-run" data-id="${run.id}">删除这次记录</button>
     </div>`;
 }
@@ -779,38 +797,141 @@ function rtStep() {
     </form>
     ${completedBoard("rt")}</div>`;
 }
-function analysisStep() {
-  const runs = (currentWorkflow()?.runs || []).filter((run) => run.step === "qpcr");
-  const genes = [...new Set(runs.flatMap((run) => (run.wells || []).map((well) => well.gene).filter(Boolean)))];
+function ensureAnalysisDraft() {
+  if (state.analysisDraft) return;
+  const count = currentWorkflow().runs.filter((run) => run.step === "analysis").length + 1;
   const groups = state.project.groups || [];
-  const files = state.cqFiles || {};
-  const plates = runs.map((run) => `<div class="row">
-      <strong style="min-width:8em">${esc(run.title || "孔板")}</strong>
-      <span class="help">${esc(run.run_date || "")}</span>
-      <input type="file" accept=".csv,.txt,.xlsx" data-cq-run="${run.id}">
-      <span class="help" data-cq-name="${run.id}">${esc(files[run.id]?.name || "选择这板的 Cq 文件")}</span>
-    </div>`).join("") || `<p class="help">先在 qPCR 步骤保存孔板。</p>`;
-  return `<section class="card stack"><h2>相对表达</h2>
-    <p class="help">每块板上传仪器导出的 Cq 表，表里要有 Well 和 Cq。孔号按 A01 这种写法对上设计图。先用各板 IRC 校正同一个基因，再算 ΔCq = 目标 − 内参，ΔΔCq = 样本 ΔCq − 对照组 ΔCq 的均值，相对表达 = 2^(−ΔΔCq)。IRC 不进入组间比较，也不设阴性对照。</p>
-    ${plates}
-    <div class="grid-2">
-      <label>内参基因<div class="row">${genes.map((gene) => `<label class="check"><input type="checkbox" data-ref-gene value="${esc(gene)}" ${gene.toLowerCase() === "gapdh" ? "checked" : ""}>${esc(gene)}</label>`).join("") || `<span class="help">孔板上还没有基因</span>`}</div></label>
-      <label>对照组<select id="control-group">${groups.map((group) => `<option value="${esc(group.code)}" ${group.code === "C" ? "selected" : ""}>${esc(group.code)} ${esc(group.name)}</option>`).join("")}</select></label>
-    </div>
-    <div class="row"><button type="button" class="btn" data-act="analyze-plates">计算相对表达</button></div>
-    <div id="analysis-result">${state.analysis ? analysisResultHtml(state.analysis) : ""}</div>
-  </section>`;
+  state.analysisDraft = {
+    title: `分析 ${count}`,
+    date: today(),
+    note: "",
+    plateIds: [],
+    references: [],
+    control: groups.find((group) => group.code === "C")?.code || groups[0]?.code || "C",
+    dilution: "",
+    files: {},
+    stored: {},
+    preview: null,
+  };
 }
-function analysisResultHtml(result) {
-  const plates = (result.plates || []).map((plate) => `<p class="help">${esc(plate.title)}：对上 ${plate.matched} 个孔${plate.missing ? `，${plate.missing} 个孔没有 Cq` : ""}${plate.unmatched ? `，文件里另有 ${plate.unmatched} 个孔不在设计图上` : ""}${plate.conflicts?.length ? `，${plate.conflicts.length} 处样本名和设计不一致` : ""}。</p>`).join("");
-  const irc = result.missing_irc?.length ? `<p class="bad-text">有 ${result.missing_irc.length} 个样本在所在板上缺少同基因 IRC，这些 Cq 没有做跨板校正。</p>` : "";
-  const flags = (result.technical || []).filter((row) => row.role !== "irc" && !row.usable && row.note);
-  const flagText = flags.length ? `<p class="help">质控提示 ${flags.length} 处，例如 ${esc(flags[0].label)} ${esc(flags[0].gene)}：${esc(flags[0].note)}。这些孔不进入相对表达。</p>` : "";
-  if (!result.expression?.length) {
-    return `${plates}${irc}${flagText}<p>还算不出 2^(−ΔΔCq)。需要至少一种目标基因，以及通过质控的内参。只有内参的板会先完成孔位对齐和 IRC 校正。</p>`;
+function syncAnalysisDraft() {
+  const draft = state.analysisDraft;
+  if (!draft || !$("#analysis-title")) return;
+  draft.title = $("#analysis-title").value;
+  draft.date = $("#analysis-date").value;
+  draft.note = $("#analysis-note").value;
+  draft.control = $("#analysis-control")?.value || draft.control;
+  draft.dilution = $("#analysis-dilution")?.value || draft.dilution;
+  draft.plateIds = [...document.querySelectorAll("[data-analysis-plate]:checked")].map((node) => Number(node.value));
+  draft.references = [...document.querySelectorAll("[data-ref-gene]:checked")].map((node) => node.value);
+}
+function analysisPlateChoices() {
+  const draft = state.analysisDraft;
+  const plates = currentWorkflow().runs.filter((run) => run.step === "qpcr");
+  if (!plates.length) return `<p class="help">先在 qPCR 步骤保存孔板。</p>`;
+  return plates.map((run) => {
+    const genes = [...new Set((run.wells || []).map((well) => well.gene).filter(Boolean))];
+    return `<label class="choice"><input type="checkbox" data-analysis-plate value="${run.id}" ${draft.plateIds.includes(run.id) ? "checked" : ""}>
+      <span><strong>${esc(run.run_date || "未填日期")}</strong> ${esc(run.title || "孔板")}<span class="help"> ${esc(genes.join("、") || "未填基因")}</span></span></label>`;
+  }).join("");
+}
+function analysisMeasured() {
+  const ids = new Set(state.analysisDraft.plateIds);
+  const genes = [];
+  const dilutions = [];
+  for (const run of currentWorkflow().runs) {
+    if (!ids.has(run.id) || run.step !== "qpcr") continue;
+    for (const well of run.wells || []) {
+      if (well.role === "irc") continue;
+      if (well.gene && !genes.includes(well.gene)) genes.push(well.gene);
+      if (well.dilution && !dilutions.includes(well.dilution)) dilutions.push(well.dilution);
+    }
   }
-  const rows = result.expression.map((row) => `<tr><td>${esc(row.label)}</td><td>${esc(row.group_name)}</td><td>${esc(row.gene)}</td><td>${esc(row.dilution || "—")}</td><td class="num">${num(row.cq_cal, 3)}</td><td class="num">${num(row.delta_cq, 3)}</td><td class="num">${num(row.relative_expression, 3)}</td></tr>`).join("");
-  return `${plates}${irc}${flagText}<table><thead><tr><th>样本</th><th>组</th><th>基因</th><th>稀释</th><th>校正 Cq</th><th>ΔCq</th><th>相对表达</th></tr></thead><tbody>${rows}</tbody></table>`;
+  return { genes, dilutions };
+}
+function refreshAnalysisPanels() {
+  const draft = state.analysisDraft;
+  const files = $("#analysis-files");
+  const genesBox = $("#analysis-genes");
+  if (!draft || !files || !genesBox) return;
+  const selected = currentWorkflow().runs.filter((run) => draft.plateIds.includes(run.id));
+  files.innerHTML = selected.map((run) => {
+    const known = draft.files[run.id]?.name || draft.stored[run.id]?.filename || "";
+    return `<div class="row"><strong>${esc(run.title || "孔板")}</strong><span class="help">${esc(run.run_date || "")}</span>
+      <input type="file" accept=".csv,.txt,.xlsx" data-cq-run="${run.id}">
+      <span class="help" data-cq-name="${run.id}">${esc(known || "选择 Well、Cq 文件")}</span></div>`;
+  }).join("") || `<p class="help">勾选孔板后，为每一块上传仪器导出的 Cq 表。表里要有 Well 和 Cq 两列，孔号写成 A01 或 A1 都可以。</p>`;
+  const measured = analysisMeasured();
+  if (measured.dilutions.length && !measured.dilutions.includes(draft.dilution)) draft.dilution = measured.dilutions[0];
+  const dilution = measured.dilutions.length > 1
+    ? `<label>稀释倍数<select id="analysis-dilution">${measured.dilutions.map((item) => `<option ${item === draft.dilution ? "selected" : ""}>${esc(item)}</option>`).join("")}</select></label>`
+    : "";
+  const geneBoxes = measured.genes.map((gene) => `<label class="check"><input type="checkbox" data-ref-gene value="${esc(gene)}" ${draft.references.includes(gene) ? "checked" : ""}>${esc(gene)}</label>`).join("");
+  genesBox.innerHTML = `<strong>已测基因，点选内参</strong>
+    <div class="row">${geneBoxes || `<span class="help">勾选孔板后，这里列出这些孔板上测过的基因。</span>`}</div>
+    ${dilution}
+    <p class="help">内参不画进柱状图。同一个基因出现在多块板上时，用各板的 IRC 校正；只在一块板上的基因直接使用 Cq。</p>`;
+}
+function analysisPreviewHtml(result) {
+  if (!result) return "";
+  const plates = (result.plates || []).map((plate) => `<p class="help">${esc(plate.title)}：对上 ${plate.matched} 个孔${plate.missing ? `，${plate.missing} 个孔没有 Cq` : ""}${plate.unmatched ? `，文件里另有 ${plate.unmatched} 个孔不在设计上` : ""}。</p>`).join("");
+  const scope = (result.irc_scope || []).map((item) => `${item.gene}${item.applied ? " 已做 IRC" : item.plates > 1 ? " 跨板但 IRC 不足，未纳入" : " 单板，未校正"}`).join("；");
+  const flags = (result.qc || []).slice(0, 3).map((item) => `${item.label} ${item.gene}：${item.note}`).join("；");
+  const plot = result.plot_png
+    ? `<img class="analysis-plot" alt="相对表达柱状图" src="data:image/png;base64,${result.plot_png}">`
+    : `<p>还没有可画的目标基因。需要内参之外的基因，以及能算出相对表达的对照样本。</p>`;
+  return `${plates}<p class="help">${esc(scope)}</p>${flags ? `<p class="help">质控：${esc(flags)}</p>` : ""}
+    <p class="help">柱高是各组生物学样本的均值，误差线是标准差，圆点是每个样本。星号是该组相对对照组的 Welch t 检验，p &lt; 0.05 为 *，p &lt; 0.01 为 **，p &lt; 0.001 为 ***。</p>${plot}`;
+}
+function analysisBody() {
+  syncAnalysisDraft();
+  const draft = state.analysisDraft;
+  return {
+    run_date: draft.date,
+    title: draft.title,
+    note: draft.note,
+    references: draft.references,
+    control_group: draft.control,
+    dilution: draft.dilution,
+    plates: draft.plateIds.map((id) => {
+      const file = draft.files[id];
+      const stored = draft.stored[id];
+      return {
+        run_id: id,
+        filename: file?.name || stored?.filename || "",
+        content_base64: file?.content || "",
+        points: file?.content ? [] : (stored?.points || []),
+      };
+    }),
+  };
+}
+function analysisStep() {
+  ensureAnalysisDraft();
+  const draft = state.analysisDraft;
+  const run = editing("analysis");
+  const groups = state.project.groups || [];
+  return `<div class="stack">
+    <form class="card stack" id="analysis-form">
+      <h2>${run ? "修改这次分析" : "新建分析"}</h2>
+      <div class="grid-3">
+        <label>日期<input id="analysis-date" type="date" value="${esc(draft.date)}"></label>
+        <label>名称<input id="analysis-title" value="${esc(draft.title)}"></label>
+        <label>备注<input id="analysis-note" value="${esc(draft.note)}"></label>
+      </div>
+      <strong>这次使用的孔板</strong>
+      <div class="analysis-plates">${analysisPlateChoices()}</div>
+      <div id="analysis-files"></div>
+      <div id="analysis-genes"></div>
+      <label>对照组<select id="analysis-control">${groups.map((group) => `<option value="${esc(group.code)}" ${group.code === draft.control ? "selected" : ""}>${esc(group.code)} ${esc(group.name)}</option>`).join("")}</select></label>
+      <div class="row">
+        <button type="button" class="btn-ghost" data-act="preview-analysis">计算并看图</button>
+        <button type="button" class="btn" data-act="save-analysis">${run ? "保存修改" : "保存这次分析"}</button>
+        ${run ? `<button type="button" class="btn-ghost" data-act="cancel-edit">取消修改</button>` : ""}
+      </div>
+      <p class="help">保存后出现在下面的记录里，可以再打开、修改、导出或删除。</p>
+      <div id="analysis-preview">${analysisPreviewHtml(draft.preview)}</div>
+    </form>
+    ${completedBoard("analysis")}</div>`;
 }
 
 function syncAdded(kind) {
@@ -1381,8 +1502,10 @@ const actions = {
       state.editRun = null;
       state.added = { rna: [], rt: [] };
       state.qpcrDraft = null;
+      state.analysisDraft = null;
     } else {
       if (state.step === "qpcr") syncDraft();
+      if (state.step === "analysis") syncAnalysisDraft();
       if (state.step === "rna" || state.step === "rt") syncAdded(state.step);
     }
     state.step = node.dataset.step;
@@ -1435,6 +1558,7 @@ const actions = {
     state.editRun = null;
     state.added = { rna: [], rt: [] };
     state.qpcrDraft = null;
+    state.analysisDraft = null;
     renderWorkflow();
   },
   "edit-run"(node) {
@@ -1450,6 +1574,22 @@ const actions = {
       });
     } else if (run.step === "rt") {
       state.added.rt = (run.inputs || []).map((input) => ({ lot_id: input.lot_id, sample_id: input.sample_id }));
+    } else if (run.step === "analysis") {
+      const calc = run.calc || {};
+      const stored = {};
+      for (const file of calc.files || []) stored[file.run_id] = file;
+      state.analysisDraft = {
+        title: run.title || "分析",
+        date: run.run_date || today(),
+        note: run.note || "",
+        plateIds: calc.plate_ids || [],
+        references: calc.references || [],
+        control: calc.control_group || "C",
+        dilution: calc.dilution || "",
+        files: {},
+        stored,
+        preview: null,
+      };
     } else {
       const dilutions = [];
       const genes = [];
@@ -1623,19 +1763,27 @@ const actions = {
     show();
     toast("孔板已保存");
   },
-  async "analyze-plates"() {
-    const references = [...document.querySelectorAll("[data-ref-gene]:checked")].map((node) => node.value);
-    const plates = Object.entries(state.cqFiles || {}).filter(([, file]) => file?.content).map(([runId, file]) => ({
-      run_id: Number(runId), filename: file.name, content_base64: file.content,
-    }));
-    const result = await api("POST", `/api/workflows/${state.workflowId}/analyze`, {
-      plates,
-      references,
-      control_group: $("#control-group")?.value || "C",
-    });
-    state.analysis = result;
-    const box = $("#analysis-result");
-    if (box) box.innerHTML = analysisResultHtml(result);
+  async "preview-analysis"() {
+    const result = await api("POST", `/api/workflows/${state.workflowId}/analysis`, analysisBody());
+    state.analysisDraft.preview = result;
+    const box = $("#analysis-preview");
+    if (box) box.innerHTML = analysisPreviewHtml(result);
+  },
+  async "save-analysis"() {
+    const payload = { ...analysisBody(), save: true };
+    if (!payload.plates.length) throw new Error("先选择孔板");
+    if (editing("analysis")) await api("PUT", `/api/runs/${state.editRun.id}`, payload);
+    else await api("POST", `/api/workflows/${state.workflowId}/analysis`, payload);
+    state.editRun = null;
+    state.analysisDraft = null;
+    await reloadProject();
+    state.step = "analysis";
+    show();
+    toast("分析已保存");
+  },
+  async "export-analysis"(node) {
+    const result = await api("POST", `/api/runs/${node.dataset.id}/export-analysis`, {});
+    toast(`已放到「打印」文件夹：${result.png}、${result.csv}`);
   },
   "print-draft"() {
     syncDraft();
@@ -1722,14 +1870,20 @@ document.body.addEventListener("change", (event) => {
     try { $("#batch-count").textContent = `将处理 ${expandCodes(event.target.value).length} 个编号`; }
     catch (error) { $("#batch-count").textContent = error.message; }
   }
-  if (event.target.dataset.cqRun) {
+  if (event.target.dataset.analysisPlate !== undefined && state.analysisDraft) {
+    syncAnalysisDraft();
+    state.analysisDraft.preview = null;
+    const preview = $("#analysis-preview");
+    if (preview) preview.innerHTML = "";
+    refreshAnalysisPanels();
+  }
+  if (event.target.dataset.cqRun && state.analysisDraft) {
     const file = event.target.files?.[0];
     const runId = event.target.dataset.cqRun;
     const hint = document.querySelector(`[data-cq-name="${runId}"]`);
     if (file) {
       readFileBase64(file).then((content) => {
-        state.cqFiles = state.cqFiles || {};
-        state.cqFiles[runId] = { name: file.name, content };
+        state.analysisDraft.files[runId] = { name: file.name, content };
         if (hint) hint.textContent = file.name;
       }).catch((error) => toast(error.message, true));
     }

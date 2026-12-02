@@ -2,8 +2,7 @@
 
 反转录比例来自 Thermo High-Capacity cDNA Reverse Transcription Kit 的 20 μL 体系，
 按实验填写的总体积放大，与现有 25 μL / 40 μL 计算表一致。
-qPCR 相对表达先按 00_quick_Cq_only.R 与 01_qPCR_analysis.R 的 Cq 部分移植，
-熔解曲线和扩增效率不在这一版里。正式分析策略以后再验收。
+qPCR 相对表达按样本的 2^-ΔΔCq 计算。同一个基因跨多块板时用 IRC 校正。
 """
 
 from __future__ import annotations
@@ -736,10 +735,10 @@ def analyze_plate(records, references, reference_candidates=None, control_group=
 
 
 def analyze_plates(plates, references, control_group="C", max_cq=35, max_rep_delta=0.5):
-    """多块孔板的 2^-ΔΔCq。IRC 只做跨板校正，不进入生物学比较，也不设阴性对照。
+    """多块孔板的 2^-ΔΔCq。同一个基因出现在多块板上时，用 IRC 校正板间差异。
 
-    每个基因先按该板 IRC 的 Cq 与各板 IRC 均值之差平移，再算
-    ΔCq = Cq_目标 - Cq_内参，ΔΔCq = ΔCq - 对照样本 ΔCq 的均值，相对表达 = 2^(-ΔΔCq)。
+    只在一块板上的基因不做校正。校正后 ΔCq = Cq_目标 - Cq_内参，
+    ΔΔCq = ΔCq - 对照样本 ΔCq 的均值，相对表达 = 2^(-ΔΔCq)。IRC 不进入组间比较。
     """
     references = [gene for gene in references if gene]
     if not references:
@@ -807,32 +806,60 @@ def analyze_plates(plates, references, control_group="C", max_cq=35, max_rep_del
             "usable": usable,
             "note": "；".join(notes),
         })
+    gene_plates = {}
+    for row in technical:
+        if row["role"] == "irc":
+            continue
+        gene_plates.setdefault((row["gene"], row["dilution"]), set()).add(row["plate_id"])
     irc_by_plate = {}
     for row in technical:
         if row["role"] != "irc" or not row["usable"]:
             continue
         irc_by_plate.setdefault((row["gene"], row["dilution"]), {}).setdefault(row["plate_id"], []).append(row["mean_cq"])
-    irc_level = {}
-    for gene_key, plates_map in irc_by_plate.items():
-        plate_means = [_mean(values) for values in plates_map.values() if _mean(values) is not None]
-        irc_level[gene_key] = _mean(plate_means)
     calibrated = []
     missing_irc = []
     for row in technical:
         if row["role"] == "irc" or not row["usable"]:
             continue
         gene_key = (row["gene"], row["dilution"])
-        plate_values = irc_by_plate.get(gene_key, {}).get(row["plate_id"])
-        plate_irc = _mean(plate_values) if plate_values else None
-        level = irc_level.get(gene_key)
-        if plate_irc is None or level is None:
-            missing_irc.append({"label": row["label"], "gene": row["gene"], "plate_id": row["plate_id"]})
-            cq_cal = row["mean_cq"]
-            calibrated_flag = False
-        else:
-            cq_cal = row["mean_cq"] - (plate_irc - level)
-            calibrated_flag = True
-        calibrated.append({**row, "cq_cal": cq_cal, "irc_calibrated": calibrated_flag})
+        on_plates = gene_plates.get(gene_key, set())
+        if len(on_plates) <= 1:
+            calibrated.append({**row, "cq_cal": row["mean_cq"], "irc_calibrated": False})
+            continue
+        plate_irc = {}
+        for plate_id, values in irc_by_plate.get(gene_key, {}).items():
+            if plate_id not in on_plates:
+                continue
+            level = _mean(values)
+            if level is not None:
+                plate_irc[plate_id] = level
+        if len(plate_irc) < 2 or row["plate_id"] not in plate_irc:
+            missing_irc.append({
+                "label": row["label"],
+                "gene": row["gene"],
+                "dilution": row["dilution"],
+                "plate_id": row["plate_id"],
+            })
+            continue
+        center = _mean(plate_irc.values())
+        calibrated.append({
+            **row,
+            "cq_cal": row["mean_cq"] - (plate_irc[row["plate_id"]] - center),
+            "irc_calibrated": True,
+        })
+    irc_scope = []
+    for gene_key, on_plates in sorted(gene_plates.items()):
+        gene, dil = gene_key
+        present = []
+        for plate_id, values in irc_by_plate.get(gene_key, {}).items():
+            if plate_id in on_plates and _mean(values) is not None:
+                present.append(plate_id)
+        irc_scope.append({
+            "gene": gene,
+            "dilution": dil,
+            "plates": len(on_plates),
+            "applied": len(on_plates) > 1 and len(present) >= 2,
+        })
     ref_values = {}
     present_refs = {}
     for row in calibrated:
@@ -869,6 +896,7 @@ def analyze_plates(plates, references, control_group="C", max_cq=35, max_rep_del
         "calibrated": calibrated,
         "expression": expression,
         "missing_irc": missing_irc,
+        "irc_scope": irc_scope,
         "settings": {
             "references": references,
             "control_group": control_group,
@@ -876,6 +904,133 @@ def analyze_plates(plates, references, control_group="C", max_cq=35, max_rep_del
             "max_rep_delta": max_rep_delta,
         },
     }
+
+
+CHART_COLORS = ["#4C78A8", "#9ECAE1", "#8FBF9F", "#6E6E6E", "#E6C35C", "#D98B6A", "#7E6B8F", "#5B8E7D"]
+
+
+def _betacf(a, b, x):
+    max_iter = 200
+    eps = 3e-14
+    tiny = 1e-300
+    qab = a + b
+    qap = a + 1
+    qam = a - 1
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < tiny:
+        d = tiny
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < tiny:
+            d = tiny
+        c = 1.0 + aa / c
+        if abs(c) < tiny:
+            c = tiny
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < tiny:
+            d = tiny
+        c = 1.0 + aa / c
+        if abs(c) < tiny:
+            c = tiny
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _regularized_beta(a, b, x):
+    if x <= 0:
+        return 0.0
+    if x >= 1:
+        return 1.0
+    log_beta = math.lgamma(a) + math.lgamma(b) - math.lgamma(a + b)
+    if x < (a + 1) / (a + b + 2):
+        front = math.exp(a * math.log(x) + b * math.log(1 - x) - log_beta) / a
+        return front * _betacf(a, b, x)
+    front = math.exp(b * math.log(1 - x) + a * math.log(x) - log_beta) / b
+    return 1 - front * _betacf(b, a, 1 - x)
+
+
+def student_t_two_tail(t_value, df):
+    """双侧 t 检验的 p 值。t=2.228、自由度 10 时约为 0.05。"""
+    if df <= 0:
+        return None
+    x = df / (df + t_value * t_value)
+    return _regularized_beta(df / 2, 0.5, x)
+
+
+def welch_p(left, right):
+    left = [float(value) for value in left]
+    right = [float(value) for value in right]
+    n1, n2 = len(left), len(right)
+    if n1 < 2 or n2 < 2:
+        return None
+    m1, m2 = _mean(left), _mean(right)
+    v1 = statistics.variance(left)
+    v2 = statistics.variance(right)
+    se2 = v1 / n1 + v2 / n2
+    if se2 <= 0:
+        return 1.0 if abs(m1 - m2) < 1e-12 else 0.0
+    df = se2 * se2 / ((v1 / n1) ** 2 / (n1 - 1) + (v2 / n2) ** 2 / (n2 - 1))
+    return student_t_two_tail(abs(m1 - m2) / math.sqrt(se2), df)
+
+
+def significance_stars(p_value):
+    if p_value is None or p_value >= 0.05:
+        return ""
+    if p_value < 0.001:
+        return "***"
+    if p_value < 0.01:
+        return "**"
+    return "*"
+
+
+def chart_from_expression(rows, control_group, labels=None):
+    """柱状图数据：每组一条，高度是生物学样本的均值，误差是标准差，圆点是各个样本。"""
+    labels = labels or {}
+    usable = [row for row in rows if isinstance(row.get("relative_expression"), (int, float))]
+    genes = sorted({row["gene"] for row in usable})
+    codes = []
+    if any(row["group_name"] == control_group for row in usable):
+        codes.append(control_group)
+    for row in usable:
+        if row["group_name"] not in codes:
+            codes.append(row["group_name"])
+    groups = [
+        {"id": code, "label": labels.get(code) or code or "未分组", "color": CHART_COLORS[index % len(CHART_COLORS)]}
+        for index, code in enumerate(codes)
+    ]
+    series = {}
+    tests = []
+    for gene in genes:
+        series[gene] = {}
+        for group in groups:
+            values = [row["relative_expression"] for row in usable if row["gene"] == gene and row["group_name"] == group["id"]]
+            series[gene][group["id"]] = {
+                "values": values,
+                "mean": _mean(values) if values else None,
+                "sd": statistics.stdev(values) if len(values) >= 2 else 0,
+                "n": len(values),
+            }
+        control_values = series[gene].get(control_group, {}).get("values") or []
+        for group in groups:
+            if group["id"] == control_group:
+                continue
+            p_value = welch_p(series[gene][group["id"]]["values"], control_values)
+            stars = significance_stars(p_value)
+            if stars:
+                tests.append({"gene": gene, "group": group["id"], "p": p_value, "stars": stars})
+    return {"genes": genes, "groups": groups, "series": series, "tests": tests, "control": control_group}
 
 
 def _assert_close(actual, expected, tolerance=1e-6):
@@ -986,6 +1141,28 @@ def _self_check():
     _assert_close(by_label["C1"]["relative_expression"], 1.0)
     _assert_close(by_label["T2"]["delta_cq"], 6.5)
     _assert_close(by_label["T2"]["relative_expression"], 0.25)
+    if not any(item["gene"] == "TARGET" and item["applied"] for item in checked["irc_scope"]):
+        raise AssertionError("a gene measured on two plates should use IRC")
+    alone = analyze_plates([plates[0]], ["GAPDH"], control_group="C")
+    alone_row = next(row for row in alone["calibrated"] if row["label"] == "T1" and row["gene"] == "GAPDH")
+    _assert_close(alone_row["cq_cal"], 20.0)
+    if alone_row["irc_calibrated"] or alone["missing_irc"]:
+        raise AssertionError("a gene on one plate should keep its Cq and not ask for IRC")
+    if abs(student_t_two_tail(2.228, 10) - 0.05) > 0.002:
+        raise AssertionError("two-sided t probability is off")
+    chart = chart_from_expression(
+        [
+            {"gene": "DPP4", "group_name": "C", "relative_expression": value}
+            for value in (0.9, 1.0, 1.1)
+        ] + [
+            {"gene": "DPP4", "group_name": "T", "relative_expression": value}
+            for value in (1.8, 2.0, 2.2)
+        ],
+        "C",
+        {"C": "对照", "T": "处理"},
+    )
+    if chart["groups"][0]["label"] != "对照" or not chart["tests"] or chart["tests"][0]["stars"] == "":
+        raise AssertionError("expression chart should compare treatment with control")
 
     mixes = working_solutions([
         {"gene": "DPP4", "primer_id": 1, "sample_id": 1, "label": "T1", "dilution": "10倍"},
