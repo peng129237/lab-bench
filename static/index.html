@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="mist">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>实验登记本</title>
+  <link rel="icon" href="app.ico">
+  <script>
+    try {
+      document.documentElement.dataset.theme = localStorage.getItem("lab-bench-theme") || "mist";
+    } catch (error) {}
+  </script>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <div class="app">
+    <aside>
+      <div class="brand">
+        <img class="mark" src="app.png" alt="">
+        <strong>实验登记本</strong>
+      </div>
+      <label class="theme-pick">外观
+        <select id="theme">
+          <option value="mist">雾蓝</option>
+          <option value="slate">灰蓝</option>
+          <option value="sea">石青</option>
+          <option value="paper">暖纸</option>
+          <option value="night">夜蓝</option>
+        </select>
+      </label>
+      <nav id="side-nav"></nav>
+      <p class="aside-note">记录保存在这台电脑上。分类名称可以在「选项」里修改。</p>
+    </aside>
+    <main id="main"></main>
+  </div>
+  <div id="project-dialog" class="modal" hidden>
+    <button type="button" class="sheet-backdrop" data-act="close-project-dialog" aria-label="关闭"></button>
+    <form class="card stack modal-card">
+      <h2>新实验项目</h2>
+      <label>名称<input id="project-title" placeholder="例如 人群 MASLD"></label>
+      <label>类型<select id="project-type"><option>人群</option><option>动物</option><option>细胞</option></select></label>
+      <label>备注<input id="project-note"></label>
+      <div class="row">
+        <button type="button" class="btn" data-act="create-project">建立</button>
+        <button type="button" class="btn-ghost" data-act="close-project-dialog">取消</button>
+      </div>
+    </form>
+  </div>
+  <div id="sheet" class="sheet" hidden>
+    <button type="button" class="sheet-backdrop" data-act="close-sheet" aria-label="关闭"></button>
+    <div class="card sheet-card" id="sheet-body"></div>
+  </div>
+  <div id="toast" hidden></div>
+  <div id="print-root"></div>
+  <script src="app.js"></script>
+</body>
+</html>

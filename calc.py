@@ -1,0 +1,1035 @@
+"""试剂台账之外的计算。
+
+反转录比例来自 Thermo High-Capacity cDNA Reverse Transcription Kit 的 20 μL 体系，
+按实验填写的总体积放大，与现有 25 μL / 40 μL 计算表一致。
+qPCR 相对表达先按 00_quick_Cq_only.R 与 01_qPCR_analysis.R 的 Cq 部分移植，
+熔解曲线和扩增效率不在这一版里。正式分析策略以后再验收。
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import math
+import re
+import statistics
+import zipfile
+import xml.etree.ElementTree as ET
+
+NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+ROWS = list("ABCDEFGH")
+UNDETERMINED = {"", "undetermined", "nan", "na", "n/a", "none", "null", "-"}
+
+
+def fmt_num(value, digits=2):
+    if value is None:
+        return None
+    text = f"{value:.{digits}f}".rstrip("0").rstrip(".")
+    return text if text not in {"", "-"} else "0"
+
+
+def rt_plan(volume_ul, mass_ug, samples, extra_reactions=0):
+    """samples: [{id, sample_id, code, concentration}]"""
+    volume = float(volume_ul)
+    mass = float(mass_ug)
+    extra = int(extra_reactions)
+    if volume <= 0:
+        raise ValueError("反应体系体积要大于 0")
+    if mass <= 0:
+        raise ValueError("投入 RNA 量要大于 0")
+    if extra < 0:
+        raise ValueError("额外反应数不能为负")
+
+    scale = volume / 20.0
+    per = {
+        "buffer_ul": 2.0 * scale,
+        "dntp_ul": 0.8 * scale,
+        "primer_ul": 2.0 * scale,
+        "enzyme_ul": 1.0 * scale,
+    }
+    fixed = sum(per.values())
+    slot = volume - fixed
+    tubes = []
+    for sample in samples:
+        conc_raw = sample.get("concentration")
+        conc = float(conc_raw) if conc_raw not in (None, "") else 0.0
+        item = {
+            "rna_tube_id": sample.get("id"),
+            "sample_id": sample.get("sample_id"),
+            "code": sample.get("code") or "",
+            "concentration": conc if conc > 0 else None,
+            "buffer_ul": per["buffer_ul"],
+            "dntp_ul": per["dntp_ul"],
+            "primer_ul": per["primer_ul"],
+            "enzyme_ul": per["enzyme_ul"],
+            "mix_ul": fixed,
+        }
+        if conc <= 0:
+            item.update(rna_ul=None, water_ul=None, ok=0, note="缺少 RNA 浓度")
+        else:
+            rna_ul = mass * 1000.0 / conc
+            water_ul = slot - rna_ul
+            item.update(rna_ul=rna_ul, water_ul=water_ul, ok=1 if water_ul >= -1e-9 else 0)
+            if water_ul < -1e-9:
+                item["note"] = "该浓度装不下所填的 RNA 量"
+            elif abs(water_ul) < 1e-9:
+                item["water_ul"] = 0.0
+                item["note"] = ""
+            else:
+                item["note"] = ""
+        tubes.append(item)
+
+    ok_n = sum(1 for tube in tubes if tube["ok"])
+    pool_n = ok_n + extra
+    pool = {key: value * pool_n for key, value in per.items()}
+    pool["total_ul"] = fixed * pool_n
+    return {
+        "volume_ul": volume,
+        "mass_ug": mass,
+        "extra_reactions": extra,
+        "per_tube": {**per, "mix_ul": fixed, "rna_water_slot_ul": slot},
+        "ok_count": ok_n,
+        "pool_count": pool_n,
+        "pool": pool,
+        "tubes": tubes,
+    }
+
+
+def layout_plate(orientation, sample_lines, gene_lines, replicates):
+    replicates = int(replicates)
+    if orientation not in {"sample_row", "gene_row", "strip8"}:
+        raise ValueError("排板方向无效")
+    if orientation == "strip8":
+        return _layout_strip8(sample_lines, gene_lines, replicates)
+    if replicates < 1:
+        raise ValueError("重复数至少为 1")
+    if not sample_lines or not gene_lines:
+        raise ValueError("先选择 cDNA 样本和基因")
+
+    if orientation == "sample_row":
+        blocks = [[(sample, gene) for gene in gene_lines] for sample in sample_lines]
+        fresh_name = "每个样本"
+    else:
+        blocks = [[(sample, gene) for sample in sample_lines] for gene in gene_lines]
+        fresh_name = "每个基因"
+
+    need = len(sample_lines) * len(gene_lines) * replicates
+    if need > 96:
+        raise ValueError(f"需要 {need} 个孔，超过 96。请减少样本、基因或重复，或拆成下一块板。")
+
+    def cell_for(row_i, col_i, sample, gene, rep):
+        return {
+            "row": ROWS[row_i],
+            "col": col_i + 1,
+            "sample_id": sample.get("sample_id"),
+            "lot_id": sample.get("lot_id"),
+            "rt_tube_id": sample.get("rt_tube_id"),
+            "label": sample.get("label") or sample.get("code") or "",
+            "group_name": sample.get("group_name") or "",
+            "dilution": sample.get("dilution") or "",
+            "gene": gene.get("gene") or "",
+            "primer_id": gene.get("primer_id"),
+            "rep": rep,
+            "role": sample.get("role") or "",
+            "empty": False,
+        }
+
+    def place_vertical():
+        """复孔放不进同一行时，改成同一列上下相邻，避免一列里出现两种基因。"""
+        if replicates < 2 or not blocks:
+            return None
+        across = len(blocks[0])
+        if not 1 <= across <= 12 or any(len(group) != across for group in blocks):
+            return None
+        if across * replicates <= 12 or len(blocks) * replicates > 8:
+            return None
+        occupied = {}
+        for block_index, group in enumerate(blocks):
+            row0 = block_index * replicates
+            for index, (sample, gene) in enumerate(group):
+                for rep in range(1, replicates + 1):
+                    occupied[(row0 + rep - 1, index)] = cell_for(row0 + rep - 1, index, sample, gene, rep)
+        return occupied
+
+    def place_fresh():
+        occupied = {}
+        row = 0
+        for groups in blocks:
+            if row >= 8:
+                return None
+            col = 0
+            for sample, gene in groups:
+                if replicates <= 12 and col + replicates > 12:
+                    row += 1
+                    col = 0
+                    if row >= 8:
+                        return None
+                for rep in range(1, replicates + 1):
+                    if col >= 12:
+                        row += 1
+                        col = 0
+                        if row >= 8:
+                            return None
+                    occupied[(row, col)] = cell_for(row, col, sample, gene, rep)
+                    col += 1
+            row += 1
+        return occupied
+
+    def place_linear(keep_reps):
+        occupied = {}
+        cursor = 0
+        for groups in blocks:
+            for sample, gene in groups:
+                if keep_reps and replicates <= 12:
+                    if cursor >= 96:
+                        return None
+                    _row, col = divmod(cursor, 12)
+                    if 12 - col < replicates:
+                        cursor += 12 - col
+                if cursor + replicates > 96:
+                    return None
+                for rep in range(1, replicates + 1):
+                    row_i, col_i = divmod(cursor, 12)
+                    occupied[(row_i, col_i)] = cell_for(row_i, col_i, sample, gene, rep)
+                    cursor += 1
+        return occupied
+
+    occupied = place_vertical()
+    if occupied is not None:
+        unit = "样本" if orientation == "sample_row" else "基因"
+        column_item = "基因" if orientation == "sample_row" else "样本"
+        warning = f"复孔改为上下相邻。每个{unit}占 {replicates} 行，同一列只有一个{column_item}。"
+    else:
+        occupied = place_fresh()
+        warning = ""
+    if occupied is None and not warning:
+        occupied = place_linear(True)
+        warning = f"按{fresh_name}另起一行会超出 96 孔，已改为连续排孔。可以再手动调整。"
+    if occupied is None:
+        occupied = place_linear(False)
+        warning = f"按{fresh_name}另起一行会超出 96 孔，已改为连续排孔。部分重复孔分到了下一行，可以再手动调整。"
+
+    wells = []
+    for row_i, row in enumerate(ROWS):
+        for col in range(1, 13):
+            wells.append(occupied.get((row_i, col - 1)) or {
+                "row": row,
+                "col": col,
+                "empty": True,
+            })
+    return {"wells": wells, "warning": warning, "used": need, "capacity": 96}
+
+
+def _layout_strip8(sample_lines, gene_lines, replicates):
+    """一列是一排八联管。复孔在同一列里上下紧挨，不把一组拆到两排上。"""
+    replicates = int(replicates)
+    if replicates < 1:
+        raise ValueError("重复数至少为 1")
+    if replicates > 8:
+        raise ValueError("一组复孔超过 8 个，放不进一个八联排")
+    if not sample_lines or not gene_lines:
+        raise ValueError("先选择 cDNA 样本和基因")
+    need = len(sample_lines) * len(gene_lines) * replicates
+    if need > 96:
+        raise ValueError(f"需要 {need} 个孔，超过 96。请减少样本、基因或重复，或拆成下一块板。")
+    groups = []
+    for sample in sample_lines:
+        for gene in gene_lines:
+            groups.append([(sample, gene, rep) for rep in range(1, replicates + 1)])
+    strips = []
+    current = []
+    for group in groups:
+        if len(current) + len(group) > 8:
+            strips.append(current)
+            current = []
+        current.extend(group)
+    if current:
+        strips.append(current)
+    if len(strips) > 12:
+        raise ValueError(f"需要 {len(strips)} 个八联排，一块板最多 12 排")
+    wells = []
+    for row_i, row in enumerate(ROWS):
+        for col in range(1, 13):
+            item = strips[col - 1][row_i] if col - 1 < len(strips) and row_i < len(strips[col - 1]) else None
+            if item is None:
+                wells.append({"row": row, "col": col, "empty": True})
+                continue
+            sample, gene, rep = item
+            wells.append({
+                "row": row,
+                "col": col,
+                "sample_id": sample.get("sample_id"),
+                "lot_id": sample.get("lot_id"),
+                "rt_tube_id": sample.get("rt_tube_id"),
+                "label": sample.get("label") or sample.get("code") or "",
+                "group_name": sample.get("group_name") or "",
+                "dilution": sample.get("dilution") or "",
+                "gene": gene.get("gene") or "",
+                "primer_id": gene.get("primer_id"),
+                "rep": rep,
+                "role": sample.get("role") or "",
+                "empty": False,
+            })
+    warning = f"按八联排排布：每一列是一排 8 管，复孔上下相邻。这块用了 {len(strips)} 排。"
+    return {"wells": wells, "warning": warning, "used": need, "capacity": 96}
+
+
+def working_solutions(wells, extra_wells=0):
+    extra = int(extra_wells or 0)
+    if extra < 0:
+        raise ValueError("额外孔数不能为负")
+    genes = {}
+    samples = {}
+    for well in wells:
+        if well.get("empty") or not well.get("gene"):
+            continue
+        gene_key = (well.get("gene") or "", well.get("primer_id"))
+        gene = genes.setdefault(gene_key, {"gene": gene_key[0], "primer_id": gene_key[1], "wells": 0})
+        gene["wells"] += 1
+        sample_key = (
+            well.get("sample_id"),
+            well.get("rt_tube_id"),
+            well.get("label") or "",
+            well.get("dilution") or "",
+        )
+        sample = samples.setdefault(sample_key, {
+            "sample_id": sample_key[0],
+            "rt_tube_id": sample_key[1],
+            "label": sample_key[2],
+            "dilution": sample_key[3],
+            "wells": 0,
+        })
+        sample["wells"] += 1
+
+    ws1 = []
+    for gene in genes.values():
+        n = gene["wells"] + extra
+        ws1.append({
+            **gene,
+            "extra": extra,
+            "forward_ul": 0.5 * n,
+            "reverse_ul": 0.5 * n,
+            "sybr_ul": 10.0 * n,
+            "total_ul": 11.0 * n,
+        })
+    ws2 = []
+    for sample in samples.values():
+        n = sample["wells"] + extra
+        ws2.append({**sample, "extra": extra, "cdna_ul": 9.0 * n})
+    ws1.sort(key=lambda item: item["gene"])
+    ws2.sort(key=lambda item: (item["label"], item["dilution"]))
+    return {"ws1": ws1, "ws2": ws2}
+
+
+def _cell_text(cell, shared):
+    kind = cell.attrib.get("t")
+    value = cell.find("m:v", NS)
+    inline = cell.find("m:is", NS)
+    if kind == "s" and value is not None and value.text:
+        return shared[int(value.text)]
+    if kind == "inlineStr" and inline is not None:
+        return "".join(node.text or "" for node in inline.findall(".//m:t", NS))
+    if value is not None and value.text:
+        return value.text
+    return ""
+
+
+def _xlsx_rows(blob, max_row=400, max_col=40):
+    with zipfile.ZipFile(io.BytesIO(blob)) as book:
+        shared = []
+        if "xl/sharedStrings.xml" in book.namelist():
+            root = ET.fromstring(book.read("xl/sharedStrings.xml"))
+            for item in root.findall("m:si", NS):
+                shared.append("".join(node.text or "" for node in item.findall(".//m:t", NS)))
+        workbook = ET.fromstring(book.read("xl/workbook.xml"))
+        rels = ET.fromstring(book.read("xl/_rels/workbook.xml.rels"))
+        targets = {rel.attrib["Id"]: rel.attrib["Target"] for rel in rels}
+        sheets = []
+        for sheet in workbook.findall("m:sheets/m:sheet", NS):
+            rid = sheet.attrib["{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"]
+            target = targets[rid].lstrip("/")
+            if not target.startswith("xl/"):
+                target = "xl/" + target
+            sheets.append((sheet.attrib["name"], target))
+        tables = []
+        for name, target in sheets:
+            root = ET.fromstring(book.read(target))
+            grid = {}
+            for cell in root.findall(".//m:c", NS):
+                ref = cell.attrib.get("r", "")
+                if not ref:
+                    continue
+                letters = "".join(ch for ch in ref if ch.isalpha())
+                numbers = "".join(ch for ch in ref if ch.isdigit())
+                if not letters or not numbers:
+                    continue
+                col = 0
+                for ch in letters:
+                    col = col * 26 + ord(ch) - 64
+                row = int(numbers)
+                if row > max_row or col > max_col:
+                    continue
+                grid.setdefault(row, {})[col] = _cell_text(cell, shared).strip()
+            rows = []
+            for row in range(1, (max(grid) if grid else 0) + 1):
+                values = grid.get(row, {})
+                last = max(values) if values else 0
+                rows.append([values.get(col, "") for col in range(1, last + 1)])
+            tables.append({"sheet": name, "rows": rows})
+        return tables
+
+
+def _decode_text(blob):
+    for encoding in ("utf-8-sig", "utf-16", "gb18030"):
+        try:
+            return blob.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return blob.decode("utf-8", errors="replace")
+
+
+def parse_well(text):
+    token = str(text or "").strip().upper().replace(" ", "")
+    match = re.fullmatch(r"([A-H])0*([0-9]{1,2})", token)
+    if not match:
+        return None
+    col = int(match.group(2))
+    if not 1 <= col <= 12:
+        return None
+    return match.group(1), col
+
+
+def parse_cq_value(text):
+    token = str(text or "").strip()
+    if token.lower() in UNDETERMINED:
+        return None
+    try:
+        value = float(token)
+    except ValueError:
+        return None
+    if math.isnan(value) or math.isinf(value):
+        return None
+    return value
+
+
+def _header_map(row):
+    found = {}
+    for index, name in enumerate(row):
+        key = re.sub(r"\s+", " ", str(name).strip().lower())
+        found[key] = index
+    return found
+
+
+def extract_cq(rows):
+    header_at = None
+    header = None
+    for index, row in enumerate(rows[:40]):
+        mapping = _header_map(row)
+        if "well" in mapping and "cq" in mapping:
+            header_at = index
+            header = mapping
+            break
+    if header is None:
+        raise ValueError("没有找到 Well 和 Cq 列。请使用仪器导出的 Cq 表，或两列表头为 Well、Cq 的文件。")
+
+    sample_index = None
+    for key in ("sample", "sample name", "biological set name"):
+        if key in header:
+            sample_index = header[key]
+            break
+    points = {}
+    duplicates = []
+    skipped = 0
+    for row in rows[header_at + 1:]:
+        if header["well"] >= len(row):
+            continue
+        parsed = parse_well(row[header["well"]])
+        if not parsed:
+            if any(str(cell).strip() for cell in row):
+                skipped += 1
+            continue
+        cq_text = row[header["cq"]] if header["cq"] < len(row) else ""
+        hint = ""
+        if sample_index is not None and sample_index < len(row):
+            hint = row[sample_index].strip()
+        if parsed in points:
+            duplicates.append(f"{parsed[0]}{parsed[1]}")
+        points[parsed] = {
+            "row": parsed[0],
+            "col": parsed[1],
+            "cq": parse_cq_value(cq_text),
+            "raw_well": str(row[header["well"]]).strip(),
+            "sample_hint": hint,
+        }
+    return {
+        "points": list(points.values()),
+        "duplicate_wells": duplicates,
+        "skipped_rows": skipped,
+    }
+
+
+def parse_cq_file(filename, blob):
+    name = (filename or "").lower()
+    if name.endswith(".xlsx"):
+        tables = _xlsx_rows(blob)
+        errors = []
+        for table in tables:
+            try:
+                parsed = extract_cq(table["rows"])
+                parsed["sheet"] = table["sheet"]
+                return parsed
+            except ValueError as exc:
+                errors.append(f"{table['sheet']}: {exc}")
+        raise ValueError("；".join(errors) or "Excel 里没有可用的 Cq 表")
+    text = _decode_text(blob)
+    return extract_cq(list(csv.reader(io.StringIO(text))))
+
+
+def align_results(wells, points):
+    design = {}
+    for well in wells:
+        if well.get("empty") or not well.get("gene"):
+            continue
+        design[(well["row"], int(well["col"]))] = well
+    found = {(point["row"], int(point["col"])): point for point in points}
+    aligned = []
+    conflicts = []
+    for key, well in sorted(design.items(), key=lambda item: (item[0][0], item[0][1])):
+        point = found.get(key)
+        hint = (point or {}).get("sample_hint") or ""
+        label = well.get("label") or ""
+        if hint and label and _loose(hint) != _loose(label):
+            conflicts.append({"well": f"{key[0]}{key[1]}", "file": hint, "design": label})
+        aligned.append({
+            "well_id": f"{key[0]}{int(key[1]):02d}",
+            "row": key[0],
+            "col": key[1],
+            "label": label,
+            "sample_id": well.get("sample_id"),
+            "group_name": well.get("group_name") or "",
+            "gene": well.get("gene") or "",
+            "dilution": well.get("dilution") or "",
+            "rep": well.get("rep"),
+            "role": well.get("role") or "",
+            "cq": None if point is None else point.get("cq"),
+            "in_file": point is not None,
+            "raw_well": "" if point is None else point.get("raw_well") or "",
+        })
+    unmatched = []
+    for key, point in sorted(found.items()):
+        if key not in design:
+            unmatched.append({
+                "well": f"{key[0]}{key[1]}",
+                "cq": point.get("cq"),
+                "sample_hint": point.get("sample_hint") or "",
+            })
+    return {"aligned": aligned, "unmatched": unmatched, "conflicts": conflicts}
+
+
+def _loose(text):
+    return re.sub(r"[^A-Z0-9]", "", str(text).upper())
+
+
+def dilution_key(text):
+    digits = re.findall(r"\d+", str(text or ""))
+    if digits:
+        return str(int(digits[0]))
+    token = str(text or "").strip()
+    return token or "未标稀释"
+
+
+def _mean(values):
+    values = list(values)
+    return sum(values) / len(values) if values else None
+
+
+def analyze_plate(records, references, reference_candidates=None, control_group="C",
+                  treatment_group="T", dilution=None, max_cq=35, max_rep_delta=0.5):
+    """records: aligned wells with cq, label, group_name, gene, dilution."""
+    references = [gene for gene in references if gene]
+    if not references:
+        raise ValueError("先选择至少一个内参基因")
+    candidates = list(dict.fromkeys([*(reference_candidates or []), *references]))
+    try:
+        max_cq = float(max_cq)
+        max_rep_delta = float(max_rep_delta)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("质控阈值要是数字") from exc
+
+    chosen = str(dilution).strip() if dilution not in (None, "", "全部") else ""
+    grouped = {}
+    for record in records:
+        if not record.get("gene"):
+            continue
+        key = dilution_key(record.get("dilution"))
+        if chosen and key != dilution_key(chosen):
+            continue
+        bucket = grouped.setdefault((
+            record.get("sample_id"),
+            record.get("label") or "",
+            record.get("group_name") or "",
+            record.get("gene") or "",
+            key,
+        ), [])
+        bucket.append(record.get("cq"))
+
+    technical = []
+    for (sample_id, label, group, gene, dil), values in grouped.items():
+        finite = [value for value in values if isinstance(value, (int, float))]
+        n_wells = len(values)
+        n_ok = len(finite)
+        mean_cq = _mean(finite)
+        rep_delta = (max(finite) - min(finite)) if n_ok >= 2 else None
+        notes = []
+        if n_ok < n_wells:
+            notes.append("有孔没有 Cq")
+        if n_wells < 2:
+            notes.append("重复不足")
+        if rep_delta is not None and rep_delta > max_rep_delta:
+            notes.append("重复差值偏大")
+        if mean_cq is not None and mean_cq > max_cq:
+            notes.append("Cq 晚于阈值")
+        usable = (
+            n_wells >= 2
+            and n_ok == n_wells
+            and mean_cq is not None
+            and mean_cq <= max_cq
+            and rep_delta is not None
+            and rep_delta <= max_rep_delta
+        )
+        technical.append({
+            "sample_id": sample_id,
+            "label": label,
+            "group_name": group,
+            "gene": gene,
+            "dilution": dil,
+            "n_wells": n_wells,
+            "n_ok": n_ok,
+            "mean_cq": mean_cq,
+            "rep_delta": rep_delta,
+            "usable": usable,
+            "note": "；".join(notes),
+        })
+
+    usable_rows = [row for row in technical if row["usable"]]
+    ref_stats = []
+    for gene in references:
+        rows = [row for row in usable_rows if row["gene"] == gene]
+        means = [row["mean_cq"] for row in rows]
+        ref_stats.append({
+            "gene": gene,
+            "n_samples": len(means),
+            "sd_cq": statistics.stdev(means) if len(means) >= 2 else None,
+            "range_cq": (max(means) - min(means)) if len(means) >= 2 else None,
+        })
+
+    ref_pairs = []
+    if len(references) >= 2:
+        left, right = references[0], references[1]
+        by_sample = {}
+        for row in usable_rows:
+            if row["gene"] in {left, right}:
+                by_sample.setdefault((row["label"], row["group_name"], row["dilution"]), {})[row["gene"]] = row["mean_cq"]
+        for (label, group, dil), genes in sorted(by_sample.items()):
+            if left in genes and right in genes:
+                ref_pairs.append({
+                    "label": label,
+                    "group_name": group,
+                    "dilution": dil,
+                    "left": left,
+                    "right": right,
+                    "delta": genes[left] - genes[right],
+                })
+
+    ref_mean = {}
+    for row in usable_rows:
+        if row["gene"] not in references:
+            continue
+        key = (row["sample_id"], row["label"], row["group_name"], row["dilution"])
+        ref_mean.setdefault(key, set()).add(row["gene"])
+    ref_values = {}
+    for row in usable_rows:
+        if row["gene"] not in references:
+            continue
+        key = (row["sample_id"], row["label"], row["group_name"], row["dilution"])
+        if ref_mean.get(key) == set(references):
+            ref_values.setdefault(key, []).append(row["mean_cq"])
+
+    expression = []
+    for row in usable_rows:
+        if row["gene"] in candidates:
+            continue
+        key = (row["sample_id"], row["label"], row["group_name"], row["dilution"])
+        if key not in ref_values:
+            continue
+        ref_cq = _mean(ref_values[key])
+        delta = row["mean_cq"] - ref_cq
+        expression.append({
+            **row,
+            "ref_cq": ref_cq,
+            "delta_cq": delta,
+            "normalized_q": 2 ** (-delta),
+        })
+
+    control_means = {}
+    for row in expression:
+        if row["group_name"] == control_group:
+            control_means.setdefault((row["gene"], row["dilution"]), []).append(row["normalized_q"])
+    for row in expression:
+        base = _mean(control_means.get((row["gene"], row["dilution"]), []))
+        row["control_mean_q"] = base
+        row["relative_expression"] = None if not base else row["normalized_q"] / base
+
+    folds = []
+    by_gene = {}
+    for row in expression:
+        by_gene.setdefault((row["gene"], row["dilution"]), []).append(row)
+    for (gene, dil), rows in by_gene.items():
+        treated = [row for row in rows if row["group_name"] == treatment_group]
+        control = [row for row in rows if row["group_name"] == control_group]
+        fold = None
+        classical = None
+        if len(treated) >= 2 and len(control) >= 2:
+            fold = _mean(row["normalized_q"] for row in treated) / _mean(row["normalized_q"] for row in control)
+            classical = 2 ** (-(
+                _mean(row["delta_cq"] for row in treated) - _mean(row["delta_cq"] for row in control)
+            ))
+        folds.append({
+            "gene": gene,
+            "dilution": dil,
+            "n_treatment": len(treated),
+            "n_control": len(control),
+            "fc_mean_quantities": fold,
+            "fc_classical_ddcq": classical,
+        })
+
+    dropped = []
+    expressed_keys = {(row["label"], row["gene"], row["dilution"]) for row in expression}
+    for row in usable_rows:
+        key = (row["label"], row["gene"], row["dilution"])
+        if row["gene"] in candidates or key in expressed_keys:
+            continue
+        dropped.append({
+            "label": row["label"],
+            "gene": row["gene"],
+            "dilution": row["dilution"],
+            "note": "内参没有全部通过质控，未计算表达量",
+        })
+
+    return {
+        "technical": technical,
+        "reference_stats": ref_stats,
+        "reference_pairs": ref_pairs,
+        "expression": expression,
+        "folds": folds,
+        "dropped": dropped,
+        "settings": {
+            "references": references,
+            "reference_candidates": candidates,
+            "control_group": control_group,
+            "treatment_group": treatment_group,
+            "dilution": chosen or "全部",
+            "max_cq": max_cq,
+            "max_rep_delta": max_rep_delta,
+        },
+    }
+
+
+def analyze_plates(plates, references, control_group="C", max_cq=35, max_rep_delta=0.5):
+    """多块孔板的 2^-ΔΔCq。IRC 只做跨板校正，不进入生物学比较，也不设阴性对照。
+
+    每个基因先按该板 IRC 的 Cq 与各板 IRC 均值之差平移，再算
+    ΔCq = Cq_目标 - Cq_内参，ΔΔCq = ΔCq - 对照样本 ΔCq 的均值，相对表达 = 2^(-ΔΔCq)。
+    """
+    references = [gene for gene in references if gene]
+    if not references:
+        raise ValueError("先选择至少一个内参基因")
+    max_cq = float(max_cq)
+    max_rep_delta = float(max_rep_delta)
+    wells = []
+    for plate in plates:
+        for record in plate.get("records") or []:
+            wells.append({
+                **record,
+                "plate_id": plate.get("plate_id"),
+                "plate_name": plate.get("plate_name") or "",
+                "role": record.get("role") or "",
+            })
+    grouped = {}
+    for record in wells:
+        if not record.get("gene"):
+            continue
+        key = (
+            record.get("plate_id"),
+            record.get("sample_id"),
+            record.get("label") or "",
+            record.get("group_name") or "",
+            record.get("gene") or "",
+            dilution_key(record.get("dilution")),
+            record.get("role") or "",
+        )
+        grouped.setdefault(key, []).append(record.get("cq"))
+    technical = []
+    for key, values in grouped.items():
+        plate_id, sample_id, label, group, gene, dil, role = key
+        finite = [value for value in values if isinstance(value, (int, float))]
+        mean_cq = _mean(finite)
+        rep_delta = (max(finite) - min(finite)) if len(finite) >= 2 else None
+        notes = []
+        if len(finite) < len(values):
+            notes.append("有孔没有 Cq")
+        if len(values) < 2:
+            notes.append("重复不足")
+        if rep_delta is not None and rep_delta > max_rep_delta:
+            notes.append("重复差值偏大")
+        if mean_cq is not None and mean_cq > max_cq:
+            notes.append("Cq 晚于阈值")
+        usable = (
+            len(values) >= 2
+            and len(finite) == len(values)
+            and mean_cq is not None
+            and mean_cq <= max_cq
+            and rep_delta is not None
+            and rep_delta <= max_rep_delta
+        )
+        technical.append({
+            "plate_id": plate_id,
+            "sample_id": sample_id,
+            "label": label,
+            "group_name": group,
+            "gene": gene,
+            "dilution": dil,
+            "role": role,
+            "n_wells": len(values),
+            "n_ok": len(finite),
+            "mean_cq": mean_cq,
+            "rep_delta": rep_delta,
+            "usable": usable,
+            "note": "；".join(notes),
+        })
+    irc_by_plate = {}
+    for row in technical:
+        if row["role"] != "irc" or not row["usable"]:
+            continue
+        irc_by_plate.setdefault((row["gene"], row["dilution"]), {}).setdefault(row["plate_id"], []).append(row["mean_cq"])
+    irc_level = {}
+    for gene_key, plates_map in irc_by_plate.items():
+        plate_means = [_mean(values) for values in plates_map.values() if _mean(values) is not None]
+        irc_level[gene_key] = _mean(plate_means)
+    calibrated = []
+    missing_irc = []
+    for row in technical:
+        if row["role"] == "irc" or not row["usable"]:
+            continue
+        gene_key = (row["gene"], row["dilution"])
+        plate_values = irc_by_plate.get(gene_key, {}).get(row["plate_id"])
+        plate_irc = _mean(plate_values) if plate_values else None
+        level = irc_level.get(gene_key)
+        if plate_irc is None or level is None:
+            missing_irc.append({"label": row["label"], "gene": row["gene"], "plate_id": row["plate_id"]})
+            cq_cal = row["mean_cq"]
+            calibrated_flag = False
+        else:
+            cq_cal = row["mean_cq"] - (plate_irc - level)
+            calibrated_flag = True
+        calibrated.append({**row, "cq_cal": cq_cal, "irc_calibrated": calibrated_flag})
+    ref_values = {}
+    present_refs = {}
+    for row in calibrated:
+        if row["gene"] not in references:
+            continue
+        key = (row["sample_id"], row["label"], row["dilution"])
+        present_refs.setdefault(key, set()).add(row["gene"])
+        ref_values.setdefault(key, []).append(row["cq_cal"])
+    expression = []
+    for row in calibrated:
+        if row["gene"] in references:
+            continue
+        key = (row["sample_id"], row["label"], row["dilution"])
+        if present_refs.get(key) != set(references):
+            continue
+        ref_cq = _mean(ref_values[key])
+        delta = row["cq_cal"] - ref_cq
+        expression.append({**row, "ref_cq": ref_cq, "delta_cq": delta, "rq": 2 ** (-delta)})
+    control_delta = {}
+    for row in expression:
+        if row["group_name"] == control_group:
+            control_delta.setdefault((row["gene"], row["dilution"]), []).append(row["delta_cq"])
+    for row in expression:
+        base = _mean(control_delta.get((row["gene"], row["dilution"]), []))
+        row["control_delta_cq"] = base
+        if base is None:
+            row["delta_delta_cq"] = None
+            row["relative_expression"] = None
+        else:
+            row["delta_delta_cq"] = row["delta_cq"] - base
+            row["relative_expression"] = 2 ** (-row["delta_delta_cq"])
+    return {
+        "technical": technical,
+        "calibrated": calibrated,
+        "expression": expression,
+        "missing_irc": missing_irc,
+        "settings": {
+            "references": references,
+            "control_group": control_group,
+            "max_cq": max_cq,
+            "max_rep_delta": max_rep_delta,
+        },
+    }
+
+
+def _assert_close(actual, expected, tolerance=1e-6):
+    if actual is None or abs(actual - expected) > tolerance:
+        raise AssertionError(f"{actual} != {expected}")
+
+
+def _self_check():
+    plan = rt_plan(25, 0.3, [{"id": 1, "sample_id": 1, "code": "T1", "concentration": 38.7}])
+    tube = plan["tubes"][0]
+    _assert_close(tube["buffer_ul"], 2.5)
+    _assert_close(tube["dntp_ul"], 1.0)
+    _assert_close(tube["primer_ul"], 2.5)
+    _assert_close(tube["enzyme_ul"], 1.25)
+    _assert_close(tube["rna_ul"], 7.751937984496124)
+    _assert_close(tube["water_ul"], 9.998062015503876)
+    plan40 = rt_plan(40, 0.5, [{"id": 1, "sample_id": 1, "code": "T1", "concentration": 38.7}], 0)
+    _assert_close(plan40["tubes"][0]["mix_ul"], 11.6)
+    _assert_close(plan40["tubes"][0]["rna_ul"], 12.919896640826873, 1e-6)
+    low = rt_plan(20, 1.0, [{"code": "C2", "concentration": 20}])
+    if low["tubes"][0]["ok"] != 0:
+        raise AssertionError("low concentration should not fit")
+
+    samples = [{"sample_id": i, "label": f"S{i}", "dilution": "20"} for i in range(1, 5)]
+    genes = [{"gene": f"G{i}", "primer_id": i} for i in range(1, 13)]
+    plate = layout_plate("sample_row", samples, genes, 2)
+    filled = [well for well in plate["wells"] if not well.get("empty")]
+    if len(filled) != 96:
+        raise AssertionError("4 samples x 12 genes x 2 should fill the plate by sample row")
+    if plate["wells"][0]["gene"] != "G1" or plate["wells"][1]["gene"] != "G2":
+        raise AssertionError("12 genes should place one gene per column")
+    if plate["wells"][12]["gene"] != "G1" or plate["wells"][12]["rep"] != 2:
+        raise AssertionError("replicates should stack in the same column")
+    if plate["wells"][24]["sample_id"] != 2:
+        raise AssertionError("second sample should start on row C")
+    if "上下" not in plate["warning"]:
+        raise AssertionError("vertical replicate layout should be explained")
+
+    lines = []
+    for dilution in ("10倍", "20倍"):
+        for sample_id in range(1, 5):
+            lines.append({"sample_id": sample_id, "label": f"S{sample_id}", "dilution": dilution})
+    pilot = layout_plate("sample_row", lines, [{"gene": f"G{i}"} for i in range(1, 7)], 2)
+    if pilot["wells"][0]["dilution"] != "10倍" or pilot["wells"][48]["dilution"] != "20倍":
+        raise AssertionError("dilution blocks should occupy successive rows")
+
+    gapped = layout_plate(
+        "sample_row",
+        [{"sample_id": i, "label": f"S{i}"} for i in range(1, 4)],
+        [{"gene": f"G{i}"} for i in range(1, 9)],
+        2,
+    )
+    if "上下" not in gapped["warning"] or not gapped["wells"][8]["empty"] or gapped["wells"][24]["sample_id"] != 2:
+        raise AssertionError("wrapped replicates should stack by column and the next sample starts after those rows")
+    if gapped["wells"][0]["gene"] != "G1" or gapped["wells"][12]["rep"] != 2:
+        raise AssertionError("eight genes should keep both replicates in one column")
+
+    tight = layout_plate(
+        "gene_row",
+        [{"sample_id": i, "label": f"S{i}"} for i in range(1, 5)],
+        [{"gene": f"G{i}"} for i in range(1, 13)],
+        2,
+    )
+    if not tight["warning"] or sum(1 for well in tight["wells"] if not well.get("empty")) != 96:
+        raise AssertionError("gene-row packing should warn and still fit 96 wells")
+
+    strips = _layout_strip8(
+        [{"sample_id": index, "label": f"S{index}", "role": "irc" if index == 0 else ""} for index in range(5)],
+        [{"gene": "GAPDH"}],
+        2,
+    )
+    filled_strips = [well for well in strips["wells"] if not well.get("empty")]
+    if len(filled_strips) != 10 or strips["wells"][0]["label"] != "S0" or strips["wells"][12]["rep"] != 2:
+        raise AssertionError("8-strip layout should stack replicates down the first column")
+    if strips["wells"][0]["role"] != "irc" or strips["wells"][24]["label"] != "S1" or strips["wells"][24]["row"] != "C":
+        raise AssertionError("next sample should continue down the same strip")
+
+    def _pair(cq):
+        return [cq, cq]
+    plates = [
+        {"plate_id": 1, "plate_name": "P1", "records": [
+            {"sample_id": 9, "label": "IRC", "group_name": "IRC", "gene": "GAPDH", "role": "irc", "cq": 20.0},
+            {"sample_id": 9, "label": "IRC", "group_name": "IRC", "gene": "GAPDH", "role": "irc", "cq": 20.2},
+            {"sample_id": 9, "label": "IRC", "group_name": "IRC", "gene": "TARGET", "role": "irc", "cq": 24.0},
+            {"sample_id": 9, "label": "IRC", "group_name": "IRC", "gene": "TARGET", "role": "irc", "cq": 24.2},
+            {"sample_id": 1, "label": "T1", "group_name": "T", "gene": "GAPDH", "cq": 20.0},
+            {"sample_id": 1, "label": "T1", "group_name": "T", "gene": "GAPDH", "cq": 20.0},
+            {"sample_id": 1, "label": "T1", "group_name": "T", "gene": "TARGET", "cq": 26.0},
+            {"sample_id": 1, "label": "T1", "group_name": "T", "gene": "TARGET", "cq": 26.0},
+            {"sample_id": 2, "label": "C1", "group_name": "C", "gene": "GAPDH", "cq": 20.0},
+            {"sample_id": 2, "label": "C1", "group_name": "C", "gene": "GAPDH", "cq": 20.0},
+            {"sample_id": 2, "label": "C1", "group_name": "C", "gene": "TARGET", "cq": 24.0},
+            {"sample_id": 2, "label": "C1", "group_name": "C", "gene": "TARGET", "cq": 24.0},
+        ]},
+        {"plate_id": 2, "plate_name": "P2", "records": [
+            {"sample_id": 9, "label": "IRC", "group_name": "IRC", "gene": "GAPDH", "role": "irc", "cq": 21.1},
+            {"sample_id": 9, "label": "IRC", "group_name": "IRC", "gene": "GAPDH", "role": "irc", "cq": 21.1},
+            {"sample_id": 9, "label": "IRC", "group_name": "IRC", "gene": "TARGET", "role": "irc", "cq": 26.1},
+            {"sample_id": 9, "label": "IRC", "group_name": "IRC", "gene": "TARGET", "role": "irc", "cq": 26.1},
+            {"sample_id": 3, "label": "T2", "group_name": "T", "gene": "GAPDH", "cq": 21.0},
+            {"sample_id": 3, "label": "T2", "group_name": "T", "gene": "GAPDH", "cq": 21.0},
+            {"sample_id": 3, "label": "T2", "group_name": "T", "gene": "TARGET", "cq": 28.0},
+            {"sample_id": 3, "label": "T2", "group_name": "T", "gene": "TARGET", "cq": 28.0},
+        ]},
+    ]
+    checked = analyze_plates(plates, ["GAPDH"], control_group="C")
+    by_label = {row["label"]: row for row in checked["expression"]}
+    _assert_close(by_label["C1"]["relative_expression"], 1.0)
+    _assert_close(by_label["T2"]["delta_cq"], 6.5)
+    _assert_close(by_label["T2"]["relative_expression"], 0.25)
+
+    mixes = working_solutions([
+        {"gene": "DPP4", "primer_id": 1, "sample_id": 1, "label": "T1", "dilution": "10倍"},
+        {"gene": "DPP4", "primer_id": 1, "sample_id": 1, "label": "T1", "dilution": "10倍"},
+        {"gene": "GAPDH", "primer_id": 2, "sample_id": 2, "label": "C1", "dilution": "10倍"},
+    ], 0)
+    dpp4 = next(item for item in mixes["ws1"] if item["gene"] == "DPP4")
+    _assert_close(dpp4["forward_ul"], 1.0)
+    _assert_close(dpp4["sybr_ul"], 20.0)
+    _assert_close(dpp4["total_ul"], 22.0)
+
+    parsed = extract_cq([
+        ["", "Well", "Cq", "Sample"],
+        ["", "A01", "25.5", "T1"],
+        ["", "A2", "Undetermined", "T1"],
+        ["", "H12", "30", ""],
+    ])
+    if len(parsed["points"]) != 3 or parsed["points"][1]["cq"] is not None:
+        raise AssertionError("Cq parser failed")
+
+    records = []
+    for group, sampleset, gapdh, dpp4 in (
+        ("T", ("T1", "T2"), (20.0, 20.2), (28.0, 28.2)),
+        ("C", ("C1", "C2"), (21.0, 21.2), (30.0, 30.2)),
+    ):
+        for label in sampleset:
+            for gene, pair in (("GAPDH", gapdh), ("DPP4", dpp4)):
+                for offset, cq in enumerate(pair):
+                    records.append({
+                        "sample_id": label,
+                        "label": label,
+                        "group_name": group,
+                        "gene": gene,
+                        "dilution": "10",
+                        "cq": cq + offset * 0.01,
+                    })
+    result = analyze_plate(records, ["GAPDH"], control_group="C", treatment_group="T", dilution="10")
+    if len(result["expression"]) != 4:
+        raise AssertionError("expected four target sample results")
+    fold = result["folds"][0]["fc_mean_quantities"]
+    if fold is None or fold < 2:
+        raise AssertionError("treatment should be higher than control")
+    print("calc self-check ok")
+
+
+if __name__ == "__main__":
+    _self_check()

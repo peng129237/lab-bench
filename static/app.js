@@ -1,0 +1,1760 @@
+const COLORS = ["#8fb4cc", "#9fbfb4", "#b7c4d6", "#d2c6a4", "#c5b4c4", "#a9c3d4", "#b7c7ae", "#d5cfc2"];
+const COLUMNS = [
+  ["name", "名称", true],
+  ["category", "分类", true],
+  ["storage", "保存条件", true],
+  ["status", "状态", true],
+  ["location", "位置", true],
+  ["marker", "基因/靶标", true],
+  ["effect", "效果", false],
+  ["kit_for", "用途", false],
+  ["lot", "批号", false],
+  ["catalog_no", "货号", false],
+  ["brand", "品牌", false],
+  ["arrival_date", "到货", false],
+  ["open_date", "开封", false],
+  ["quantity_note", "数量", false],
+];
+const CATEGORIES = ["试剂盒", "引物", "一般试剂", "抗体"];
+const STORAGES = ["常温", "4℃", "-20℃", "-80℃"];
+const STATUSES = ["未开封", "使用中", "用完"];
+const EFFECTS = ["尚未使用", "能用", "不好用", "不能用"];
+const KIT_USES = ["RNA提取", "逆转录", "qPCR", "其他"];
+
+const state = {
+  view: "ledger",
+  reagents: [],
+  projects: [],
+  project: null,
+  section: "groups",
+  workflowId: null,
+  step: "rna",
+  reagentId: null,
+  qpcrDraft: null,
+  added: { rna: [], rt: [] },
+  editRun: null,
+  options: null,
+};
+function optList(key, fallback) {
+  const items = state.options?.[key];
+  return items?.length ? items : fallback;
+}
+function optLabels(key, fallback) {
+  return optList(key, fallback).map((item) => (typeof item === "string" ? item : item.label));
+}
+function categoryKind(label) {
+  const item = (state.options?.reagent_categories || []).find((entry) => entry.label === label);
+  return { kit: "试剂盒", primer: "引物", general: "一般试剂", antibody: "抗体" }[item?.id] || "一般试剂";
+}
+function workflowLabel(id) {
+  return (state.options?.workflow_types || []).find((item) => item.id === id)?.label || id;
+}
+
+const $ = (selector) => document.querySelector(selector);
+const main = () => $("#main");
+
+function esc(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[ch]));
+}
+async function readFileBase64(file) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let binary = "";
+  for (let index = 0; index < bytes.length; index += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
+  }
+  return btoa(binary);
+}
+function num(value, digits = 2) {
+  if (value === null || value === undefined || value === "") return "—";
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return "—";
+  return parsed.toFixed(digits).replace(/\.?0+$/, "");
+}
+function qty(amount, unit = "μL") {
+  if (amount === null || amount === undefined || amount === "") return "—";
+  const value = Number(amount);
+  if (!Number.isFinite(value)) return "—";
+  const stored = unit || "μL";
+  if (stored === "μL" && Math.abs(value) >= 1000) return `${num(value / 1000)} mL`;
+  if (stored === "μL") return `${num(value)} μL`;
+  if (stored === "g") return `${num(value)} g`;
+  if (stored === "份") return `${num(value)} 份`;
+  return `${num(value)} ${stored}`;
+}
+function vol(ul) { return qty(ul, "μL"); }
+function today() {
+  const date = new Date();
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+function colorFor(key) {
+  const text = String(key ?? "");
+  let hash = 0;
+  for (const ch of text) hash = (hash * 33 + ch.charCodeAt(0)) >>> 0;
+  return COLORS[hash % COLORS.length];
+}
+function pill(value) {
+  const tone = value === "能用" || value === "在库" || value === "未开封" ? "ok"
+    : value === "不好用" || value === "使用中" ? "warn"
+      : value === "不能用" || value === "已用完" || value === "用完" ? "bad" : "";
+  return `<span class="pill ${tone}">${esc(value || "—")}</span>`;
+}
+function options(items, selected, placeholder) {
+  const head = placeholder ? `<option value="">${esc(placeholder)}</option>` : "";
+  return head + items.map((item) => {
+    const value = item.value ?? item;
+    const label = item.label ?? item;
+    return `<option value="${esc(value)}"${String(value) === String(selected ?? "") ? " selected" : ""}>${esc(label)}</option>`;
+  }).join("");
+}
+function formData(form) {
+  return Object.fromEntries(new FormData(form).entries());
+}
+let toastTimer;
+function toast(message, bad = false) {
+  const node = $("#toast");
+  node.hidden = false;
+  node.textContent = message;
+  node.className = bad ? "bad" : "";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { node.hidden = true; }, 3600);
+}
+async function api(method, url, body) {
+  const response = await fetch(url, {
+    method,
+    headers: body ? { "Content-Type": "application/json" } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || data.error) throw new Error(data.error || "请求没有完成");
+  return data;
+}
+function columnState() {
+  try {
+    return { ...Object.fromEntries(COLUMNS.map(([id, , on]) => [id, on])), ...JSON.parse(localStorage.getItem("lab-bench-columns") || "{}") };
+  } catch (error) {
+    return Object.fromEntries(COLUMNS.map(([id, , on]) => [id, on]));
+  }
+}
+function visibleColumns() {
+  const saved = columnState();
+  return COLUMNS.filter(([id]) => saved[id]);
+}
+function syncNav() {
+  const projectId = state.project?.project.id;
+  const onList = state.view !== "ledger" && !projectId;
+  $("#side-nav").innerHTML = `
+    <button type="button" data-nav="ledger" class="${state.view === "ledger" ? "active" : ""}">试剂台账</button>
+    <button type="button" data-nav="settings" class="${state.view === "settings" ? "active" : ""}">选项</button>
+    <div>
+      <div class="nav-row">
+        <button type="button" data-nav="projects" class="${onList ? "active" : ""}">实验项目</button>
+        <button type="button" class="nav-plus" data-act="open-project-dialog" title="新建项目">+</button>
+      </div>
+      <div class="nav-sub">
+        ${state.projects.map((item) => `<button type="button" data-act="open-project" data-id="${item.id}" class="${projectId === item.id ? "active" : ""}">${esc(item.title)}</button>`).join("")}
+      </div>
+    </div>`;
+}
+async function refreshLists() {
+  const data = await api("GET", "/api/bootstrap");
+  state.reagents = data.reagents;
+  state.projects = data.projects;
+  state.options = data.options || state.options;
+}
+async function reloadProject() {
+  if (!state.project) return;
+  const section = state.section;
+  const workflowId = state.workflowId;
+  const step = state.step;
+  state.project = await api("GET", `/api/projects/${state.project.project.id}`);
+  state.section = section;
+  state.workflowId = workflowId;
+  state.step = step;
+}
+function currentWorkflow() {
+  return state.project?.workflows.find((item) => item.id === state.workflowId);
+}
+function sampleOf(id) {
+  return state.project.samples.find((item) => item.id === id);
+}
+
+function renderLedger() {
+  const saved = columnState();
+  main().innerHTML = `
+    <div class="page-head">
+      <div>
+        <h1>试剂台账</h1>
+        <p class="lede">按分类、保存条件和状态筛选。不同分类出现不同的信息。引物核对基因名，试剂盒标明用途。</p>
+      </div>
+    </div>
+    <section class="card">
+      <div class="filters">
+        <details class="col-menu">
+          <summary>显示</summary>
+          <div class="col-panel">
+            ${COLUMNS.map(([id, label]) => `<label><input type="checkbox" data-col="${id}" ${saved[id] ? "checked" : ""}>${label}</label>`).join("")}
+          </div>
+        </details>
+        <label>分类<select id="filter-category">${options([{ value: "", label: "全部" }, ...optLabels("reagent_categories", CATEGORIES).map((item) => ({ value: item, label: item }))], "")}</select></label>
+        <label>保存条件<select id="filter-storage">${options([{ value: "", label: "全部" }, ...optLabels("storage_conditions", STORAGES).map((item) => ({ value: item, label: item }))], "")}</select></label>
+        <label>状态<select id="filter-status">${options([{ value: "", label: "全部" }, ...STATUSES.map((item) => ({ value: item, label: item }))], "")}</select></label>
+        <button type="button" class="btn right" data-act="new-reagent">新试剂</button>
+      </div>
+      <table><thead id="ledger-head"></thead><tbody id="ledger-body"></tbody></table>
+    </section>`;
+  renderLedgerRows();
+}
+function reagentFormHtml() {
+  return `<form class="stack" id="reagent-form">
+        <div class="row">
+          <h2 id="reagent-title" style="margin:0">新试剂</h2>
+          <button type="button" class="btn small right" data-act="save-reagent">登记</button>
+        </div>
+        <label>名称<input name="name" required></label>
+        <div class="grid-2">
+          <label>分类<select name="category" id="reagent-category">${options(optLabels("reagent_categories", CATEGORIES).map((item) => ({ value: item, label: item })), optLabels("reagent_categories", CATEGORIES)[0])}</select></label>
+          <label>保存条件<select name="storage">${options(optLabels("storage_conditions", STORAGES).map((item) => ({ value: item, label: item })), optLabels("storage_conditions", STORAGES).includes("-20℃") ? "-20℃" : optLabels("storage_conditions", STORAGES)[0])}</select></label>
+        </div>
+        <div data-kind="试剂盒" class="stack">
+          <label>用途<select name="kit_for">${options(optLabels("kit_uses", KIT_USES).map((item) => ({ value: item, label: item })), optLabels("kit_uses", KIT_USES).includes("qPCR") ? "qPCR" : optLabels("kit_uses", KIT_USES)[0])}</select></label>
+          <div class="grid-2"><label>品牌<input name="brand"></label><label>货号<input name="catalog_no"></label></div>
+          <label>批号<input name="lot"></label>
+        </div>
+        <div data-kind="引物" class="stack" hidden>
+          <div class="grid-2"><label>基因<input name="gene"></label><label>产物 bp<input name="product_bp"></label></div>
+          <label>正向序列<input name="seq_f"></label>
+          <label>反向序列<input name="seq_r"></label>
+          <div class="grid-2"><label>来源<input name="primer_source"></label><label>纯化<input name="purification" placeholder="HAP"></label></div>
+          <label>浓度备注<input name="conc_note" placeholder="100 μM 母液"></label>
+        </div>
+        <div data-kind="一般试剂" class="stack" hidden>
+          <div class="grid-2"><label>品牌<input name="brand_general"></label><label>货号<input name="catalog_general"></label></div>
+          <label>批号<input name="lot_general"></label>
+          <label>规格<input name="spec_note" placeholder="500 mL"></label>
+        </div>
+        <div data-kind="抗体" class="stack" hidden>
+          <div class="grid-2"><label>靶标<input name="target"></label><label>克隆号<input name="clone_id"></label></div>
+          <div class="grid-2"><label>宿主<input name="host" placeholder="兔"></label><label>品牌<input name="brand_ab"></label></div>
+          <div class="grid-2"><label>货号<input name="catalog_ab"></label><label>批号<input name="lot_ab"></label></div>
+        </div>
+        <div class="grid-2">
+          <label>到货<input type="date" name="arrival_date"></label>
+          <label>开封<input type="date" name="open_date"></label>
+        </div>
+        <div class="grid-2">
+          <label>位置<input name="location"></label>
+          <label>数量备注<input name="quantity_note" placeholder="1 盒"></label>
+        </div>
+        <div class="grid-2">
+          <label>状态<select name="status">${options(STATUSES.map((item) => ({ value: item, label: item })), "未开封")}</select></label>
+          <label>使用效果<select name="effect">${options(EFFECTS.map((item) => ({ value: item, label: item })), "尚未使用")}</select></label>
+        </div>
+        <label>效果备注<input name="effect_note"></label>
+        <label>其他信息<textarea name="extra_info"></textarea></label>
+        <div class="row">
+          <button type="button" class="btn-ghost" data-act="new-reagent">清空</button>
+          <button type="button" class="btn-danger" id="delete-reagent" data-act="delete-reagent" hidden>删除</button>
+        </div>
+      </form>`;
+}
+function showReagentKind(category) {
+  const kind = categoryKind(category);
+  document.querySelectorAll("#reagent-form [data-kind]").forEach((node) => { node.hidden = node.dataset.kind !== kind; });
+}
+function field(name) {
+  return $("#reagent-form").elements.namedItem(name);
+}
+function reagentPayload() {
+  const category = field("category").value;
+  const payload = {
+    name: field("name").value,
+    category,
+    storage: field("storage").value,
+    arrival_date: field("arrival_date").value,
+    open_date: field("open_date").value,
+    location: field("location").value,
+    status: field("status").value,
+    quantity_note: field("quantity_note").value,
+    effect: field("effect").value,
+    effect_note: field("effect_note").value,
+    extra_info: field("extra_info").value,
+  };
+  const kind = categoryKind(category);
+  if (kind === "试剂盒") {
+    payload.kit_for = field("kit_for").value;
+    payload.brand = field("brand").value;
+    payload.catalog_no = field("catalog_no").value;
+    payload.lot = field("lot").value;
+  } else if (kind === "引物") {
+    payload.gene = field("gene").value;
+    payload.seq_f = field("seq_f").value;
+    payload.seq_r = field("seq_r").value;
+    payload.product_bp = field("product_bp").value;
+    payload.primer_source = field("primer_source").value;
+    payload.purification = field("purification").value;
+    payload.conc_note = field("conc_note").value;
+  } else if (kind === "一般试剂") {
+    payload.brand = field("brand_general").value;
+    payload.catalog_no = field("catalog_general").value;
+    payload.lot = field("lot_general").value;
+    payload.spec_note = field("spec_note").value;
+  } else if (kind === "抗体") {
+    payload.target = field("target").value;
+    payload.clone_id = field("clone_id").value;
+    payload.host = field("host").value;
+    payload.brand = field("brand_ab").value;
+    payload.catalog_no = field("catalog_ab").value;
+    payload.lot = field("lot_ab").value;
+  }
+  return payload;
+}
+function assignField(name, value) {
+  const input = field(name);
+  if (input) input.value = value ?? "";
+}
+function fillReagent(item) {
+  $("#reagent-form").reset();
+  $("#reagent-title").textContent = item ? "编辑试剂" : "新试剂";
+  $("#delete-reagent").hidden = !item;
+  $("#reagent-form").querySelector("[data-act=save-reagent]").textContent = item ? "保存修改" : "登记";
+  if (!item) {
+    const first = optLabels("reagent_categories", CATEGORIES)[0];
+    const storage = optLabels("storage_conditions", STORAGES);
+    assignField("category", first);
+    assignField("storage", storage.includes("-20℃") ? "-20℃" : storage[0]);
+    showReagentKind(first);
+    return;
+  }
+  ["name", "category", "storage", "arrival_date", "open_date", "location", "status", "quantity_note", "effect", "effect_note", "extra_info", "kit_for", "gene", "seq_f", "seq_r", "product_bp", "primer_source", "purification", "conc_note", "target", "clone_id", "host", "spec_note"].forEach((name) => assignField(name, item[name]));
+  const kind = categoryKind(item.category);
+  if (kind === "一般试剂") {
+    assignField("brand_general", item.brand);
+    assignField("catalog_general", item.catalog_no);
+    assignField("lot_general", item.lot);
+  } else if (kind === "抗体") {
+    assignField("brand_ab", item.brand);
+    assignField("catalog_ab", item.catalog_no);
+    assignField("lot_ab", item.lot);
+  } else {
+    assignField("brand", item.brand);
+    assignField("catalog_no", item.catalog_no);
+    assignField("lot", item.lot);
+  }
+  showReagentKind(item.category);
+}
+function cellOf(item, id) {
+  if (id === "name") return esc(item.name);
+  if (id === "marker") return esc(item.gene || item.target || "—");
+  if (id === "status" || id === "effect") return pill(item[id]);
+  return esc(item[id] || "—");
+}
+function renderLedgerRows() {
+  const columns = visibleColumns();
+  const category = $("#filter-category").value;
+  const storage = $("#filter-storage").value;
+  const status = $("#filter-status").value;
+  const list = state.reagents.filter((item) =>
+    (!category || item.category === category) && (!storage || item.storage === storage) && (!status || item.status === status));
+  $("#ledger-head").innerHTML = `<tr>${columns.map(([, label]) => `<th>${label}</th>`).join("")}</tr>`;
+  $("#ledger-body").innerHTML = list.map((item) => `<tr class="clickable ${item.id === state.reagentId ? "active" : ""}" data-act="edit-reagent" data-id="${item.id}">
+    ${columns.map(([id]) => `<td>${cellOf(item, id)}</td>`).join("")}
+  </tr>`).join("") || `<tr><td colspan="${columns.length}">没有符合筛选的试剂。</td></tr>`;
+}
+
+function renderProjects() {
+  main().innerHTML = `
+    <div class="page-head">
+      <div>
+        <h1>实验项目</h1>
+        <p class="lede">一个项目先设计分组，再把样本和生物材料入库。qPCR 这类具体实验之后再加到项目下面。</p>
+      </div>
+    </div>
+    <div class="cards">
+      ${state.projects.map((item) => `<button type="button" class="card project-card" data-act="open-project" data-id="${item.id}">
+        <strong>${esc(item.title)}</strong>
+        <div class="row" style="margin-top:8px"><span class="pill teal">${esc(item.project_type)}</span>
+        <span class="help">分组 ${item.counts.groups} · 样本 ${item.counts.samples} · 流程 ${item.counts.workflows}</span></div>
+      </button>`).join("") || `<div class="help">还没有项目。</div>`}
+    </div>`;
+}
+
+function renderProject() {
+  const project = state.project.project;
+  main().innerHTML = `
+    <div class="detail-head">
+      <div>
+        <button type="button" class="btn-ghost small" data-act="back-projects">返回项目</button>
+        <h1 style="margin-top:8px">${esc(project.title)}</h1>
+        <p class="help">${esc(project.project_type)} · ${esc(project.note || "")}</p>
+      </div>
+      <button type="button" class="btn-danger" data-act="delete-project">删除项目</button>
+    </div>
+    <div class="steps">
+      ${[["groups", "01 分组设计"], ["samples", "02 材料与入库"], ["studies", "03 下属实验"]].map(([id, label]) =>
+        `<button type="button" data-act="section" data-section="${id}" class="${state.section === id ? "active" : ""}">${label}</button>`).join("")}
+    </div>
+    <div id="section"></div>`;
+  const node = $("#section");
+  if (state.section === "groups") node.innerHTML = groupsSection();
+  else if (state.section === "samples") node.innerHTML = samplesSection();
+  else node.innerHTML = studiesSection();
+}
+function groupsSection() {
+  return `<section class="card stack">
+    <h2>预定分组</h2>
+    <p class="help">样本入库前先定分组。短码会写在样本上，例如 T、C。</p>
+    <div class="row">
+      <label>名称<input id="group-name" placeholder="处理"></label>
+      <label>短码<input id="group-code" placeholder="T"></label>
+      <button type="button" class="btn" data-act="add-group">添加分组</button>
+    </div>
+    <table><thead><tr><th>短码</th><th>名称</th><th></th></tr></thead>
+    <tbody>${state.project.groups.map((item) => `<tr><td>${esc(item.code || "—")}</td><td>${esc(item.name)}</td>
+      <td><button type="button" class="btn-danger small" data-act="delete-group" data-id="${item.id}">删除</button></td></tr>`).join("")
+      || `<tr><td colspan="3">还没有分组。</td></tr>`}</tbody></table>
+  </section>`;
+}
+function samplesSection() {
+  const types = state.project.material_types;
+  return `<div class="stack">
+    <section class="card stack">
+      <h2>生物材料种类</h2>
+      <p class="help">短码接在样本编号后面。全血用 b，则 T1 的全血编号是 T1b。同一种材料再次入库会变成 T1b-2。</p>
+      <div class="row">
+        <label>名称<input id="material-name" placeholder="全血"></label>
+        <label>短码<input id="material-code" placeholder="b"></label>
+        <button type="button" class="btn" data-act="add-material">添加种类</button>
+      </div>
+      <div class="row">${types.map((item) => `<span class="pill">${esc(item.name)} · ${esc(item.code)}
+        <button type="button" data-act="delete-material" data-id="${item.id}" style="border:0;background:transparent;color:inherit">×</button></span>`).join("") || `<span class="help">先添加全血、血清这类材料。</span>`}</div>
+    </section>
+    <section class="card stack">
+      <h2>批量入库</h2>
+      <p class="help">同一分组、同一种材料一次入库。起止编号会写成 T1、T2 这样的列表，也可以直接粘贴 T1-T40。已有编号只会追加材料。</p>
+      <div class="grid-3">
+        <label>分组<select id="batch-group">${options(state.project.groups.map((item) => ({ value: item.id, label: `${item.code || ""} ${item.name}`.trim() })), "", "选择")}</select></label>
+        <label>前缀<input id="batch-prefix" placeholder="T"></label>
+        <label>入库日期<input id="batch-date" type="date" value="${today()}"></label>
+        <label>从<input id="batch-start" type="number" min="1" step="1" placeholder="1"></label>
+        <label>到<input id="batch-end" type="number" min="1" step="1" placeholder="40"></label>
+        <div class="row" style="align-self:end"><button type="button" class="btn-ghost" data-act="fill-batch-codes">生成编号</button></div>
+      </div>
+      <label>编号<textarea id="batch-codes" placeholder="T1-T40&#10;或每行一个编号"></textarea></label>
+      <p class="help" id="batch-count">还没有编号</p>
+      <div id="batch-lines">${stockLine().replace("stock-line", "batch-line")}</div>
+      <div class="row"><button type="button" class="btn-ghost" data-act="add-batch-line">再加一种材料</button>
+        <button type="button" class="btn" data-act="save-batch">批量入库</button></div>
+    </section>
+    <section class="card stack">
+      <h2>单个入库</h2>
+      <div class="grid-3">
+        <label>样本编号<input id="stock-code" placeholder="T1"></label>
+        <label>分组<select id="stock-group">${options(state.project.groups.map((item) => ({ value: item.id, label: `${item.code || ""} ${item.name}`.trim() })), "", "选择")}</select></label>
+        <label>入库日期<input id="stock-date" type="date" value="${today()}"></label>
+      </div>
+      <div id="stock-lines">${stockLine()}</div>
+      <div class="row"><button type="button" class="btn-ghost" data-act="add-stock-line">再加一种材料</button>
+        <button type="button" class="btn" data-act="save-stock">入库</button></div>
+    </section>
+    <section class="card">
+      <h2>样本与材料</h2>
+      ${sampleBoard()}
+    </section>
+  </div>`;
+}
+const UNITS = ["μL", "mL", "g", "份"];
+function unitOptions(selected = "μL", allowed = optLabels("quantity_units", UNITS)) {
+  return allowed.map((unit) => `<option ${unit === selected ? "selected" : ""}>${unit}</option>`).join("");
+}
+function stockLine() {
+  const types = state.project.material_types;
+  return `<div class="stock-line" style="margin-top:8px">
+    <label>材料<select data-field="material_type_id">${options(types.map((item) => ({ value: item.id, label: `${item.name} (${item.code})` })), "", "选择")}</select></label>
+    <label>数量<span class="qty-pair"><input data-field="volume" type="number" min="0" step="any"><select data-field="unit">${unitOptions("μL")}</select></span></label>
+    <label>位置<input data-field="location" placeholder="血样盒 A"></label>
+  </div>`;
+}
+function expandCodes(text) {
+  const codes = [];
+  for (const part of text.split(/[\s,，;；]+/).map((item) => item.trim()).filter(Boolean)) {
+    const range = part.match(/^([A-Za-z_]*)(\d+)\s*[-~～到]\s*([A-Za-z_]*)(\d+)$/);
+    if (!range) {
+      codes.push(part);
+      continue;
+    }
+    const prefix = range[1] || range[3];
+    if (range[1] && range[3] && range[1].toLowerCase() !== range[3].toLowerCase()) {
+      throw new Error(`${part} 的前后缀不一致`);
+    }
+    const start = Number(range[2]);
+    const end = Number(range[4]);
+    const low = Math.min(start, end);
+    const high = Math.max(start, end);
+    if (high - low > 500) throw new Error("一次不要展开超过 500 个编号");
+    for (let number = low; number <= high; number += 1) codes.push(`${prefix}${number}`);
+  }
+  return [...new Set(codes)];
+}
+function materialName(id) {
+  return state.project.material_types.find((item) => item.id === id)?.name || "";
+}
+function sampleBoard() {
+  if (!state.project.samples.length) return `<p class="help">还没有入库样本。</p>`;
+  const grouped = state.project.groups.map((group) => ({
+    title: `${group.code || ""} ${group.name}`.trim(),
+    samples: state.project.samples.filter((sample) => sample.group_id === group.id),
+  })).filter((group) => group.samples.length);
+  const loose = state.project.samples.filter((sample) => !state.project.groups.some((group) => group.id === sample.group_id));
+  if (loose.length) grouped.push({ title: "未分组", samples: loose });
+  return grouped.map((group) => `<div class="group-board"><h3>${esc(group.title)}</h3><div class="sample-grid">${group.samples
+    .slice().sort((a, b) => a.code.localeCompare(b.code, "zh", { numeric: true }))
+    .map(sampleTile).join("")}</div></div>`).join("");
+}
+function sampleTile(sample) {
+  const stocks = state.project.lots.filter((lot) => lot.sample_id === sample.id && lot.level === "stock");
+  const lines = stocks.map((lot) => `${materialName(lot.material_type_id) || "材料"} ${qty(lot.remaining_ul, lot.unit)}`);
+  return `<button type="button" class="sample-tile" data-act="open-sample" data-id="${sample.id}">
+    <em>${esc(sample.received_date || "未填日期")}</em>
+    <strong>${esc(sample.code)}</strong>
+    ${lines.map((line) => `<span>${esc(line)}</span>`).join("") || `<span>尚未入库</span>`}
+  </button>`;
+}
+function childLots(parentId) {
+  return state.project.lots.filter((lot) => lot.parent_lot_id === parentId);
+}
+function lotBranch(lot) {
+  const kind = lot.level === "stock" ? (materialName(lot.material_type_id) || "材料") : lot.level === "rna" ? "RNA" : "cDNA";
+  const detail = [`剩余 ${qty(lot.remaining_ul, lot.unit)}`];
+  if (lot.concentration) detail.push(`${num(lot.concentration)} ng/μL`);
+  if (lot.location) detail.push(lot.location);
+  const children = childLots(lot.id).map(lotBranch).join("");
+  return `<div class="branch"><div class="branch-head"><strong>${esc(lot.lot_code)}</strong><span class="pill">${esc(kind)}</span><span class="help">${esc(detail.join(" · "))}</span></div>
+    ${children ? `<div class="branch-children">${children}</div>` : ""}</div>`;
+}
+function sampleSheet(sample) {
+  const roots = state.project.lots.filter((lot) => lot.sample_id === sample.id && lot.level === "stock");
+  return `<div class="sheet-head"><div><h2>${esc(sample.code)}</h2>
+    <p class="help">${esc(`${sample.group_code || ""} ${sample.group_name || ""}`.trim())}${sample.received_date ? ` · ${esc(sample.received_date)}` : ""}</p></div>
+    <button type="button" class="icon-close" data-act="close-sheet" aria-label="关闭">×</button></div>
+    ${roots.map(lotBranch).join("") || `<p class="help">还没有直接收集的材料。</p>`}`;
+}
+function studiesSection() {
+  return `<section class="card stack">
+    <h2>下属实验</h2>
+    <p class="help">目前可以添加 qPCR。它包含 RNA 提取、反转录、孔板，以及按孔号对齐的相对表达。</p>
+    <div class="row"><label>名称<input id="workflow-name" value="qPCR"></label>
+      <label>类型<select id="workflow-kind">${(state.options?.workflow_types || [{ id: "qpcr", label: "qPCR" }]).map((item) => `<option value="${esc(item.id)}">${esc(item.label)}</option>`).join("")}</select></label>
+      <button type="button" class="btn" data-act="add-workflow">添加流程</button></div>
+    <div class="cards">${state.project.workflows.map((item) => `<button type="button" class="card project-card" data-act="open-workflow" data-id="${item.id}">
+      <strong>${esc(item.name)}</strong><div class="row" style="margin-top:6px"><span class="pill teal">${esc(workflowLabel(item.kind))}</span><span class="help">${item.runs.length} 次记录</span></div></button>`).join("")
+      || `<span class="help">还没有流程。</span>`}</div>
+  </section>`;
+}
+
+function renderWorkflow() {
+  const workflow = currentWorkflow();
+  main().innerHTML = `
+    <div class="detail-head">
+      <div>
+        <button type="button" class="btn-ghost small" data-act="back-project">返回 ${esc(state.project.project.title)}</button>
+        <h1 style="margin-top:8px">${esc(workflow.name)}</h1>
+        <p class="help">提取、反转录和孔板按日期各记一次，材料编号前后衔接。</p>
+      </div>
+      <button type="button" class="btn-danger" data-act="delete-workflow">删除这个流程</button>
+    </div>
+    <div class="steps">
+      ${[["rna", "RNA 提取"], ["rt", "反转录"], ["qpcr", "qPCR"], ["analysis", "分析"]].map(([id, label]) =>
+        `<button type="button" data-act="step" data-step="${id}" class="${state.step === id ? "active" : ""}">${label}</button>`).join("")}
+    </div>
+    <div id="step"></div>`;
+  $("#step").innerHTML = state.step === "rna" ? rnaStep() : state.step === "rt" ? rtStep() : state.step === "qpcr" ? qpcrStep() : analysisStep();
+  if (state.step === "qpcr") { renderGrid(); renderMix(); }
+}
+function runCodes(run) {
+  const fromInputs = [...new Set((run.inputs || []).map((item) => sampleOf(item.sample_id)?.code).filter(Boolean))];
+  const codes = fromInputs.length ? fromInputs : [...new Set((run.wells || []).map((well) => well.label).filter(Boolean))];
+  return codes.sort((a, b) => a.localeCompare(b, "zh", { numeric: true }));
+}
+function runTile(run) {
+  const codes = runCodes(run);
+  const shown = codes.slice(0, 6).join(" ");
+  const kind = run.step === "qpcr" ? (run.title || "孔板") : run.step === "rt" ? "反转录" : "RNA 提取";
+  return `<button type="button" class="sample-tile" data-act="open-run" data-id="${run.id}">
+    <em>${esc(run.run_date || "未填日期")}</em>
+    <strong>${esc(shown || run.title || kind)}</strong>
+    <span>${esc(kind)}${codes.length ? ` · ${codes.length} 个样本` : ""}</span>
+  </button>`;
+}
+function completedBoard(step) {
+  const runs = currentWorkflow().runs.filter((run) => run.step === step);
+  if (!runs.length) return "";
+  return `<section class="card"><h2>已完成</h2><div class="sample-grid">${runs.map(runTile).join("")}</div></section>`;
+}
+function runSheet(run) {
+  const kind = run.step === "qpcr" ? (run.title || "孔板") : run.step === "rt" ? "反转录" : "RNA 提取";
+  const codes = runCodes(run);
+  let body = "";
+  if (run.step === "rt" && run.calc) body = rtSummary(run.calc);
+  else if (run.step === "qpcr") {
+    const genes = [...new Set((run.wells || []).map((well) => well.gene).filter(Boolean))];
+    body = `<p class="help">${run.wells.length} 个孔已设计${genes.length ? ` · 基因 ${esc(genes.join("、"))}` : ""}</p>`;
+  } else {
+    body = `<p class="help">取用 ${run.inputs.map((item) => `${esc(item.lot_code)} ${qty(item.volume_used_ul, item.unit)}`).join("， ") || "无"}</p>
+      <p class="help">得到 ${run.outputs.map((item) => `${esc(item.lot_code)} ${qty(item.remaining_ul, item.unit)}${item.concentration ? ` · ${num(item.concentration)} ng/μL` : ""}`).join("， ") || "无"}</p>`;
+  }
+  return `<div class="sheet-head"><div><h2>${esc(run.run_date || "未填日期")} · ${esc(kind)}</h2>
+    <p class="help">${esc(codes.join("、") || "没有样本编号")}</p></div>
+    <button type="button" class="icon-close" data-act="close-sheet" aria-label="关闭">×</button></div>
+    ${body}
+    <div class="row" style="margin-top:14px">
+      <button type="button" class="btn" data-act="edit-run" data-id="${run.id}">修改</button>
+      ${run.step === "qpcr" ? `<button type="button" class="btn-ghost" data-act="print-run" data-id="${run.id}">打印孔板</button><button type="button" class="btn-ghost" data-act="pdf-run" data-id="${run.id}">生成 PDF</button>` : ""}
+      ${run.step === "rt" ? `<button type="button" class="btn-ghost" data-act="print-run" data-id="${run.id}">打印八联排</button><button type="button" class="btn-ghost" data-act="pdf-run" data-id="${run.id}">生成 PDF</button>` : ""}
+      <button type="button" class="btn-danger" data-act="delete-run" data-id="${run.id}">删除这次记录</button>
+    </div>`;
+}
+function rtSummary(plan) {
+  const pool = plan.pool || {};
+  return `<div class="pool" style="margin-top:10px">
+    ${[["Buffer", pool.buffer_ul], ["dNTP", pool.dntp_ul], ["随机引物", pool.primer_ul], ["酶", pool.enzyme_ul], ["合计", pool.mix_ul]].map(([label, value]) =>
+      `<div class="stat"><b>${num(value)}</b><span class="help">${label} μL</span></div>`).join("")}
+  </div>
+  <table style="margin-top:8px"><thead><tr><th>RNA</th><th class="num">取用</th><th class="num">水</th><th>说明</th></tr></thead>
+  <tbody>${(plan.tubes || []).map((tube) => `<tr><td>${esc(tube.code)}</td><td class="num">${num(tube.rna_ul)}</td><td class="num ${tube.ok ? "" : "bad-text"}">${num(tube.water_ul)}</td><td class="${tube.ok ? "" : "bad-text"}">${esc(tube.note || "可做")}</td></tr>`).join("")}</tbody></table>`;
+}
+function lotChoices(lots, fields) {
+  if (!lots.length) return `<p class="help">没有可选材料。</p>`;
+  return `<div class="choices">${lots.map((lot) => `<label class="choice" style="grid-template-columns:18px 1fr ${fields}">
+    <input type="checkbox" data-lot="${lot.id}">
+    <span>${esc(lot.lot_code)} <span class="help">剩 ${vol(lot.remaining_ul)}${lot.concentration ? ` · ${num(lot.concentration)} ng/μL` : ""}</span></span>
+    ${fields.includes("90px") ? `<input data-used="${lot.id}" type="number" min="0" step="any" placeholder="取用" title="取用体积，单位见右侧">` : ""}
+    ${fields.includes("70px") ? `<input data-conc="${lot.id}" type="number" min="0" step="any" placeholder="ng/μL">` : ""}
+    ${fields.includes("70px 70px") ? `<input data-out="${lot.id}" type="number" min="0" step="any" placeholder="得到 μL">` : ""}
+  </label>`).join("")}</div>`;
+}
+function lotsFor(sampleId, level) {
+  return state.project.lots.filter((lot) => lot.sample_id === sampleId && lot.level === level && lot.remaining_ul > 0
+    && (level === "stock" || lot.workflow_id === state.workflowId));
+}
+function isAvailable(kind, sampleId) {
+  if (kind === "rna") return lotsFor(sampleId, "stock").length > 0;
+  if (kind === "rt") return lotsFor(sampleId, "rna").length > 0;
+  return lotsFor(sampleId, "cdna").length > 0;
+}
+function editing(step) {
+  return state.editRun && state.editRun.step === step ? state.editRun : null;
+}
+function runLocked(run) {
+  const outputIds = new Set((run.outputs || []).map((item) => item.id));
+  if (!outputIds.size) return false;
+  return state.project.workflows.some((workflow) => workflow.runs.some((item) => item.id !== run.id && (
+    (item.inputs || []).some((input) => outputIds.has(input.lot_id))
+    || (item.wells || []).some((well) => outputIds.has(well.lot_id))
+  )));
+}
+function reservedAmount(lotId) {
+  if (!state.editRun) return 0;
+  const input = (state.editRun.inputs || []).find((item) => item.lot_id === lotId);
+  return input?.volume_used_ul || 0;
+}
+function candidateLots(kind) {
+  return state.project.lots.filter((lot) => {
+    if (kind === "rna" && lot.level !== "stock") return false;
+    if (kind === "rt" && (lot.level !== "rna" || lot.workflow_id !== state.workflowId)) return false;
+    if (kind === "qpcr" && (lot.level !== "cdna" || lot.workflow_id !== state.workflowId)) return false;
+    return (lot.remaining_ul || 0) + reservedAmount(lot.id) > 0;
+  }).slice().sort((a, b) => (sampleOf(a.sample_id)?.code || "").localeCompare(sampleOf(b.sample_id)?.code || "", "zh", { numeric: true }) || a.lot_code.localeCompare(b.lot_code, "zh", { numeric: true }));
+}
+function selectedItems(kind) {
+  return kind === "qpcr" ? (state.qpcrDraft?.lines || []) : state.added[kind];
+}
+function refreshPicked(kind) {
+  const box = $(`#picked-${kind}`);
+  if (!box) return;
+  box.innerHTML = addedRows(kind);
+  const hint = box.previousElementSibling?.querySelector(".help");
+  const count = selectedItems(kind).length;
+  if (hint) hint.textContent = count ? `已选 ${count} 个材料` : "还没有选择";
+}
+function pickerHtml(kind) {
+  const count = selectedItems(kind).length;
+  return `<div class="row"><button type="button" class="btn" data-act="open-picker" data-picker="${kind}">选择样本</button>
+    <span class="help">${count ? `已选 ${count} 个材料` : "还没有选择"}</span></div>`;
+}
+function addedRows(kind) {
+  const items = selectedItems(kind);
+  if (!items.length) return `<p class="help">点「选择样本」，在窗口里点选这次要做的材料。</p>`;
+  if (kind === "qpcr") {
+    const names = items.map((item) => sampleOf(item.sample_id)?.code || item.label).filter(Boolean);
+    return `<p class="help">已选 ${items.length} 个：${esc(names.join("、"))}。9 μL 稀释后加样不扣库存。</p>`;
+  }
+  return items.map((item, index) => {
+    const lot = state.project.lots.find((entry) => entry.id === item.lot_id);
+    const extra = kind === "rna"
+      ? `<input data-added-field="conc" type="number" min="0" step="any" value="${esc(item.conc || "")}" placeholder="浓度 ng/μL">`
+      : kind === "qpcr"
+        ? `<input data-use="${index}" type="number" min="0" step="any" value="${esc(item.use || "")}" placeholder="取用 μL，可空">`
+        : "";
+    return `<div class="added-row" data-added-kind="${kind}" data-added-index="${index}">
+      <strong>${esc(sampleOf(item.sample_id)?.code || "")}</strong>
+      <span class="help">${esc(lot?.lot_code || "")} · 可用 ${esc(qty((lot?.remaining_ul || 0) + reservedAmount(item.lot_id), lot?.unit))}</span>
+      ${extra}
+      <button type="button" class="btn-ghost small" data-act="remove-added" data-picker="${kind}" data-index="${index}">移除</button>
+    </div>`;
+  }).join("");
+}
+function pickerSheet(kind) {
+  const lots = candidateLots(kind);
+  const groups = [];
+  for (const group of state.project.groups) {
+    const rows = lots.filter((lot) => sampleOf(lot.sample_id)?.group_id === group.id);
+    if (rows.length) groups.push({ title: `${group.code || ""} ${group.name}`.trim(), rows });
+  }
+  const loose = lots.filter((lot) => !state.project.groups.some((group) => group.id === sampleOf(lot.sample_id)?.group_id));
+  if (loose.length) groups.push({ title: "未分组", rows: loose });
+  const body = groups.map((group) => `<div><h3>${esc(group.title)}</h3><div class="pick-grid">${group.rows.map((lot) => {
+    const sample = sampleOf(lot.sample_id);
+    const selected = state.pickIds?.has(lot.id) ? " selected" : "";
+    const kindName = lot.level === "stock" ? (materialName(lot.material_type_id) || "材料") : lot.level === "rna" ? "RNA" : "cDNA";
+    return `<button type="button" class="pick-lot${selected}" data-act="toggle-lot" data-id="${lot.id}">
+      <strong>${esc(sample?.code || lot.lot_code)}</strong>
+      <span>${esc(lot.lot_code)} · ${esc(kindName)}</span>
+      <span>可用 ${esc(qty((lot.remaining_ul || 0) + reservedAmount(lot.id), lot.unit))}${lot.concentration ? ` · ${num(lot.concentration)} ng/μL` : ""}</span>
+    </button>`;
+  }).join("")}</div></div>`).join("") || `<p class="help">这一步还没有可做的材料。</p>`;
+  return `<div class="sheet-head"><div><h2>选择样本</h2><p class="help" id="pick-count">已选 ${state.pickIds?.size || 0} 个</p></div>
+    <button type="button" class="icon-close" data-act="close-sheet" aria-label="关闭">×</button></div>
+    <div class="pick-board">${body}</div>
+    <div class="row" style="margin-top:14px"><button type="button" class="btn" data-act="apply-picker" data-picker="${kind}">用这些样本</button></div>`;
+}
+function rnaStep() {
+  const kits = state.reagents.filter((item) => item.category === "试剂盒");
+  const run = editing("rna");
+  const used = run?.inputs?.[0]?.volume_used_ul ?? "";
+  const out = run?.outputs?.[0]?.volume_ul ?? "";
+  return `<div class="stack">
+    <form class="card stack" id="rna-form">
+      <h2>${run ? "修改这次提取" : "今天的提取"}</h2>
+      <div class="grid-3">
+        <label>日期<input name="run_date" type="date" value="${esc(run?.run_date || today())}"></label>
+        <label>试剂盒<select name="reagent_id">${options(kits.map((item) => ({ value: item.id, label: item.name })), run?.reagent_id || "", "不指定")}</select></label>
+        <label>备注<input name="note" value="${esc(run?.note || "")}"></label>
+        <label>每种材料取用<span class="qty-pair"><input name="used" type="number" min="0" step="any" value="${esc(used)}"><select name="used_unit">${unitOptions("μL")}</select></span></label>
+        <label>每管得到 RNA μL<input name="out_volume" type="number" min="0" step="any" value="${esc(out)}"></label>
+        <label>RNA 位置<input name="location" value="${esc(run?.outputs?.[0]?.location || "")}"></label>
+      </div>
+      <p class="help">取用量和得到的体积这次实验填一次，每个样本只填浓度。${run && runLocked(run) ? "这批 RNA 已经用于后续实验，保存时只会更新浓度、日期和备注。" : ""}</p>
+      ${pickerHtml("rna")}
+      <div id="picked-rna">${addedRows("rna")}</div>
+      <div class="row"><button type="button" class="btn" data-act="save-rna">${run ? "保存修改" : "保存这次提取"}</button>
+        ${run ? `<button type="button" class="btn-ghost" data-act="cancel-edit">取消修改</button>` : ""}</div>
+    </form>
+    ${completedBoard("rna")}</div>`;
+}
+function rtStep() {
+  const kits = state.reagents.filter((item) => item.category === "试剂盒" && (item.kit_for === "逆转录" || item.kit_for === "其他"));
+  const run = editing("rt");
+  return `<div class="stack">
+    <form class="card stack" id="rt-form">
+      <h2>${run ? "修改这次反转录" : "今天的反转录"}</h2>
+      <p class="help">选择已经提出的 RNA。取用体积仍按浓度和模板量计算。${run && runLocked(run) ? "产物已经用于后续实验，要改样本需要先改后面的记录。" : ""}</p>
+      <div class="grid-3">
+        <label>日期<input name="run_date" type="date" value="${esc(run?.run_date || today())}"></label>
+        <label>试剂盒<select name="reagent_id">${options(kits.map((item) => ({ value: item.id, label: item.name })), run?.reagent_id || "", "不指定")}</select></label>
+        <label>反应体积 μL<input name="volume_ul" type="number" step="any" value="${esc(run?.volume_ul || 25)}"></label>
+        <label>每管 RNA μg<input name="mass_ug" type="number" step="any" value="${esc(run?.mass_ug || 0.5)}"></label>
+        <label>额外反应数<input name="extra_reactions" type="number" step="1" value="${esc(run?.extra_reactions ?? 1)}"></label>
+        <label>cDNA 体积 μL<input name="cdna_volume" type="number" step="any" value="${esc(run?.outputs?.[0]?.volume_ul || run?.volume_ul || 25)}"></label>
+      </div>
+      ${pickerHtml("rt")}
+      <div id="picked-rt">${addedRows("rt")}</div>
+      <div class="row"><button type="button" class="btn-ghost" data-act="preview-rt">计算预览</button>
+        <button type="button" class="btn-ghost" data-act="print-rt-draft">打印八联排</button>
+        <button type="button" class="btn-ghost" data-act="pdf-rt-draft">生成 PDF</button>
+        <button type="button" class="btn" data-act="save-rt">${run ? "保存修改" : "保存并扣减 RNA"}</button>
+        ${run ? `<button type="button" class="btn-ghost" data-act="cancel-edit">取消修改</button>` : ""}</div>
+      <div id="rt-preview"></div>
+    </form>
+    ${completedBoard("rt")}</div>`;
+}
+function analysisStep() {
+  const runs = (currentWorkflow()?.runs || []).filter((run) => run.step === "qpcr");
+  const genes = [...new Set(runs.flatMap((run) => (run.wells || []).map((well) => well.gene).filter(Boolean)))];
+  const groups = state.project.groups || [];
+  const files = state.cqFiles || {};
+  const plates = runs.map((run) => `<div class="row">
+      <strong style="min-width:8em">${esc(run.title || "孔板")}</strong>
+      <span class="help">${esc(run.run_date || "")}</span>
+      <input type="file" accept=".csv,.txt,.xlsx" data-cq-run="${run.id}">
+      <span class="help" data-cq-name="${run.id}">${esc(files[run.id]?.name || "选择这板的 Cq 文件")}</span>
+    </div>`).join("") || `<p class="help">先在 qPCR 步骤保存孔板。</p>`;
+  return `<section class="card stack"><h2>相对表达</h2>
+    <p class="help">每块板上传仪器导出的 Cq 表，表里要有 Well 和 Cq。孔号按 A01 这种写法对上设计图。先用各板 IRC 校正同一个基因，再算 ΔCq = 目标 − 内参，ΔΔCq = 样本 ΔCq − 对照组 ΔCq 的均值，相对表达 = 2^(−ΔΔCq)。IRC 不进入组间比较，也不设阴性对照。</p>
+    ${plates}
+    <div class="grid-2">
+      <label>内参基因<div class="row">${genes.map((gene) => `<label class="check"><input type="checkbox" data-ref-gene value="${esc(gene)}" ${gene.toLowerCase() === "gapdh" ? "checked" : ""}>${esc(gene)}</label>`).join("") || `<span class="help">孔板上还没有基因</span>`}</div></label>
+      <label>对照组<select id="control-group">${groups.map((group) => `<option value="${esc(group.code)}" ${group.code === "C" ? "selected" : ""}>${esc(group.code)} ${esc(group.name)}</option>`).join("")}</select></label>
+    </div>
+    <div class="row"><button type="button" class="btn" data-act="analyze-plates">计算相对表达</button></div>
+    <div id="analysis-result">${state.analysis ? analysisResultHtml(state.analysis) : ""}</div>
+  </section>`;
+}
+function analysisResultHtml(result) {
+  const plates = (result.plates || []).map((plate) => `<p class="help">${esc(plate.title)}：对上 ${plate.matched} 个孔${plate.missing ? `，${plate.missing} 个孔没有 Cq` : ""}${plate.unmatched ? `，文件里另有 ${plate.unmatched} 个孔不在设计图上` : ""}${plate.conflicts?.length ? `，${plate.conflicts.length} 处样本名和设计不一致` : ""}。</p>`).join("");
+  const irc = result.missing_irc?.length ? `<p class="bad-text">有 ${result.missing_irc.length} 个样本在所在板上缺少同基因 IRC，这些 Cq 没有做跨板校正。</p>` : "";
+  const flags = (result.technical || []).filter((row) => row.role !== "irc" && !row.usable && row.note);
+  const flagText = flags.length ? `<p class="help">质控提示 ${flags.length} 处，例如 ${esc(flags[0].label)} ${esc(flags[0].gene)}：${esc(flags[0].note)}。这些孔不进入相对表达。</p>` : "";
+  if (!result.expression?.length) {
+    return `${plates}${irc}${flagText}<p>还算不出 2^(−ΔΔCq)。需要至少一种目标基因，以及通过质控的内参。只有内参的板会先完成孔位对齐和 IRC 校正。</p>`;
+  }
+  const rows = result.expression.map((row) => `<tr><td>${esc(row.label)}</td><td>${esc(row.group_name)}</td><td>${esc(row.gene)}</td><td>${esc(row.dilution || "—")}</td><td class="num">${num(row.cq_cal, 3)}</td><td class="num">${num(row.delta_cq, 3)}</td><td class="num">${num(row.relative_expression, 3)}</td></tr>`).join("");
+  return `${plates}${irc}${flagText}<table><thead><tr><th>样本</th><th>组</th><th>基因</th><th>稀释</th><th>校正 Cq</th><th>ΔCq</th><th>相对表达</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function syncAdded(kind) {
+  document.querySelectorAll(`[data-added-kind="${kind}"]`).forEach((row) => {
+    const item = state.added[kind]?.[Number(row.dataset.addedIndex)];
+    if (!item) return;
+    row.querySelectorAll("[data-added-field]").forEach((input) => {
+      item[input.dataset.addedField] = input.dataset.addedField === "lot_id" ? Number(input.value) : input.value;
+    });
+  });
+}
+function ensureDraft() {
+  if (state.qpcrDraft) return;
+  state.qpcrDraft = {
+    title: `孔板 ${currentWorkflow().runs.filter((run) => run.step === "qpcr").length + 1}`,
+    date: today(),
+    orientation: "sample_row",
+    blockOrder: "dilution",
+    ircLotId: "",
+    replicates: 2,
+    extra: 0,
+    sybr: "",
+    note: "",
+    geneText: "",
+    genes: [],
+    dilutions: [],
+    lines: [],
+    wells: [], warning: "", tool: "edit", selected: null,
+  };
+}
+function plateLabel(lot, lots) {
+  const mates = lots.filter((item) => item.sample_id === lot.sample_id);
+  return mates.length > 1 ? lot.lot_code : (sampleOf(lot.sample_id)?.code || lot.lot_code);
+}
+function inferBlockOrder(wells) {
+  const seen = new Set();
+  const keys = [];
+  const sorted = [...wells].sort((a, b) => String(a.row || a.row_letter).localeCompare(String(b.row || b.row_letter)) || Number(a.col || a.col_num) - Number(b.col || b.col_num));
+  for (const well of sorted) {
+    const key = `${well.label}|${well.dilution || ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    keys.push({ label: well.label || "", dilution: well.dilution || "" });
+  }
+  let sameDilution = 0;
+  let sameSample = 0;
+  for (let index = 1; index < keys.length; index += 1) {
+    if (keys[index].dilution && keys[index].dilution === keys[index - 1].dilution) sameDilution += 1;
+    if (keys[index].label && keys[index].label === keys[index - 1].label) sameSample += 1;
+  }
+  return sameSample > sameDilution ? "sample" : "dilution";
+}
+function dilutionRows() {
+  const dilutions = state.qpcrDraft?.dilutions || [];
+  if (!dilutions.length) return `<p class="help">还没有稀释倍数。添加后，每个样本都会配上全部稀释倍数和全部基因。</p>`;
+  return dilutions.map((value, index) => `<div class="row"><input data-dilution-index="${index}" value="${esc(value)}" placeholder="例如 10倍 或 原液"><button type="button" class="btn-ghost small" data-act="remove-dilution" data-index="${index}">移除</button></div>`).join("");
+}
+function qpcrStep() {
+  ensureDraft();
+  const draft = state.qpcrDraft;
+  const sybr = state.reagents.filter((item) => item.category === "试剂盒" && item.kit_for === "qPCR");
+  const run = editing("qpcr");
+  return `<div class="stack">
+    <div class="split">
+      <section class="card stack">
+        <h2>${run ? "修改这块孔板" : "今天的孔板"}</h2>
+        <label>名称<input id="plate-title" value="${esc(draft.title)}"></label>
+        <label>日期<input id="plate-date" type="date" value="${esc(draft.date)}"></label>
+        <div class="grid-2">
+          <label>方向<select id="plate-orientation"><option value="sample_row" ${draft.orientation === "sample_row" ? "selected" : ""}>样本按行</option><option value="gene_row" ${draft.orientation === "gene_row" ? "selected" : ""}>基因按行</option><option value="strip8" ${draft.orientation === "strip8" ? "selected" : ""}>八联排</option></select></label>
+          <label>换行<select id="plate-block"><option value="dilution" ${draft.blockOrder !== "sample" ? "selected" : ""}>稀释优先</option><option value="sample" ${draft.blockOrder === "sample" ? "selected" : ""}>样本优先</option></select></label>
+          <label>重复<input id="plate-reps" type="number" min="1" value="${esc(draft.replicates)}"></label>
+        </div>
+        <p class="help">稀释优先时，先排完一种稀释的各个样本，再换下一种。样本按行或基因按行时，一组孔放不进同一行，复孔会改成同一列上下相邻。选八联排时，每一列就是一排 8 管，复孔在这一列里上下相邻，加样顺着一排往下走。</p>
+        <strong>cDNA</strong>
+        ${pickerHtml("qpcr")}
+        <div id="picked-qpcr">${addedRows("qpcr")}</div>
+        <label>跨板对照 IRC<select id="plate-irc">${options(candidateLots("qpcr").map((lot) => ({ value: lot.id, label: `${sampleOf(lot.sample_id)?.code || lot.lot_code} · ${lot.lot_code}` })), draft.ircLotId, "本板不加")}</select></label>
+        <p class="help">IRC 排在每种稀释的最前面，各块板用同一份材料时孔位一致。它只用于校正板间差异。</p>
+        <strong>稀释倍数</strong>
+        <div id="dilution-list">${dilutionRows()}</div>
+        <button type="button" class="btn-ghost small" data-act="add-dilution">添加稀释倍数</button>
+        <label>基因，每行一个<textarea id="gene-text">${esc(draft.geneText)}</textarea></label>
+        <button type="button" class="btn-ghost" data-act="check-genes">核对引物库存</button>
+        <div id="gene-check">${geneCheckHtml()}</div>
+        <button type="button" class="btn" data-act="generate-plate">生成排布</button>
+        <label>SYBR<select id="plate-sybr">${options(sybr.map((item) => ({ value: item.id, label: item.name })), draft.sybr, "不指定")}</select></label>
+        <label>每种工作液额外孔数<input id="extra-wells" type="number" min="0" value="${esc(draft.extra)}"></label>
+        <p class="help">每种稀释倍数都会套到全部已选样本、IRC 和全部基因上。9 μL 是稀释后的加样量，不自动扣 cDNA 库存。</p>
+        <div class="row"><button type="button" class="btn" data-act="save-plate">${run ? "保存修改" : "保存孔板"}</button>
+          <button type="button" class="btn-ghost" data-act="print-draft">黑白打印</button>
+          <button type="button" class="btn-ghost" data-act="pdf-draft">生成 PDF</button>
+          ${run ? `<button type="button" class="btn-ghost" data-act="cancel-edit">取消修改</button>` : ""}</div>
+      </section>
+      <section>
+        <div class="card">
+          <div class="row"><h2 style="margin:0">8 × 12</h2><span class="help" id="plate-warning"></span></div>
+          <div class="row">${[["edit", "点选"], ["paint", "连续填写"], ["erase", "橡皮"]].map(([id, label]) =>
+            `<button type="button" class="btn-ghost small ${draft.tool === id ? "active" : ""}" data-act="tool" data-tool="${id}">${label}</button>`).join("")}</div>
+          <div id="plate-grid"></div>
+          <div id="plate-inspector"></div>
+        </div>
+        <div id="plate-mix"></div>
+      </section>
+    </div>
+    ${completedBoard("qpcr")}</div>`;
+}
+function geneCheckHtml() {
+  const genes = state.qpcrDraft?.genes || [];
+  if (!genes.length) return "";
+  return `<table><tbody>${genes.map((gene) => `<tr><td>${esc(gene.gene)}</td><td class="${gene.ok ? "check-ok" : "check-no"}">${gene.ok ? `在库 · ${esc(gene.primer_name)}` : "台账里没有可用引物"}</td></tr>`).join("")}</tbody></table>`;
+}
+function syncDraft() {
+  const draft = state.qpcrDraft;
+  if (!draft || !$("#plate-title")) return;
+  draft.title = $("#plate-title").value;
+  draft.date = $("#plate-date").value;
+  draft.orientation = $("#plate-orientation").value;
+  draft.blockOrder = $("#plate-block")?.value || "dilution";
+  draft.ircLotId = $("#plate-irc")?.value || "";
+  draft.replicates = Number($("#plate-reps").value || 2);
+  draft.extra = Number($("#extra-wells").value || 0);
+  draft.sybr = $("#plate-sybr").value;
+  draft.geneText = $("#gene-text").value;
+  draft.dilutions = [...document.querySelectorAll("[data-dilution-index]")].map((input) => input.value);
+}
+function renderGrid() {
+  const draft = state.qpcrDraft;
+  const map = new Map(draft.wells.map((well) => [`${well.row}:${well.col}`, well]));
+  let html = `<div class="plate-tray"><div class="plate"><span></span>${Array.from({ length: 12 }, (_, index) => `<span class="colno">${index + 1}</span>`).join("")}`;
+  for (const row of "ABCDEFGH") {
+    html += `<span class="rowno">${row}</span>`;
+    for (let col = 1; col <= 12; col += 1) {
+      const key = `${row}:${col}`;
+      const well = map.get(key);
+      const selected = draft.selected === key ? " selected" : "";
+      if (!well) html += `<button type="button" class="well${selected}" data-act="well" data-key="${key}" aria-label="${row}${col}"></button>`;
+      else html += `<button type="button" class="well filled${selected}" style="--liquid:${colorFor(well.sample_id || well.label)}" data-act="well" data-key="${key}" title="${wellCode(row, col)} ${esc(well.label)} ${esc(well.dilution || "")} ${esc(well.gene)}">
+        <span>${esc(well.role === "irc" ? "IRC" : well.label)}${well.dilution ? ` ${esc(well.dilution)}` : ""}</span><span>${esc(well.gene)}</span></button>`;
+    }
+  }
+  const legend = [...new Map(draft.wells.map((well) => [`${well.label}|${well.dilution || ""}`, well])).values()];
+  html += `</div></div><div class="legend">${legend.map((well) => `<span><i style="background:${colorFor(well.sample_id || well.label)}"></i>${esc(well.label)}${well.dilution ? ` ${esc(well.dilution)}` : ""}</span>`).join("")}</div>`;
+  $("#plate-grid").innerHTML = html;
+  $("#plate-warning").textContent = draft.warning || `${draft.wells.length} 个孔`;
+  const lines = [...draft.lines];
+  if (draft.ircLotId && !lines.some((line) => Number(line.lot_id) === Number(draft.ircLotId))) {
+    const lot = state.project.lots.find((entry) => entry.id === Number(draft.ircLotId));
+    lines.unshift({ lot_id: Number(draft.ircLotId), label: lot ? `IRC · ${lot.lot_code}` : "IRC" });
+  }
+  const genes = draft.genes.filter((gene) => gene.gene);
+  const current = draft.wells.find((well) => `${well.row}:${well.col}` === draft.selected);
+  $("#plate-inspector").innerHTML = `<div class="grid-3" style="margin-top:10px">
+    <label>样本<select id="insp-sample">${options(lines.map((line) => ({ value: line.lot_id, label: line.label })), current?.lot_id || "", "选择")}</select></label>
+    <label>基因<select id="insp-gene">${options(genes.map((gene) => ({ value: gene.gene, label: gene.gene })), current?.gene || "", "选择")}</select></label>
+    <label>稀释<select id="insp-dilution">${options((draft.dilutions || []).filter(Boolean).map((item) => ({ value: item, label: item })), current?.dilution || "", "选择")}</select></label>
+  </div>
+  <div class="row" style="margin-top:8px"><button type="button" class="btn small" data-act="apply-well" ${draft.selected ? "" : "disabled"}>写入 ${esc(draft.selected ? draft.selected.replace(":", "") : "选中孔")}</button>
+    <button type="button" class="btn-ghost small" data-act="clear-well">清空此孔</button></div>`;
+}
+function renderMix() {
+  const draft = state.qpcrDraft;
+  const extra = Number($("#extra-wells")?.value ?? draft.extra ?? 0);
+  const genes = new Map();
+  const samples = new Map();
+  for (const well of draft.wells) {
+    genes.set(well.gene, (genes.get(well.gene) || 0) + 1);
+    const key = `${well.label}|${well.dilution || ""}`;
+    samples.set(key, { label: well.label, dilution: well.dilution || "", wells: (samples.get(key)?.wells || 0) + 1 });
+  }
+  $("#plate-mix").innerHTML = `<div class="mix-grid">
+    <section class="card"><h2>工作液 1</h2><p class="help">每孔 0.5 F + 0.5 R + 10 SYBR，单位 μL。</p>
+      <table><tbody>${[...genes.entries()].map(([gene, count]) => `<tr><td>${esc(gene)}</td><td class="num">${count}${extra ? `+${extra}` : ""} 孔</td><td class="num">F ${num(0.5 * (count + extra))}</td><td class="num">R ${num(0.5 * (count + extra))}</td><td class="num">SYBR ${num(10 * (count + extra))}</td></tr>`).join("")}</tbody></table></section>
+    <section class="card"><h2>工作液 2</h2><p class="help">每孔 9 μL 稀释后 cDNA。</p>
+      <table><tbody>${sampleMixRows(samples, extra, false)}</tbody></table></section>
+  </div>`;
+}
+function sampleMixRows(samples, extra, print) {
+  const rows = [...samples.values()];
+  if (!rows.length) return "";
+  const volumes = rows.map((item) => 9 * (item.wells + extra));
+  if (rows.length > 1 && volumes.every((value) => value === volumes[0])) {
+    return print
+      ? `<tr><td>各样本工作液 2 · ${rows.length} 个</td><td colspan="3">${num(volumes[0])} μL</td></tr>`
+      : `<tr><td>各样本</td><td>${rows.length} 个</td><td class="num">${num(volumes[0])} μL</td></tr>`;
+  }
+  return rows.map((item) => (
+    print
+      ? `<tr><td>${esc(item.label)} ${esc(item.dilution)}</td><td colspan="3">${num(9 * (item.wells + extra))} μL</td></tr>`
+      : `<tr><td>${esc(item.label)}</td><td>${esc(item.dilution || "—")}</td><td class="num">${num(9 * (item.wells + extra))} μL</td></tr>`
+  )).join("");
+}
+function wellCode(row, col) {
+  return `${row}${String(col).padStart(2, "0")}`;
+}
+function expandPlateLines(draft) {
+  const dilutions = (draft.dilutions || []).map((item) => item.trim()).filter(Boolean);
+  const ircId = Number(draft.ircLotId || 0);
+  const regular = draft.lines.filter((line) => Number(line.lot_id) !== ircId);
+  const sampleLines = draft.blockOrder === "sample"
+    ? regular.flatMap((line) => dilutions.map((dilution) => ({ ...line, dilution, role: "" })))
+    : dilutions.flatMap((dilution) => regular.map((line) => ({ ...line, dilution, role: "" })));
+  if (!ircId) return sampleLines;
+  const lot = state.project.lots.find((entry) => entry.id === ircId);
+  const irc = { lot_id: ircId, sample_id: lot?.sample_id || null, label: "IRC", group_name: "IRC", role: "irc" };
+  if (draft.blockOrder === "sample") return [...dilutions.map((dilution) => ({ ...irc, dilution })), ...sampleLines];
+  const ordered = [];
+  for (const dilution of dilutions) {
+    ordered.push({ ...irc, dilution });
+    for (const line of sampleLines) if (line.dilution === dilution) ordered.push(line);
+  }
+  return ordered;
+}
+function inspectorFields() {
+  const lotId = Number($("#insp-sample").value);
+  const geneName = $("#insp-gene").value;
+  if (!lotId || !geneName) throw new Error("先选择样本和基因");
+  const draft = state.qpcrDraft;
+  const line = draft.lines.find((item) => item.lot_id === lotId);
+  const irc = Number(draft.ircLotId) === lotId;
+  const lot = state.project.lots.find((entry) => entry.id === lotId);
+  const gene = draft.genes.find((item) => item.gene === geneName) || { gene: geneName, primer_id: null };
+  return {
+    lot_id: lotId,
+    sample_id: line?.sample_id || lot?.sample_id || null,
+    label: irc ? "IRC" : (line?.label || ""),
+    group_name: irc ? "IRC" : (line?.group_name || ""),
+    gene: gene.gene, primer_id: gene.primer_id || null, dilution: $("#insp-dilution").value.trim(), rep: null,
+    role: irc ? "irc" : "",
+  };
+}
+function writeWell(key, fields) {
+  const [row, colText] = key.split(":");
+  const col = Number(colText);
+  state.qpcrDraft.wells = state.qpcrDraft.wells.filter((well) => !(well.row === row && well.col === col));
+  if (fields) state.qpcrDraft.wells.push({ row, col, ...fields });
+  state.qpcrDraft.wells.sort((a, b) => a.row.charCodeAt(0) - b.row.charCodeAt(0) || a.col - b.col);
+}
+function printWells(meta, wells, extra) {
+  const map = new Map(wells.map((well) => [`${well.row || well.row_letter}:${well.col || well.col_num}`, well]));
+  let plate = `<table class="print-plate"><tr><th></th>${Array.from({ length: 12 }, (_, index) => `<th>${index + 1}</th>`).join("")}</tr>`;
+  for (const row of "ABCDEFGH") {
+    plate += `<tr><th>${row}</th>`;
+    for (let col = 1; col <= 12; col += 1) {
+      const well = map.get(`${row}:${col}`);
+      plate += `<td>${well ? `<span class="well-id">${wellCode(row, col)}</span><br>${esc(well.role === "irc" ? "IRC" : well.label)}<br>${esc(well.gene)}` : ""}</td>`;
+    }
+    plate += `</tr>`;
+  }
+  plate += `</table>`;
+  const genes = new Map();
+  const samples = new Map();
+  for (const well of wells) {
+    if (!well.gene) continue;
+    genes.set(well.gene, (genes.get(well.gene) || 0) + 1);
+    const key = `${well.label}|${well.dilution || ""}`;
+    samples.set(key, { label: well.label, dilution: well.dilution || "", wells: (samples.get(key)?.wells || 0) + 1 });
+  }
+  const mix = `<table class="print-mix"><tr><th>基因工作液 1</th><th>F</th><th>R</th><th>SYBR</th></tr>
+    ${[...genes.entries()].map(([gene, count]) => `<tr><td>${esc(gene)} · ${count + extra} 孔</td><td>${num(0.5 * (count + extra))}</td><td>${num(0.5 * (count + extra))}</td><td>${num(10 * (count + extra))}</td></tr>`).join("")}
+    <tr><th>样本工作液 2</th><th colspan="3">稀释后 cDNA</th></tr>
+    ${sampleMixRows(samples, extra, true)}</table>`;
+  const layoutNote = meta.orientation === "strip8" ? "每一列是一个八联排" : "孔号与仪器 Well 一致";
+  const html = `<h1>${esc(meta.title)}</h1><p>${esc(meta.date)} · ${esc(meta.project)} · ${layoutNote}</p>${plate}${mix}`;
+  const root = $("#print-root");
+  root.className = "print-qpcr";
+  root.innerHTML = html;
+  return html;
+}
+async function savePdf(name, orientation, html) {
+  const result = await api("POST", "/api/export-pdf", { name, orientation, html });
+  toast(`PDF 已放在「打印」文件夹：${result.name}`);
+  return result;
+}
+function printRt(meta, plan) {
+  const tubes = plan?.tubes || [];
+  const strips = [];
+  for (let index = 0; index < Math.max(tubes.length, 1); index += 8) strips.push(tubes.slice(index, index + 8));
+  const cellMm = Math.max(16, Math.min(34, Math.floor((220 - strips.length * 7) / strips.length)));
+  const fontPt = cellMm >= 28 ? 11 : cellMm >= 22 ? 9 : 8;
+  const rows = strips.map((strip, stripIndex) => {
+    const cells = Array.from({ length: 8 }, (_, col) => {
+      const tube = strip[col];
+      if (!tube) return `<td style="height:${cellMm}mm;font-size:${fontPt}pt"></td>`;
+      const sample = tube.sample_code || tube.code || "";
+      const lot = tube.code && tube.code !== sample ? `<div class="lot">${esc(tube.code)}</div>` : "";
+      const rna = tube.ok ? `${num(tube.rna_ul)} μL` : "—";
+      const water = tube.ok ? `${num(tube.water_ul)} μL` : esc(tube.note || "不能做");
+      return `<td style="height:${cellMm}mm;font-size:${fontPt}pt"><strong>${esc(sample)}</strong>${lot}<div>RNA ${rna}</div><div>水 ${water}</div></td>`;
+    }).join("");
+    return `<p class="strip-label">八联排 ${stripIndex + 1}</p><table class="print-strip"><tr>${cells}</tr></table>`;
+  }).join("");
+  const per = plan.per_tube || {};
+  const pool = plan.pool || {};
+  const poolCount = plan.pool_count ?? ((plan.ok_count || 0) + (plan.extra_reactions || 0));
+  const mixRows = [
+    ["Buffer", per.buffer_ul, pool.buffer_ul],
+    ["dNTP", per.dntp_ul, pool.dntp_ul],
+    ["随机引物", per.primer_ul, pool.primer_ul],
+    ["酶", per.enzyme_ul, pool.enzyme_ul],
+    ["合计", per.mix_ul, pool.mix_ul ?? pool.total_ul],
+  ];
+  const mix = `<table class="print-mix"><tr><th>试剂盒体系</th><th>每管 μL</th><th>预混 ${poolCount} 管 μL</th></tr>
+    ${mixRows.map(([label, each, total]) => `<tr><td>${label}</td><td>${num(each)}</td><td>${num(total)}</td></tr>`).join("")}</table>`;
+  const html = `<h1>${esc(meta.title || "反转录")}</h1><p>${esc(meta.date || "")} · ${esc(meta.project || "")} · 反应 ${num(plan.volume_ul)} μL · RNA ${num(plan.mass_ug)} μg</p>${rows}${mix}`;
+  const root = $("#print-root");
+  root.className = "print-rt";
+  root.innerHTML = html;
+  return html;
+}
+
+function optionEditor(title, help, key, paired = false) {
+  const items = state.options[key] || [];
+  const rows = items.map((item) => {
+    const value = paired ? item.label : item;
+    const extra = paired ? ` data-id="${esc(item.id)}"` : "";
+    return `<div class="row option-row"><input data-option="${key}" data-previous="${esc(value)}"${extra} value="${esc(value)}"><button type="button" class="btn-ghost small" data-act="remove-option">移除</button></div>`;
+  }).join("");
+  return `<section class="card stack"><h2>${title}</h2><p class="help">${help}</p><div data-option-list="${key}">${rows}</div>
+    <button type="button" class="btn-ghost small" data-act="add-option" data-key="${key}" data-paired="${paired ? "1" : ""}">加一项</button></section>`;
+}
+function renderSettings() {
+  main().innerHTML = `
+    <div class="page-head"><div><h1>选项</h1>
+      <p class="lede">这里的名称可以随时改，已有记录会跟着改。删除某一项时，如果还有记录在用，会停下来。新的实验流程可以先写上名字，标准步骤要之后再加进程序。</p></div></div>
+    <div class="stack">
+      ${optionEditor("试剂分类", "试剂盒、引物、抗体会带上各自的填写项。新加的分类先按一般试剂来记。", "reagent_categories", true)}
+      ${optionEditor("保存条件", "试剂台账的筛选项。", "storage_conditions")}
+      ${optionEditor("试剂盒用途", "只出现在试剂盒上。", "kit_uses")}
+      ${optionEditor("项目类型", "新建项目时选择。", "project_types")}
+      ${optionEditor("实验流程类型", "qPCR 已有标准流程。其它名称可以先加上。", "workflow_types", true)}
+      ${optionEditor("数量单位", "μL、mL、g、份要保留。可以再加单位。", "quantity_units")}
+      <div class="row"><button type="button" class="btn" data-act="save-options">保存选项</button></div>
+    </div>`;
+}
+function reveal(node) {
+  node.hidden = false;
+  node.classList.remove("open");
+  requestAnimationFrame(() => requestAnimationFrame(() => node.classList.add("open")));
+}
+function conceal(node) {
+  if (!node || node.hidden) return;
+  node.classList.remove("open");
+  window.setTimeout(() => {
+    if (!node.classList.contains("open")) node.hidden = true;
+  }, 230);
+}
+function openSheet(html) {
+  $("#sheet-body").innerHTML = html;
+  reveal($("#sheet"));
+}
+function closeSheet() {
+  conceal($("#sheet"));
+}
+function show() {
+  syncNav();
+  if (state.workflowId && state.project) renderWorkflow();
+  else if (state.project) renderProject();
+  else if (state.view === "settings") renderSettings();
+  else if (state.view === "projects") renderProjects();
+  else renderLedger();
+}
+
+const actions = {
+  "edit-reagent"(node) {
+    state.reagentId = Number(node.dataset.id);
+    openSheet(reagentFormHtml());
+    fillReagent(state.reagents.find((item) => item.id === state.reagentId));
+    renderLedgerRows();
+  },
+  "new-reagent"() {
+    state.reagentId = null;
+    openSheet(reagentFormHtml());
+    fillReagent(null);
+  },
+  async "save-reagent"() {
+    const payload = reagentPayload();
+    if (state.reagentId) await api("PUT", `/api/reagents/${state.reagentId}`, payload);
+    else {
+      const created = await api("POST", "/api/reagents", payload);
+      state.reagentId = created.id;
+    }
+    await refreshLists();
+    closeSheet();
+    if ($("#ledger-body")) renderLedgerRows();
+    toast("试剂已保存");
+  },
+  async "delete-reagent"() {
+    if (!state.reagentId || !confirm("删除这支试剂？")) return;
+    await api("DELETE", `/api/reagents/${state.reagentId}`);
+    state.reagentId = null;
+    closeSheet();
+    await refreshLists();
+    if ($("#ledger-body")) renderLedgerRows();
+  },
+  "open-project-dialog"() {
+    const select = $("#project-type");
+    select.innerHTML = optLabels("project_types", ["人群", "动物", "细胞"]).map((item) => `<option>${esc(item)}</option>`).join("");
+    reveal($("#project-dialog"));
+    window.setTimeout(() => $("#project-title").focus(), 40);
+  },
+  "close-sheet"() { closeSheet(); },
+  "open-sample"(node) {
+    const sample = state.project.samples.find((item) => item.id === Number(node.dataset.id));
+    if (sample) openSheet(sampleSheet(sample));
+  },
+  "open-run"(node) {
+    const run = currentWorkflow()?.runs.find((item) => item.id === Number(node.dataset.id));
+    if (run) openSheet(runSheet(run));
+  },
+  "add-option"(node) {
+    const key = node.dataset.key;
+    const paired = node.dataset.paired === "1";
+    const extra = paired ? ` data-id="custom-${Date.now()}"` : "";
+    node.previousElementSibling.insertAdjacentHTML("beforeend", `<div class="row option-row"><input data-option="${key}" data-previous=""${extra} value=""><button type="button" class="btn-ghost small" data-act="remove-option">移除</button></div>`);
+  },
+  "remove-option"(node) { node.closest(".option-row").remove(); },
+  async "save-options"() {
+    const payload = {};
+    const renames = {};
+    for (const input of document.querySelectorAll("[data-option]")) {
+      const key = input.dataset.option;
+      const value = input.value.trim();
+      if (!value) continue;
+      if (input.dataset.id) {
+        payload[key] = payload[key] || [];
+        payload[key].push({ id: input.dataset.id, label: value });
+      } else {
+        payload[key] = payload[key] || [];
+        payload[key].push(value);
+        if (input.dataset.previous && input.dataset.previous !== value) {
+          renames[key] = renames[key] || {};
+          renames[key][input.dataset.previous] = value;
+        }
+      }
+    }
+    payload.renames = renames;
+    state.options = await api("PUT", "/api/options", payload);
+    show();
+    toast("选项已保存");
+  },
+  "close-project-dialog"() { conceal($("#project-dialog")); },
+  async "create-project"() {
+    const created = await api("POST", "/api/projects", {
+      title: $("#project-title").value, project_type: $("#project-type").value, note: $("#project-note").value,
+    });
+    conceal($("#project-dialog"));
+    await refreshLists();
+    state.project = await api("GET", `/api/projects/${created.id}`);
+    state.view = "project";
+    state.section = "groups";
+    show();
+  },
+  async "open-project"(node) {
+    state.project = await api("GET", `/api/projects/${node.dataset.id}`);
+    state.view = "project";
+    state.section = "groups";
+    state.workflowId = null;
+    state.qpcrDraft = null;
+    show();
+  },
+  "back-projects"() { state.project = null; state.workflowId = null; state.view = "projects"; show(); },
+  async "delete-project"() {
+    if (!confirm("删除整个项目、样本和流程？")) return;
+    await api("DELETE", `/api/projects/${state.project.project.id}`);
+    state.project = null;
+    await refreshLists();
+    state.view = "projects";
+    show();
+  },
+  section(node) { state.section = node.dataset.section; renderProject(); },
+  async "add-group"() {
+    await api("POST", `/api/projects/${state.project.project.id}/groups`, { name: $("#group-name").value, code: $("#group-code").value });
+    await reloadProject();
+    show();
+  },
+  async "delete-group"(node) {
+    await api("DELETE", `/api/groups/${node.dataset.id}`);
+    await reloadProject();
+    show();
+  },
+  async "add-material"() {
+    await api("POST", `/api/projects/${state.project.project.id}/materials`, { name: $("#material-name").value, code: $("#material-code").value });
+    await reloadProject();
+    show();
+  },
+  async "delete-material"(node) {
+    await api("DELETE", `/api/material-types/${node.dataset.id}`);
+    await reloadProject();
+    show();
+  },
+  "add-stock-line"() { $("#stock-lines").insertAdjacentHTML("beforeend", stockLine()); },
+  "add-batch-line"() { $("#batch-lines").insertAdjacentHTML("beforeend", stockLine().replace("stock-line", "batch-line")); },
+  "fill-batch-codes"() {
+    const prefix = $("#batch-prefix").value.trim();
+    const start = Number($("#batch-start").value);
+    const end = Number($("#batch-end").value);
+    if (!Number.isInteger(start) || !Number.isInteger(end)) throw new Error("填写起止数字");
+    const low = Math.min(start, end);
+    const high = Math.max(start, end);
+    if (high - low > 500) throw new Error("一次不要超过 500 个编号");
+    const codes = [];
+    for (let number = low; number <= high; number += 1) codes.push(`${prefix}${number}`);
+    const box = $("#batch-codes");
+    box.value = box.value.trim() ? `${box.value.trim()}\n${codes.join("\n")}` : codes.join("\n");
+    $("#batch-count").textContent = `将处理 ${expandCodes(box.value).length} 个编号`;
+  },
+  async "save-batch"() {
+    const codes = expandCodes($("#batch-codes").value);
+    if (!codes.length) throw new Error("先生成或粘贴编号");
+    const materials = [...document.querySelectorAll(".batch-line")].map((line) => ({
+      material_type_id: line.querySelector("[data-field=material_type_id]").value,
+      volume: line.querySelector("[data-field=volume]").value,
+      unit: line.querySelector("[data-field=unit]").value,
+      location: line.querySelector("[data-field=location]").value,
+    })).filter((item) => item.material_type_id && item.volume);
+    const result = await api("POST", `/api/projects/${state.project.project.id}/stock-batch`, {
+      group_id: $("#batch-group").value || null,
+      received_date: $("#batch-date").value,
+      codes,
+      materials,
+    });
+    await reloadProject();
+    show();
+    toast(`已处理 ${result.count} 个样本`);
+  },
+  async "save-stock"() {
+    const materials = [...document.querySelectorAll(".stock-line")].map((line) => ({
+      material_type_id: line.querySelector("[data-field=material_type_id]").value,
+      volume: line.querySelector("[data-field=volume]").value,
+      unit: line.querySelector("[data-field=unit]").value,
+      location: line.querySelector("[data-field=location]").value,
+    })).filter((item) => item.material_type_id && item.volume);
+    await api("POST", `/api/projects/${state.project.project.id}/stock`, {
+      sample_code: $("#stock-code").value,
+      group_id: $("#stock-group").value || null,
+      received_date: $("#stock-date").value,
+      materials,
+    });
+    await reloadProject();
+    show();
+    toast("已入库");
+  },
+  async "add-workflow"() {
+    await api("POST", `/api/projects/${state.project.project.id}/workflows`, { name: $("#workflow-name").value, kind: $("#workflow-kind").value });
+    await reloadProject();
+    show();
+  },
+  "open-workflow"(node) {
+    state.workflowId = Number(node.dataset.id);
+    state.step = "rna";
+    state.qpcrDraft = null;
+    state.editRun = null;
+    state.added = { rna: [], rt: [] };
+    show();
+  },
+  "back-project"() { state.workflowId = null; state.section = "studies"; state.qpcrDraft = null; show(); },
+  async "delete-workflow"() {
+    if (!confirm("删除这个流程及其提取、反转录和孔板，并退回已扣体积？")) return;
+    await api("DELETE", `/api/workflows/${state.workflowId}`);
+    state.workflowId = null;
+    await reloadProject();
+    state.section = "studies";
+    show();
+  },
+  step(node) {
+    if (state.editRun && node.dataset.step !== state.editRun.step) {
+      state.editRun = null;
+      state.added = { rna: [], rt: [] };
+      state.qpcrDraft = null;
+    } else {
+      if (state.step === "qpcr") syncDraft();
+      if (state.step === "rna" || state.step === "rt") syncAdded(state.step);
+    }
+    state.step = node.dataset.step;
+    renderWorkflow();
+  },
+  "open-picker"(node) {
+    const kind = node.dataset.picker;
+    if (kind === "qpcr") ensureDraft();
+    state.pickKind = kind;
+    state.pickIds = new Set(selectedItems(kind).map((item) => item.lot_id));
+    openSheet(pickerSheet(kind));
+  },
+  "toggle-lot"(node) {
+    const id = Number(node.dataset.id);
+    if (state.pickIds.has(id)) state.pickIds.delete(id);
+    else state.pickIds.add(id);
+    node.classList.toggle("selected", state.pickIds.has(id));
+    const count = $("#pick-count");
+    if (count) count.textContent = `已选 ${state.pickIds.size} 个`;
+  },
+  "apply-picker"(node) {
+    const kind = node.dataset.picker || state.pickKind;
+    const previous = new Map(selectedItems(kind).map((item) => [item.lot_id, item]));
+    const next = [...state.pickIds].map((id) => {
+      const kept = previous.get(id);
+      if (kept) return kept;
+      const lot = state.project.lots.find((entry) => entry.id === id);
+      if (kind === "qpcr") {
+        const mates = state.project.lots.filter((entry) => entry.sample_id === lot.sample_id && entry.level === "cdna" && entry.workflow_id === state.workflowId);
+        return { lot_id: id, sample_id: lot.sample_id, label: plateLabel(lot, mates), group_name: sampleOf(lot.sample_id)?.group_code || "", use: "" };
+      }
+      return { lot_id: id, sample_id: lot.sample_id, conc: "" };
+    });
+    if (kind === "qpcr") state.qpcrDraft.lines = next;
+    else state.added[kind] = next;
+    closeSheet();
+    refreshPicked(kind);
+  },
+  "add-dilution"() {
+    syncDraft();
+    state.qpcrDraft.dilutions.push("");
+    $("#dilution-list").innerHTML = dilutionRows();
+  },
+  "remove-dilution"(node) {
+    syncDraft();
+    state.qpcrDraft.dilutions.splice(Number(node.dataset.index), 1);
+    $("#dilution-list").innerHTML = dilutionRows();
+  },
+  "cancel-edit"() {
+    state.editRun = null;
+    state.added = { rna: [], rt: [] };
+    state.qpcrDraft = null;
+    renderWorkflow();
+  },
+  "edit-run"(node) {
+    const run = currentWorkflow().runs.find((item) => item.id === Number(node.dataset.id));
+    if (!run) return;
+    state.editRun = run;
+    state.step = run.step;
+    state.added = { rna: [], rt: [] };
+    if (run.step === "rna") {
+      state.added.rna = (run.inputs || []).map((input) => {
+        const output = (run.outputs || []).find((item) => item.parent_lot_id === input.lot_id);
+        return { lot_id: input.lot_id, sample_id: input.sample_id, conc: output?.concentration ?? "" };
+      });
+    } else if (run.step === "rt") {
+      state.added.rt = (run.inputs || []).map((input) => ({ lot_id: input.lot_id, sample_id: input.sample_id }));
+    } else {
+      const dilutions = [];
+      const genes = [];
+      for (const well of run.wells || []) {
+        if (well.dilution && !dilutions.includes(well.dilution)) dilutions.push(well.dilution);
+        if (well.gene && !genes.includes(well.gene)) genes.push(well.gene);
+      }
+      const lines = [];
+      const seen = new Set();
+      const roles = new Map();
+      for (const well of run.wells || []) {
+        if (!well.lot_id) continue;
+        const bucket = roles.get(well.lot_id) || { irc: 0, other: 0 };
+        if (well.role === "irc") bucket.irc += 1;
+        else bucket.other += 1;
+        roles.set(well.lot_id, bucket);
+      }
+      const ircLotId = [...roles.entries()].find(([, bucket]) => bucket.irc && !bucket.other)?.[0] || "";
+      for (const well of run.wells || []) {
+        if (!well.lot_id || well.role === "irc" || seen.has(well.lot_id)) continue;
+        seen.add(well.lot_id);
+        const input = (run.inputs || []).find((item) => item.lot_id === well.lot_id);
+        lines.push({
+          lot_id: well.lot_id, sample_id: well.sample_id, label: well.label, group_name: sampleOf(well.sample_id)?.group_code || "",
+          use: input?.volume_used_ul || "",
+        });
+      }
+      state.qpcrDraft = {
+        title: run.title || "孔板", date: run.run_date || today(), orientation: run.orientation || "sample_row",
+        blockOrder: run.block_order || inferBlockOrder(run.wells || []),
+        ircLotId,
+        replicates: run.replicates || 2, extra: run.extra_wells || 0, sybr: run.sybr_reagent_id || "", note: run.note || "",
+        geneText: genes.join("\n"), genes: genes.map((gene) => ({ gene, primer_id: null, primer_name: "", ok: false })),
+        dilutions, lines,
+        wells: (run.wells || []).map((well) => ({ ...well, row: well.row || well.row_letter, col: well.col || well.col_num })),
+        warning: "", tool: "edit", selected: null,
+      };
+    }
+    closeSheet();
+    renderWorkflow();
+  },
+  "remove-added"(node) {
+    const kind = node.dataset.picker;
+    const index = Number(node.dataset.index);
+    if (kind === "qpcr") state.qpcrDraft.lines.splice(index, 1);
+    else state.added[kind].splice(index, 1);
+    refreshPicked(kind);
+  },
+  async "save-rna"() {
+    syncAdded("rna");
+    const data = formData($("#rna-form"));
+    const items = state.added.rna.map((item) => ({ lot_id: Number(item.lot_id), concentration: item.conc }));
+    const payload = { ...data, reagent_id: data.reagent_id || null, items };
+    if (!items.length) throw new Error("先选择样本");
+    if (editing("rna")) await api("PUT", `/api/runs/${state.editRun.id}`, payload);
+    else await api("POST", `/api/workflows/${state.workflowId}/rna`, payload);
+    state.editRun = null;
+    state.added.rna = [];
+    await reloadProject();
+    show();
+    toast("RNA 提取已保存");
+  },
+  rtBody() {
+    syncAdded("rt");
+    const data = formData($("#rt-form"));
+    return {
+      ...data,
+      reagent_id: data.reagent_id || null,
+      lot_ids: state.added.rt.map((item) => Number(item.lot_id)),
+    };
+  },
+  async "preview-rt"() {
+    const result = await api("POST", `/api/workflows/${state.workflowId}/rt`, actions.rtBody());
+    $("#rt-preview").innerHTML = rtSummary(result.plan);
+    return result.plan;
+  },
+  async "print-rt-draft"() {
+    const plan = await actions["preview-rt"]();
+    const data = formData($("#rt-form"));
+    printRt({ title: "反转录", date: data.run_date, project: state.project.project.title }, plan);
+    window.print();
+  },
+  async "pdf-rt-draft"() {
+    const plan = await actions["preview-rt"]();
+    const data = formData($("#rt-form"));
+    const html = printRt({ title: "反转录", date: data.run_date, project: state.project.project.title }, plan);
+    await savePdf(`反转录_${data.run_date || "未填日期"}`, "portrait", html);
+  },
+  async "save-rt"() {
+    const payload = { ...actions.rtBody(), save: true };
+    if (!payload.lot_ids.length) throw new Error("先选择样本");
+    if (editing("rt")) await api("PUT", `/api/runs/${state.editRun.id}`, payload);
+    else await api("POST", `/api/workflows/${state.workflowId}/rt`, payload);
+    state.editRun = null;
+    state.added.rt = [];
+    await reloadProject();
+    show();
+    toast("反转录已保存");
+  },
+  "check-genes"() {
+    syncDraft();
+    const names = state.qpcrDraft.geneText.split(/[\s,，;；]+/).map((item) => item.trim()).filter(Boolean);
+    state.qpcrDraft.genes = names.map((gene) => {
+      const found = state.reagents.find((item) => item.category === "引物" && item.gene.toLowerCase() === gene.toLowerCase() && item.status !== "用完");
+      return { gene, primer_id: found?.id || null, primer_name: found?.name || "", ok: Boolean(found) };
+    });
+    $("#gene-check").innerHTML = geneCheckHtml();
+    renderGrid();
+  },
+  async "generate-plate"() {
+    syncDraft();
+    const draft = state.qpcrDraft;
+    const genes = draft.genes.filter((gene) => gene.gene);
+    if (!genes.length) throw new Error("先填写基因并核对引物");
+    const dilutions = (draft.dilutions || []).map((item) => item.trim()).filter(Boolean);
+    if (!dilutions.length) throw new Error("先添加至少一种稀释倍数");
+    if (!draft.lines.length) throw new Error("先选择样本");
+    const sampleLines = expandPlateLines(draft);
+    const laid = await api("POST", "/api/layout", {
+      orientation: draft.orientation,
+      replicates: draft.replicates,
+      sample_lines: sampleLines,
+      gene_lines: genes,
+    });
+    draft.wells = laid.wells.filter((well) => !well.empty);
+    draft.warning = laid.warning || "";
+    renderGrid();
+    renderMix();
+    if (laid.warning) toast(laid.warning);
+  },
+  tool(node) {
+    state.qpcrDraft.tool = node.dataset.tool;
+    document.querySelectorAll("#step .row .btn-ghost").forEach((button) => {
+      if (button.dataset.tool) button.classList.toggle("active", button.dataset.tool === state.qpcrDraft.tool);
+    });
+  },
+  well(node) {
+    const key = node.dataset.key;
+    if (state.qpcrDraft.tool === "erase") writeWell(key, null);
+    else if (state.qpcrDraft.tool === "paint") writeWell(key, inspectorFields());
+    state.qpcrDraft.selected = key;
+    renderGrid();
+    renderMix();
+  },
+  "apply-well"() {
+    if (!state.qpcrDraft.selected) throw new Error("先点一个孔");
+    writeWell(state.qpcrDraft.selected, inspectorFields());
+    renderGrid();
+    renderMix();
+  },
+  "clear-well"() {
+    if (!state.qpcrDraft.selected) return;
+    writeWell(state.qpcrDraft.selected, null);
+    renderGrid();
+    renderMix();
+  },
+  async "save-plate"() {
+    syncDraft();
+    const draft = state.qpcrDraft;
+    if (!draft.wells.length) throw new Error("先生成或填写孔板");
+    const payload = {
+      run_date: draft.date, title: draft.title, orientation: draft.orientation, block_order: draft.blockOrder || "dilution", replicates: draft.replicates,
+      extra_wells: draft.extra, sybr_reagent_id: draft.sybr || null, wells: draft.wells,
+      uses: draft.lines.filter((line) => line.use !== "" && line.use !== null && line.use !== undefined).map((line) => ({ lot_id: line.lot_id, volume_used_ul: Number(line.use) })),
+    };
+    if (editing("qpcr")) await api("PUT", `/api/runs/${state.editRun.id}`, payload);
+    else await api("POST", `/api/workflows/${state.workflowId}/plate`, payload);
+    state.editRun = null;
+    state.qpcrDraft = null;
+    await reloadProject();
+    show();
+    toast("孔板已保存");
+  },
+  async "analyze-plates"() {
+    const references = [...document.querySelectorAll("[data-ref-gene]:checked")].map((node) => node.value);
+    const plates = Object.entries(state.cqFiles || {}).filter(([, file]) => file?.content).map(([runId, file]) => ({
+      run_id: Number(runId), filename: file.name, content_base64: file.content,
+    }));
+    const result = await api("POST", `/api/workflows/${state.workflowId}/analyze`, {
+      plates,
+      references,
+      control_group: $("#control-group")?.value || "C",
+    });
+    state.analysis = result;
+    const box = $("#analysis-result");
+    if (box) box.innerHTML = analysisResultHtml(result);
+  },
+  "print-draft"() {
+    syncDraft();
+    printWells({
+      title: state.qpcrDraft.title, date: state.qpcrDraft.date, project: state.project.project.title,
+      orientation: state.qpcrDraft.orientation,
+    }, state.qpcrDraft.wells, state.qpcrDraft.extra);
+    window.print();
+  },
+  async "pdf-draft"() {
+    syncDraft();
+    if (!state.qpcrDraft.wells.length) throw new Error("先生成或填写孔板");
+    const html = printWells({
+      title: state.qpcrDraft.title, date: state.qpcrDraft.date, project: state.project.project.title,
+      orientation: state.qpcrDraft.orientation,
+    }, state.qpcrDraft.wells, state.qpcrDraft.extra);
+    await savePdf(`孔板_${state.qpcrDraft.date || "未填日期"}_${state.qpcrDraft.title || "孔板"}`, "landscape", html);
+  },
+  "print-run"(node) {
+    const run = currentWorkflow().runs.find((item) => item.id === Number(node.dataset.id));
+    if (run.step === "rt") {
+      if (!run.calc) throw new Error("这次反转录没有可打印的配方");
+      printRt({ title: "反转录", date: run.run_date, project: state.project.project.title }, run.calc);
+      window.print();
+      return;
+    }
+    printWells({ title: run.title, date: run.run_date, project: state.project.project.title, orientation: run.orientation }, run.wells, run.extra_wells || 0);
+    window.print();
+  },
+  async "pdf-run"(node) {
+    const run = currentWorkflow().runs.find((item) => item.id === Number(node.dataset.id));
+    if (run.step === "rt") {
+      if (!run.calc) throw new Error("这次反转录没有可打印的配方");
+      const html = printRt({ title: "反转录", date: run.run_date, project: state.project.project.title }, run.calc);
+      await savePdf(`反转录_${run.run_date || "未填日期"}`, "portrait", html);
+      return;
+    }
+    const html = printWells({ title: run.title, date: run.run_date, project: state.project.project.title, orientation: run.orientation }, run.wells, run.extra_wells || 0);
+    await savePdf(`孔板_${run.run_date || "未填日期"}_${run.title || "孔板"}`, "landscape", html);
+  },
+  async "delete-run"(node) {
+    if (!confirm("删除这次记录，并退回扣掉的体积？")) return;
+    closeSheet();
+    await api("DELETE", `/api/runs/${node.dataset.id}`);
+    await reloadProject();
+    show();
+  },
+};
+
+document.body.addEventListener("click", async (event) => {
+  const nav = event.target.closest("[data-nav]");
+  if (nav) {
+    state.view = nav.dataset.nav;
+    state.project = null;
+    state.workflowId = null;
+    show();
+    return;
+  }
+  const node = event.target.closest("[data-act]");
+  if (!node || !actions[node.dataset.act]) return;
+  try { await actions[node.dataset.act](node); }
+  catch (error) { toast(error.message, true); }
+});
+document.body.addEventListener("change", (event) => {
+  if (event.target.id === "reagent-category") showReagentKind(event.target.value);
+  if (["filter-category", "filter-storage", "filter-status"].includes(event.target.id)) renderLedgerRows();
+  if (event.target.dataset.col) {
+    const saved = columnState();
+    saved[event.target.dataset.col] = event.target.checked;
+    localStorage.setItem("lab-bench-columns", JSON.stringify(saved));
+    renderLedgerRows();
+  }
+  if (event.target.dataset.pickerGroup !== undefined) {
+    const sampleSelect = event.target.closest("[data-picker]").querySelector("[data-picker-sample]");
+    sampleSelect.innerHTML = numberOptions(event.target.closest("[data-picker]").dataset.picker, event.target.value);
+  }
+  if (event.target.dataset.addedField) {
+    const row = event.target.closest("[data-added-index]");
+    const kind = row.dataset.addedKind;
+    const item = (kind === "qpcr" ? state.qpcrDraft.lines : state.added[kind])[Number(row.dataset.addedIndex)];
+    if (item) item[event.target.dataset.addedField] = event.target.dataset.addedField === "lot_id" ? Number(event.target.value) : event.target.value;
+  }
+  if (event.target.id === "batch-codes") {
+    try { $("#batch-count").textContent = `将处理 ${expandCodes(event.target.value).length} 个编号`; }
+    catch (error) { $("#batch-count").textContent = error.message; }
+  }
+  if (event.target.dataset.cqRun) {
+    const file = event.target.files?.[0];
+    const runId = event.target.dataset.cqRun;
+    const hint = document.querySelector(`[data-cq-name="${runId}"]`);
+    if (file) {
+      readFileBase64(file).then((content) => {
+        state.cqFiles = state.cqFiles || {};
+        state.cqFiles[runId] = { name: file.name, content };
+        if (hint) hint.textContent = file.name;
+      }).catch((error) => toast(error.message, true));
+    }
+  }
+  if (event.target.id === "extra-wells" && state.qpcrDraft) {
+    state.qpcrDraft.extra = Number(event.target.value || 0);
+    renderMix();
+  }
+});
+document.body.addEventListener("input", (event) => {
+  if (event.target.id !== "batch-codes" || !$("#batch-count")) return;
+  try { $("#batch-count").textContent = `将处理 ${expandCodes(event.target.value).length} 个编号`; }
+  catch (error) { $("#batch-count").textContent = error.message; }
+});
+document.body.addEventListener("submit", (event) => event.preventDefault());
+document.body.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  if (!$("#sheet").hidden) closeSheet();
+  else if (!$("#project-dialog").hidden) conceal($("#project-dialog"));
+});
+$("#theme").value = document.documentElement.dataset.theme || "mist";
+$("#theme").addEventListener("change", () => {
+  document.documentElement.dataset.theme = $("#theme").value;
+  localStorage.setItem("lab-bench-theme", $("#theme").value);
+});
+refreshLists().then(show).catch((error) => {
+  main().innerHTML = `<div class="card">页面没有连上本地服务。${esc(error.message)}</div>`;
+});

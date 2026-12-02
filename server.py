@@ -1,0 +1,1493 @@
+"""实验登记本的本地预览服务。只监听本机，不调用 R，不打开 Excel。"""
+
+from __future__ import annotations
+
+import base64
+import json
+import mimetypes
+import re
+import sqlite3
+import threading
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+import calc
+import options_store
+import pdf_export
+
+ROOT = Path(__file__).resolve().parent
+STATIC = ROOT / "static"
+DATA = ROOT / "data"
+DB_PATH = DATA / "lab.sqlite"
+LOCK = threading.Lock()
+
+EFFECTS = ("尚未使用", "能用", "不好用", "不能用")
+REAGENT_STATUS = ("未开封", "使用中", "用完")
+CODE_RE = re.compile(r"^[A-Za-z0-9]{1,6}$")
+
+
+def now():
+    return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+def connect():
+    DATA.mkdir(exist_ok=True)
+    connection = sqlite3.connect(DB_PATH)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def rows(connection, sql, args=()):
+    return [dict(row) for row in connection.execute(sql, args).fetchall()]
+
+
+def one(connection, sql, args=()):
+    row = connection.execute(sql, args).fetchone()
+    return dict(row) if row else None
+
+
+def table_names(connection):
+    return {row["name"] for row in rows(connection, "SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def map_storage(text):
+    token = str(text or "").replace(" ", "").replace("°", "").replace("º", "").upper()
+    if "-80" in token:
+        return "-80℃"
+    if "-20" in token:
+        return "-20℃"
+    if token.startswith("4") or "4C" in token or "4℃" in str(text or ""):
+        return "4℃"
+    return "常温"
+
+
+def schema(connection):
+    connection.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS reagents (
+            id INTEGER PRIMARY KEY,
+            category TEXT NOT NULL,
+            name TEXT NOT NULL,
+            brand TEXT DEFAULT '',
+            catalog_no TEXT DEFAULT '',
+            lot TEXT DEFAULT '',
+            storage TEXT DEFAULT '常温',
+            arrival_date TEXT DEFAULT '',
+            open_date TEXT DEFAULT '',
+            location TEXT DEFAULT '',
+            status TEXT DEFAULT '未开封',
+            quantity_note TEXT DEFAULT '',
+            effect TEXT DEFAULT '尚未使用',
+            effect_note TEXT DEFAULT '',
+            kit_for TEXT DEFAULT '',
+            gene TEXT DEFAULT '',
+            seq_f TEXT DEFAULT '',
+            seq_r TEXT DEFAULT '',
+            product_bp TEXT DEFAULT '',
+            primer_source TEXT DEFAULT '',
+            purification TEXT DEFAULT '',
+            conc_note TEXT DEFAULT '',
+            target TEXT DEFAULT '',
+            clone_id TEXT DEFAULT '',
+            host TEXT DEFAULT '',
+            spec_note TEXT DEFAULT '',
+            extra_info TEXT DEFAULT '',
+            is_demo INTEGER DEFAULT 0,
+            created_at TEXT DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS projects (
+            id INTEGER PRIMARY KEY,
+            title TEXT NOT NULL,
+            project_type TEXT NOT NULL,
+            note TEXT DEFAULT '',
+            is_demo INTEGER DEFAULT 0,
+            created_at TEXT DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS groups (
+            id INTEGER PRIMARY KEY,
+            project_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            code TEXT DEFAULT '',
+            sort_order INTEGER DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS material_types (
+            id INTEGER PRIMARY KEY,
+            project_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            code TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS samples (
+            id INTEGER PRIMARY KEY,
+            project_id INTEGER NOT NULL,
+            group_id INTEGER,
+            code TEXT NOT NULL,
+            received_date TEXT DEFAULT '',
+            note TEXT DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS lots (
+            id INTEGER PRIMARY KEY,
+            project_id INTEGER NOT NULL,
+            workflow_id INTEGER,
+            sample_id INTEGER NOT NULL,
+            material_type_id INTEGER,
+            parent_lot_id INTEGER,
+            level TEXT NOT NULL,
+            lot_code TEXT NOT NULL,
+            volume_ul REAL DEFAULT 0,
+            remaining_ul REAL DEFAULT 0,
+            unit TEXT DEFAULT 'μL',
+            concentration REAL,
+            location TEXT DEFAULT '',
+            status TEXT DEFAULT '在库',
+            received_date TEXT DEFAULT '',
+            source_run_id INTEGER,
+            note TEXT DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS workflows (
+            id INTEGER PRIMARY KEY,
+            project_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            name TEXT NOT NULL,
+            created_at TEXT DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS runs (
+            id INTEGER PRIMARY KEY,
+            workflow_id INTEGER NOT NULL,
+            step TEXT NOT NULL,
+            run_date TEXT DEFAULT '',
+            title TEXT DEFAULT '',
+            note TEXT DEFAULT '',
+            status TEXT DEFAULT '已完成',
+            reagent_id INTEGER,
+            volume_ul REAL,
+            mass_ug REAL,
+            extra_reactions INTEGER,
+            orientation TEXT,
+            replicates INTEGER,
+            extra_wells INTEGER,
+            sybr_reagent_id INTEGER,
+            block_order TEXT DEFAULT 'dilution',
+            calc_json TEXT DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS run_inputs (
+            id INTEGER PRIMARY KEY,
+            run_id INTEGER NOT NULL,
+            lot_id INTEGER NOT NULL,
+            volume_used_ul REAL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS plate_wells (
+            id INTEGER PRIMARY KEY,
+            run_id INTEGER NOT NULL,
+            row_letter TEXT NOT NULL,
+            col_num INTEGER NOT NULL,
+            lot_id INTEGER,
+            sample_id INTEGER,
+            label TEXT DEFAULT '',
+            gene TEXT DEFAULT '',
+            primer_id INTEGER,
+            dilution TEXT DEFAULT '',
+            rep INTEGER,
+            role TEXT DEFAULT ''
+        );
+        """
+    )
+
+
+def init_db():
+    with LOCK, connect() as connection:
+        names = table_names(connection)
+        if "projects" not in names:
+            kept = []
+            if "reagents" in names:
+                columns = {row["name"] for row in rows(connection, "PRAGMA table_info(reagents)")}
+                if "kit_for" not in columns:
+                    kept = rows(connection, "SELECT * FROM reagents WHERE COALESCE(is_demo, 0)=0")
+            for name in (
+                "plate_results", "plate_wells", "run_inputs", "runs", "workflows", "lots",
+                "samples", "material_types", "groups", "projects", "rt_tubes", "rt_runs",
+                "rna_tubes", "extractions", "series", "reagents",
+            ):
+                connection.execute(f"DROP TABLE IF EXISTS {name}")
+            schema(connection)
+            for item in kept:
+                category, kit_for = migrate_category(item.get("category") or "")
+                write_reagent(connection, {
+                    "category": category,
+                    "name": item.get("name") or "未命名试剂",
+                    "brand": item.get("brand") or "",
+                    "catalog_no": item.get("catalog_no") or "",
+                    "lot": item.get("lot") or "",
+                    "storage": map_storage(item.get("storage")),
+                    "arrival_date": item.get("arrival_date") or "",
+                    "open_date": item.get("open_date") or "",
+                    "location": item.get("location") or "",
+                    "status": item.get("status") if item.get("status") in REAGENT_STATUS else "未开封",
+                    "quantity_note": item.get("quantity_note") or "",
+                    "effect": item.get("effect") if item.get("effect") in EFFECTS else "尚未使用",
+                    "effect_note": item.get("effect_note") or "",
+                    "kit_for": kit_for,
+                    "gene": item.get("gene") or "",
+                    "seq_f": item.get("seq_f") or "",
+                    "seq_r": item.get("seq_r") or "",
+                    "product_bp": item.get("product_bp") or "",
+                    "primer_source": item.get("primer_source") or "",
+                    "purification": "",
+                    "conc_note": "",
+                    "target": "",
+                    "clone_id": "",
+                    "host": "",
+                    "spec_note": "",
+                    "extra_info": item.get("extra_info") or "",
+                })
+        else:
+            schema(connection)
+            ensure_lot_unit(connection)
+            ensure_block_order(connection)
+            ensure_well_role(connection)
+        connection.commit()
+
+
+def migrate_category(old):
+    if old == "引物":
+        return "引物", ""
+    if old in {"逆转录", "qPCR", "RNA提取"}:
+        return "试剂盒", old
+    return "一般试剂", ""
+
+
+def text(value):
+    return str(value or "").strip()
+
+
+def reagent_fields(body):
+    options = options_store.load_options()
+    category = text(body.get("category"))
+    if category not in options_store.labels(options, "reagent_categories"):
+        raise ValueError("选择试剂分类")
+    storage = text(body.get("storage"))
+    if storage not in options_store.labels(options, "storage_conditions"):
+        raise ValueError("选择保存条件")
+    name = text(body.get("name"))
+    if not name:
+        raise ValueError("填写名称")
+    status = body.get("status") or "未开封"
+    effect = body.get("effect") or "尚未使用"
+    if status not in REAGENT_STATUS or effect not in EFFECTS:
+        raise ValueError("状态或使用效果无效")
+    kit_for = text(body.get("kit_for"))
+    kit_label = next((item["label"] for item in options["reagent_categories"] if item["id"] == "kit"), "试剂盒")
+    if category == kit_label and kit_for not in options_store.labels(options, "kit_uses"):
+        raise ValueError("选择试剂盒用途")
+    if category != kit_label:
+        kit_for = ""
+    return {
+        "category": category,
+        "name": name,
+        "brand": text(body.get("brand")),
+        "catalog_no": text(body.get("catalog_no")),
+        "lot": text(body.get("lot")),
+        "storage": storage,
+        "arrival_date": text(body.get("arrival_date")),
+        "open_date": text(body.get("open_date")),
+        "location": text(body.get("location")),
+        "status": status,
+        "quantity_note": text(body.get("quantity_note")),
+        "effect": effect,
+        "effect_note": text(body.get("effect_note")),
+        "kit_for": kit_for,
+        "gene": text(body.get("gene")),
+        "seq_f": text(body.get("seq_f")).upper(),
+        "seq_r": text(body.get("seq_r")).upper(),
+        "product_bp": text(body.get("product_bp")),
+        "primer_source": text(body.get("primer_source")),
+        "purification": text(body.get("purification")),
+        "conc_note": text(body.get("conc_note")),
+        "target": text(body.get("target")),
+        "clone_id": text(body.get("clone_id")),
+        "host": text(body.get("host")),
+        "spec_note": text(body.get("spec_note")),
+        "extra_info": text(body.get("extra_info")),
+    }
+
+
+def write_reagent(connection, fields, reagent_id=None, is_demo=0):
+    if reagent_id is None:
+        columns = list(fields) + ["is_demo", "created_at"]
+        values = list(fields.values()) + [is_demo, now()]
+        marks = ",".join("?" for _ in values)
+        cursor = connection.execute(
+            f"INSERT INTO reagents ({','.join(columns)}) VALUES ({marks})",
+            values,
+        )
+        return cursor.lastrowid
+    assignments = ",".join(f"{key}=?" for key in fields)
+    connection.execute(
+        f"UPDATE reagents SET {assignments} WHERE id=?",
+        [*fields.values(), reagent_id],
+    )
+    return reagent_id
+
+
+def as_float(value, label):
+    if value in (None, ""):
+        raise ValueError(f"填写{label}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label}要是数字") from exc
+    if number < 0:
+        raise ValueError(f"{label}不能为负")
+    return number
+
+
+VOLUME_TO_UL = {"μL": 1.0, "uL": 1.0, "ul": 1.0, "mL": 1000.0, "ml": 1000.0}
+
+
+def ensure_well_role(connection):
+    if "plate_wells" not in table_names(connection):
+        return
+    columns = {row["name"] for row in rows(connection, "PRAGMA table_info(plate_wells)")}
+    if "role" not in columns:
+        connection.execute("ALTER TABLE plate_wells ADD COLUMN role TEXT DEFAULT ''")
+
+
+def ensure_block_order(connection):
+    if "runs" not in table_names(connection):
+        return
+    columns = {row["name"] for row in rows(connection, "PRAGMA table_info(runs)")}
+    if "block_order" not in columns:
+        connection.execute("ALTER TABLE runs ADD COLUMN block_order TEXT DEFAULT 'dilution'")
+
+
+def ensure_lot_unit(connection):
+    if "lots" not in table_names(connection):
+        return
+    columns = {row["name"] for row in rows(connection, "PRAGMA table_info(lots)")}
+    if "unit" not in columns:
+        connection.execute("ALTER TABLE lots ADD COLUMN unit TEXT DEFAULT 'μL'")
+    connection.execute("UPDATE lots SET unit='μL' WHERE unit IS NULL OR unit=''")
+
+
+def canonical_unit(unit):
+    token = text(unit)
+    if token in {"μL", "uL", "ul"}:
+        return "μL"
+    if token in {"mL", "ml"}:
+        return "mL"
+    if token in {"g", "克"}:
+        return "g"
+    if token == "份":
+        return "份"
+    if token:
+        return token
+    raise ValueError("选择数量单位")
+
+
+def store_quantity(value, unit):
+    number = as_float(value, "数量")
+    if number <= 0:
+        raise ValueError("数量要大于 0")
+    given = canonical_unit(unit)
+    if given not in options_store.labels(options_store.load_options(), "quantity_units"):
+        raise ValueError("选择数量单位")
+    if given in {"μL", "mL"}:
+        return number * VOLUME_TO_UL[given], "μL"
+    return number, given
+
+
+def amount_in_lot_unit(value, unit, lot):
+    number = as_float(value, "数量")
+    if number <= 0:
+        raise ValueError("数量要大于 0")
+    given = canonical_unit(unit or lot.get("unit") or "μL")
+    stored = lot.get("unit") or "μL"
+    if given == stored:
+        return number
+    if given in VOLUME_TO_UL and stored in VOLUME_TO_UL:
+        return number * VOLUME_TO_UL[given] / VOLUME_TO_UL[stored]
+    raise ValueError(f"{lot['lot_code']} 的单位是 {stored}")
+
+
+def to_ul(value, unit):
+    amount, stored = store_quantity(value, unit or "μL")
+    if stored != "μL":
+        raise ValueError("这里的体积用 μL 或 mL")
+    return amount
+
+
+def unique_code(existing, base):
+    if base not in existing:
+        return base
+    number = 2
+    while f"{base}-{number}" in existing:
+        number += 1
+    return f"{base}-{number}"
+
+
+def codes_in(connection, project_id):
+    return {row["lot_code"] for row in rows(connection, "SELECT lot_code FROM lots WHERE project_id=?", (project_id,))}
+
+
+def adjust_remaining(connection, lot_id, delta):
+    lot = one(connection, "SELECT * FROM lots WHERE id=?", (lot_id,))
+    if not lot:
+        raise ValueError("找不到这条材料")
+    remaining = (lot["remaining_ul"] or 0) + delta
+    if remaining < -1e-6:
+        raise ValueError(f"{lot['lot_code']} 剩余 {lot['remaining_ul']} {lot.get('unit') or 'μL'}，不够扣减")
+    remaining = max(0, remaining)
+    status = "已用完" if remaining <= 1e-6 else "在库"
+    connection.execute("UPDATE lots SET remaining_ul=?, status=? WHERE id=?", (remaining, status, lot_id))
+
+
+def project_payload(connection, project_id):
+    project = one(connection, "SELECT * FROM projects WHERE id=?", (project_id,))
+    if not project:
+        raise ValueError("找不到这个实验项目")
+    groups = rows(connection, "SELECT * FROM groups WHERE project_id=? ORDER BY sort_order, id", (project_id,))
+    material_types = rows(connection, "SELECT * FROM material_types WHERE project_id=? ORDER BY id", (project_id,))
+    samples = rows(
+        connection,
+        """SELECT samples.*, groups.name AS group_name, groups.code AS group_code
+           FROM samples LEFT JOIN groups ON groups.id = samples.group_id
+           WHERE samples.project_id=? ORDER BY samples.id""",
+        (project_id,),
+    )
+    lots = rows(connection, "SELECT * FROM lots WHERE project_id=? ORDER BY id", (project_id,))
+    workflows = rows(connection, "SELECT * FROM workflows WHERE project_id=? ORDER BY id", (project_id,))
+    for workflow in workflows:
+        workflow["runs"] = rows(connection, "SELECT * FROM runs WHERE workflow_id=? ORDER BY id DESC", (workflow["id"],))
+        for run in workflow["runs"]:
+            run["inputs"] = rows(
+                connection,
+                """SELECT run_inputs.*, lots.lot_code, lots.level, lots.sample_id, lots.unit
+                   FROM run_inputs JOIN lots ON lots.id = run_inputs.lot_id
+                   WHERE run_id=? ORDER BY run_inputs.id""",
+                (run["id"],),
+            )
+            run["outputs"] = rows(connection, "SELECT * FROM lots WHERE source_run_id=? ORDER BY id", (run["id"],))
+            run["wells"] = rows(
+                connection,
+                "SELECT * FROM plate_wells WHERE run_id=? ORDER BY row_letter, col_num",
+                (run["id"],),
+            )
+            if run["step"] == "qpcr" and run["wells"]:
+                run["solutions"] = calc.working_solutions([
+                    {
+                        "gene": well["gene"],
+                        "primer_id": well["primer_id"],
+                        "sample_id": well["sample_id"],
+                        "label": well["label"],
+                        "dilution": well["dilution"],
+                        "empty": False,
+                    }
+                    for well in run["wells"]
+                ], run["extra_wells"] or 0)
+            if run["calc_json"]:
+                run["calc"] = json.loads(run["calc_json"])
+    return {
+        "project": project,
+        "groups": groups,
+        "material_types": material_types,
+        "samples": samples,
+        "lots": lots,
+        "workflows": workflows,
+    }
+
+
+def project_list(connection):
+    items = rows(connection, "SELECT * FROM projects ORDER BY id DESC")
+    for item in items:
+        item["counts"] = {
+            "groups": one(connection, "SELECT COUNT(*) AS n FROM groups WHERE project_id=?", (item["id"],))["n"],
+            "samples": one(connection, "SELECT COUNT(*) AS n FROM samples WHERE project_id=?", (item["id"],))["n"],
+            "workflows": one(connection, "SELECT COUNT(*) AS n FROM workflows WHERE project_id=?", (item["id"],))["n"],
+        }
+    return items
+
+
+def output_blocked(connection, lot_id):
+    used = one(connection, "SELECT COUNT(*) AS n FROM run_inputs WHERE lot_id=?", (lot_id,))["n"]
+    plated = one(connection, "SELECT COUNT(*) AS n FROM plate_wells WHERE lot_id=?", (lot_id,))["n"]
+    return used or plated
+
+
+def clear_run_effects(connection, run_id):
+    run = one(connection, "SELECT * FROM runs WHERE id=?", (run_id,))
+    if not run:
+        raise ValueError("找不到这次实验")
+    outputs = rows(connection, "SELECT * FROM lots WHERE source_run_id=?", (run_id,))
+    for output in outputs:
+        if output_blocked(connection, output["id"]):
+            raise ValueError(f"{output['lot_code']} 已经用于后续实验，先改后面的记录")
+    for item in rows(connection, "SELECT * FROM run_inputs WHERE run_id=?", (run_id,)):
+        adjust_remaining(connection, item["lot_id"], item["volume_used_ul"] or 0)
+    for output in outputs:
+        connection.execute("DELETE FROM lots WHERE id=?", (output["id"],))
+    connection.execute("DELETE FROM plate_wells WHERE run_id=?", (run_id,))
+    connection.execute("DELETE FROM run_inputs WHERE run_id=?", (run_id,))
+    return run
+
+
+def delete_run(connection, run_id):
+    clear_run_effects(connection, run_id)
+    connection.execute("DELETE FROM runs WHERE id=?", (run_id,))
+
+
+def delete_workflow(connection, workflow_id):
+    run_ids = [row["id"] for row in rows(connection, "SELECT id FROM runs WHERE workflow_id=? ORDER BY id DESC", (workflow_id,))]
+    for run_id in run_ids:
+        delete_run(connection, run_id)
+    connection.execute("DELETE FROM workflows WHERE id=?", (workflow_id,))
+
+
+def delete_project(connection, project_id):
+    for workflow in rows(connection, "SELECT id FROM workflows WHERE project_id=?", (project_id,)):
+        delete_workflow(connection, workflow["id"])
+    connection.execute("DELETE FROM lots WHERE project_id=?", (project_id,))
+    connection.execute("DELETE FROM samples WHERE project_id=?", (project_id,))
+    connection.execute("DELETE FROM material_types WHERE project_id=?", (project_id,))
+    connection.execute("DELETE FROM groups WHERE project_id=?", (project_id,))
+    connection.execute("DELETE FROM projects WHERE id=?", (project_id,))
+
+
+def stock_in(connection, project_id, body):
+    if not one(connection, "SELECT id FROM projects WHERE id=?", (project_id,)):
+        raise ValueError("找不到这个实验项目")
+    code = text(body.get("sample_code"))
+    if not code or any(char in code for char in " /\\"):
+        raise ValueError("样本编号不能空，也不要带空格")
+    materials = body.get("materials") or []
+    if not materials:
+        raise ValueError("至少入库一种材料")
+    sample = one(connection, "SELECT * FROM samples WHERE project_id=? AND code=?", (project_id, code))
+    if sample is None:
+        group_id = body.get("group_id") or None
+        if group_id and not one(connection, "SELECT id FROM groups WHERE id=? AND project_id=?", (group_id, project_id)):
+            raise ValueError("分组不在这个项目里")
+        if not group_id:
+            raise ValueError("新样本先选择分组")
+        cursor = connection.execute(
+            "INSERT INTO samples (project_id, group_id, code, received_date, note) VALUES (?,?,?,?,?)",
+            (project_id, group_id, code, text(body.get("received_date")), text(body.get("note"))),
+        )
+        sample_id = cursor.lastrowid
+    else:
+        sample_id = sample["id"]
+    existing = codes_in(connection, project_id)
+    created = []
+    for item in materials:
+        kind = one(
+            connection,
+            "SELECT * FROM material_types WHERE id=? AND project_id=?",
+            (item.get("material_type_id"), project_id),
+        )
+        if not kind:
+            raise ValueError("材料种类不在这个项目里")
+        volume, unit = store_quantity(item.get("volume"), item.get("unit") or "μL")
+        lot_code = unique_code(existing, f"{code}{kind['code']}")
+        existing.add(lot_code)
+        cursor = connection.execute(
+            """INSERT INTO lots
+               (project_id, sample_id, material_type_id, level, lot_code, volume_ul, remaining_ul, unit, location, received_date, note)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                project_id, sample_id, kind["id"], "stock", lot_code, volume, volume, unit,
+                text(item.get("location")), text(body.get("received_date")), text(item.get("note")),
+            ),
+        )
+        created.append(cursor.lastrowid)
+    return {"sample_id": sample_id, "lot_ids": created}
+
+
+def rna_amounts(body, item, lot):
+    used_value = item.get("used")
+    if used_value in (None, ""):
+        used_value = body.get("used")
+    used_unit = item.get("unit") or body.get("used_unit") or lot.get("unit") or "μL"
+    out_value = item.get("out_volume")
+    if out_value in (None, ""):
+        out_value = body.get("out_volume")
+    out_unit = item.get("out_unit") or "μL"
+    used = amount_in_lot_unit(used_value, used_unit, lot)
+    out = to_ul(out_value, out_unit)
+    if out <= 0:
+        raise ValueError("RNA 体积要大于 0")
+    return used, out
+
+
+def write_rna_items(connection, workflow, run_id, body):
+    items = body.get("items") or []
+    if not items:
+        raise ValueError("选择至少一种入库材料")
+    existing = codes_in(connection, workflow["project_id"])
+    for item in items:
+        lot = one(connection, "SELECT * FROM lots WHERE id=? AND project_id=? AND level='stock'", (item.get("lot_id"), workflow["project_id"]))
+        if not lot:
+            raise ValueError("只能从已入库的原始材料提取")
+        used, out = rna_amounts(body, item, lot)
+        concentration = as_float(item.get("concentration"), "RNA 浓度")
+        adjust_remaining(connection, lot["id"], -used)
+        connection.execute(
+            "INSERT INTO run_inputs (run_id, lot_id, volume_used_ul) VALUES (?,?,?)",
+            (run_id, lot["id"], used),
+        )
+        lot_code = unique_code(existing, f"{lot['lot_code']}-RNA")
+        existing.add(lot_code)
+        connection.execute(
+            """INSERT INTO lots
+               (project_id, workflow_id, sample_id, material_type_id, parent_lot_id, level, lot_code,
+                volume_ul, remaining_ul, unit, concentration, location, received_date, source_run_id)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                workflow["project_id"], workflow["id"], lot["sample_id"], lot["material_type_id"], lot["id"],
+                "rna", lot_code, out, out, "μL", concentration, text(item.get("location") or body.get("location")),
+                text(body.get("run_date")), run_id,
+            ),
+        )
+
+
+def save_rna(connection, workflow_id, body, run_id=None):
+    workflow = one(connection, "SELECT * FROM workflows WHERE id=?", (workflow_id,))
+    if not workflow:
+        raise ValueError("找不到这个流程")
+    if run_id:
+        run = one(connection, "SELECT * FROM runs WHERE id=?", (run_id,))
+        if not run or run["step"] != "rna" or run["workflow_id"] != workflow_id:
+            raise ValueError("这次记录不是这条流程里的 RNA 提取")
+        outputs = rows(connection, "SELECT * FROM lots WHERE source_run_id=?", (run_id,))
+        blocked = [output for output in outputs if output_blocked(connection, output["id"])]
+        if blocked:
+            incoming = {int(item.get("lot_id")) for item in (body.get("items") or []) if item.get("lot_id")}
+            current = {output["parent_lot_id"] for output in outputs}
+            if incoming != current:
+                raise ValueError(f"{blocked[0]['lot_code']} 已经用于后续实验，现在只能改浓度、日期和备注")
+            connection.execute(
+                "UPDATE runs SET run_date=?, note=?, reagent_id=? WHERE id=?",
+                (text(body.get("run_date")), text(body.get("note")), body.get("reagent_id") or None, run_id),
+            )
+            for item in body.get("items") or []:
+                concentration = as_float(item.get("concentration"), "RNA 浓度")
+                connection.execute(
+                    "UPDATE lots SET concentration=? WHERE source_run_id=? AND parent_lot_id=?",
+                    (concentration, run_id, int(item.get("lot_id"))),
+                )
+            return run_id
+        clear_run_effects(connection, run_id)
+        connection.execute(
+            "UPDATE runs SET run_date=?, title=?, note=?, reagent_id=? WHERE id=?",
+            (text(body.get("run_date")), text(body.get("title")) or "RNA提取", text(body.get("note")), body.get("reagent_id") or None, run_id),
+        )
+    else:
+        cursor = connection.execute(
+            "INSERT INTO runs (workflow_id, step, run_date, title, note, reagent_id) VALUES (?,?,?,?,?,?)",
+            (workflow_id, "rna", text(body.get("run_date")), text(body.get("title")) or "RNA提取", text(body.get("note")), body.get("reagent_id") or None),
+        )
+        run_id = cursor.lastrowid
+    write_rna_items(connection, workflow, run_id, body)
+    return run_id
+
+
+def rt_source(connection, workflow, lot_ids):
+    samples = []
+    for lot_id in lot_ids:
+        lot = one(
+            connection,
+            """SELECT lots.*, samples.code AS sample_code
+               FROM lots JOIN samples ON samples.id = lots.sample_id
+               WHERE lots.id=? AND lots.workflow_id=? AND lots.level='rna'""",
+            (lot_id, workflow["id"]),
+        )
+        if not lot:
+            raise ValueError("反转录只能选择本流程里提取出的 RNA")
+        samples.append({
+            "id": lot["id"],
+            "sample_id": lot["sample_id"],
+            "code": lot["lot_code"],
+            "sample_code": lot["sample_code"],
+            "concentration": lot["concentration"],
+            "remaining_ul": lot["remaining_ul"],
+        })
+    if not samples:
+        raise ValueError("选择至少一管 RNA")
+    return samples
+
+
+def plan_rt(connection, workflow_id, body):
+    workflow = one(connection, "SELECT * FROM workflows WHERE id=?", (workflow_id,))
+    if not workflow:
+        raise ValueError("找不到这个流程")
+    sources = rt_source(connection, workflow, body.get("lot_ids") or [])
+    plan = calc.rt_plan(body.get("volume_ul"), body.get("mass_ug"), sources, int(body.get("extra_reactions") or 0))
+    by_id = {item["id"]: item for item in sources}
+    for tube in plan["tubes"]:
+        source = by_id[tube["rna_tube_id"]]
+        tube["lot_id"] = source["id"]
+        tube["sample_id"] = source["sample_id"]
+        tube["sample_code"] = source["sample_code"]
+        tube["remaining_ul"] = source["remaining_ul"]
+        if tube["ok"] and tube["rna_ul"] > (source["remaining_ul"] or 0) + 1e-6:
+            tube["ok"] = 0
+            tube["note"] = f"RNA 只剩 {source['remaining_ul']} μL"
+    plan["ok_count"] = sum(1 for tube in plan["tubes"] if tube["ok"])
+    pool_n = plan["ok_count"] + plan["extra_reactions"]
+    per = plan["per_tube"]
+    plan["pool_count"] = pool_n
+    plan["pool"] = {key: per[key] * pool_n for key in ("buffer_ul", "dntp_ul", "primer_ul", "enzyme_ul", "mix_ul")}
+    plan["workflow"] = workflow
+    return plan
+
+
+def save_rt(connection, workflow_id, body, run_id=None):
+    if run_id:
+        run = one(connection, "SELECT * FROM runs WHERE id=?", (run_id,))
+        if not run or run["step"] != "rt" or run["workflow_id"] != workflow_id:
+            raise ValueError("这次记录不是这条流程里的反转录")
+        clear_run_effects(connection, run_id)
+    plan = plan_rt(connection, workflow_id, body)
+    if not plan["ok_count"]:
+        raise ValueError("没有一管 RNA 能按这个模板量完成反转录")
+    cdna_volume = to_ul(body.get("cdna_volume") or body.get("volume_ul"), body.get("cdna_unit") or "μL")
+    workflow = plan.pop("workflow")
+    if run_id:
+        connection.execute(
+            """UPDATE runs
+               SET run_date=?, note=?, reagent_id=?, volume_ul=?, mass_ug=?, extra_reactions=?, calc_json=?
+               WHERE id=?""",
+            (
+                text(body.get("run_date")), text(body.get("note")), body.get("reagent_id") or None,
+                plan["volume_ul"], plan["mass_ug"], plan["extra_reactions"], json.dumps(plan, ensure_ascii=False), run_id,
+            ),
+        )
+    else:
+        cursor = connection.execute(
+            """INSERT INTO runs
+               (workflow_id, step, run_date, title, note, reagent_id, volume_ul, mass_ug, extra_reactions, calc_json)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (
+                workflow_id, "rt", text(body.get("run_date")), "反转录", text(body.get("note")),
+                body.get("reagent_id") or None, plan["volume_ul"], plan["mass_ug"], plan["extra_reactions"],
+                json.dumps(plan, ensure_ascii=False),
+            ),
+        )
+        run_id = cursor.lastrowid
+    existing = codes_in(connection, workflow["project_id"])
+    for tube in plan["tubes"]:
+        if not tube["ok"]:
+            continue
+        adjust_remaining(connection, tube["lot_id"], -tube["rna_ul"])
+        connection.execute(
+            "INSERT INTO run_inputs (run_id, lot_id, volume_used_ul) VALUES (?,?,?)",
+            (run_id, tube["lot_id"], tube["rna_ul"]),
+        )
+        parent = one(connection, "SELECT * FROM lots WHERE id=?", (tube["lot_id"],))
+        lot_code = unique_code(existing, f"{parent['lot_code'].removesuffix('-RNA')}-cDNA" if parent["lot_code"].endswith("-RNA") else f"{parent['lot_code']}-cDNA")
+        # T1b-RNA -> T1b-cDNA; T1b-RNA-2 -> T1b-cDNA-2 is handled by unique if needed.
+        if parent["lot_code"].endswith("-RNA"):
+            base = parent["lot_code"][:-4] + "-cDNA"
+        else:
+            base = f"{parent['lot_code']}-cDNA"
+        lot_code = unique_code(existing, base)
+        existing.add(lot_code)
+        connection.execute(
+            """INSERT INTO lots
+               (project_id, workflow_id, sample_id, material_type_id, parent_lot_id, level, lot_code,
+                volume_ul, remaining_ul, unit, location, received_date, source_run_id)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                workflow["project_id"], workflow_id, parent["sample_id"], parent["material_type_id"], parent["id"],
+                "cdna", lot_code, cdna_volume, cdna_volume, "μL", text(body.get("location")), text(body.get("run_date")), run_id,
+            ),
+        )
+    plan.pop("workflow", None)
+    return {"id": run_id, "plan": plan}
+
+
+def clean_wells(wells):
+    cleaned = []
+    seen = set()
+    for well in wells or []:
+        if well.get("empty") or not well.get("gene"):
+            continue
+        row = text(well.get("row")).upper()
+        col = int(well.get("col"))
+        if row not in calc.ROWS or not 1 <= col <= 12:
+            raise ValueError("孔位超出 8×12")
+        if (row, col) in seen:
+            raise ValueError(f"孔 {row}{col} 重复了")
+        seen.add((row, col))
+        cleaned.append({
+            "row": row,
+            "col": col,
+            "lot_id": well.get("lot_id") or None,
+            "sample_id": well.get("sample_id") or None,
+            "label": text(well.get("label")),
+            "gene": text(well.get("gene")),
+            "primer_id": well.get("primer_id") or None,
+            "dilution": text(well.get("dilution")),
+            "rep": well.get("rep") or None,
+            "role": "irc" if text(well.get("role")) == "irc" else "",
+        })
+    if not cleaned:
+        raise ValueError("板上还没有孔")
+    return cleaned
+
+
+def save_plate(connection, workflow_id, body, run_id=None):
+    workflow = one(connection, "SELECT * FROM workflows WHERE id=?", (workflow_id,))
+    if not workflow:
+        raise ValueError("找不到这个流程")
+    if run_id:
+        run = one(connection, "SELECT * FROM runs WHERE id=?", (run_id,))
+        if not run or run["step"] != "qpcr" or run["workflow_id"] != workflow_id:
+            raise ValueError("这次记录不是这条流程里的孔板")
+        clear_run_effects(connection, run_id)
+    wells = clean_wells(body.get("wells"))
+    uses = {int(item["lot_id"]): as_float(item.get("volume_used_ul") or 0, "取用体积") for item in (body.get("uses") or []) if item.get("lot_id")}
+    for lot_id, volume in uses.items():
+        lot = one(connection, "SELECT * FROM lots WHERE id=? AND workflow_id=? AND level='cdna'", (lot_id, workflow_id))
+        if not lot:
+            raise ValueError("孔板样本要选自本流程的 cDNA")
+        if volume > (lot["remaining_ul"] or 0) + 1e-6:
+            raise ValueError(f"{lot['lot_code']} 剩余 {lot['remaining_ul']} {lot.get('unit') or 'μL'}，不够这次取用")
+    extra = int(body.get("extra_wells") or 0)
+    if extra < 0:
+        raise ValueError("额外孔数不能为负")
+    block_order = body.get("block_order") if body.get("block_order") in {"sample", "dilution"} else "dilution"
+    fields = (
+        text(body.get("run_date")), text(body.get("title")) or "孔板", text(body.get("note")),
+        body.get("orientation") if body.get("orientation") in {"sample_row", "gene_row", "strip8"} else "sample_row",
+        int(body.get("replicates") or 2), extra, body.get("sybr_reagent_id") or None, block_order,
+    )
+    if run_id:
+        connection.execute(
+            """UPDATE runs
+               SET run_date=?, title=?, note=?, orientation=?, replicates=?, extra_wells=?, sybr_reagent_id=?, block_order=?
+               WHERE id=?""",
+            (*fields, run_id),
+        )
+    else:
+        cursor = connection.execute(
+            """INSERT INTO runs
+               (workflow_id, step, run_date, title, note, orientation, replicates, extra_wells, sybr_reagent_id, block_order, status)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (workflow_id, "qpcr", *fields, "已完成"),
+        )
+        run_id = cursor.lastrowid
+    for lot_id, volume in uses.items():
+        if volume:
+            adjust_remaining(connection, lot_id, -volume)
+        connection.execute(
+            "INSERT INTO run_inputs (run_id, lot_id, volume_used_ul) VALUES (?,?,?)",
+            (run_id, lot_id, volume),
+        )
+    for well in wells:
+        connection.execute(
+            """INSERT INTO plate_wells
+               (run_id, row_letter, col_num, lot_id, sample_id, label, gene, primer_id, dilution, rep, role)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                run_id, well["row"], well["col"], well["lot_id"], well["sample_id"], well["label"],
+                well["gene"], well["primer_id"], well["dilution"], well["rep"], well["role"],
+            ),
+        )
+    return {"id": run_id, "solutions": calc.working_solutions(wells, extra)}
+
+
+def analyze_workflow(connection, workflow_id, body):
+    workflow = one(connection, "SELECT * FROM workflows WHERE id=?", (workflow_id,))
+    if not workflow:
+        raise ValueError("找不到这个流程")
+    plates = []
+    summaries = []
+    for item in body.get("plates") or []:
+        run = one(connection, "SELECT * FROM runs WHERE id=?", (int(item.get("run_id")),))
+        if not run or run["workflow_id"] != workflow_id or run["step"] != "qpcr":
+            raise ValueError("结果文件要对上这条流程里的孔板")
+        try:
+            blob = base64.b64decode(item.get("content_base64") or "")
+        except Exception as exc:
+            raise ValueError(f"{run['title'] or '孔板'} 的结果文件没有读全") from exc
+        if not blob:
+            raise ValueError(f"{run['title'] or '孔板'} 还没有选择结果文件")
+        if len(blob) > 8_000_000:
+            raise ValueError("结果文件太大")
+        parsed = calc.parse_cq_file(item.get("filename") or "cq.csv", blob)
+        design = []
+        for well in rows(connection, "SELECT * FROM plate_wells WHERE run_id=?", (run["id"],)):
+            sample = one(
+                connection,
+                """SELECT groups.code AS group_code
+                   FROM samples LEFT JOIN groups ON groups.id = samples.group_id
+                   WHERE samples.id=?""",
+                (well["sample_id"],),
+            ) if well["sample_id"] else None
+            design.append({
+                "row": well["row_letter"],
+                "col": well["col_num"],
+                "gene": well["gene"],
+                "label": well["label"],
+                "sample_id": well["sample_id"],
+                "group_name": "IRC" if well.get("role") == "irc" else ((sample or {}).get("group_code") or ""),
+                "dilution": well["dilution"],
+                "rep": well["rep"],
+                "role": well.get("role") or "",
+                "empty": False,
+            })
+        aligned = calc.align_results(design, parsed["points"])
+        plates.append({
+            "plate_id": run["id"],
+            "plate_name": run["title"] or f"孔板 {run['id']}",
+            "records": aligned["aligned"],
+        })
+        summaries.append({
+            "run_id": run["id"],
+            "title": run["title"] or "",
+            "matched": sum(1 for row in aligned["aligned"] if row.get("cq") is not None),
+            "missing": sum(1 for row in aligned["aligned"] if row.get("cq") is None),
+            "unmatched": len(aligned["unmatched"]),
+            "conflicts": aligned["conflicts"][:8],
+        })
+    if not plates:
+        raise ValueError("先为至少一块孔板选择 Cq 文件")
+    result = calc.analyze_plates(
+        plates,
+        [text(item) for item in (body.get("references") or [])],
+        text(body.get("control_group")) or "C",
+        body.get("max_cq") or 35,
+        body.get("max_rep_delta") or 0.5,
+    )
+    result["plates"] = summaries
+    return result
+
+
+def update_run(connection, run_id, body):
+    run = one(connection, "SELECT * FROM runs WHERE id=?", (run_id,))
+    if not run:
+        raise ValueError("找不到这次实验")
+    if run["step"] == "rna":
+        return {"id": save_rna(connection, run["workflow_id"], body, run_id)}
+    if run["step"] == "rt":
+        return save_rt(connection, run["workflow_id"], body, run_id)
+    if run["step"] == "qpcr":
+        return save_plate(connection, run["workflow_id"], body, run_id)
+    raise ValueError("这次记录不能修改")
+
+
+def load_demo(connection):
+    for project in rows(connection, "SELECT id FROM projects WHERE is_demo=1"):
+        delete_project(connection, project["id"])
+    connection.execute("DELETE FROM reagents WHERE is_demo=1")
+    kit_rt = write_reagent(connection, reagent_fields({
+        "category": "试剂盒", "name": "【示例】High-Capacity 反转录试剂盒", "brand": "Thermo",
+        "storage": "-20℃", "status": "使用中", "kit_for": "逆转录", "quantity_note": "1 盒",
+    }), is_demo=1)
+    kit_sybr = write_reagent(connection, reagent_fields({
+        "category": "试剂盒", "name": "【示例】SYBR Mix", "brand": "全式金",
+        "storage": "-20℃", "status": "使用中", "kit_for": "qPCR", "quantity_note": "1 盒",
+    }), is_demo=1)
+    primers = []
+    for gene in ("GAPDH", "YWHAZ", "DPP4", "GLP1R"):
+        primers.append(write_reagent(connection, reagent_fields({
+            "category": "引物", "name": f"【示例】{gene}", "gene": gene, "storage": "-20℃",
+            "status": "使用中", "seq_f": "ATCGATCGATCGATCGATCG", "seq_r": "CGATCGATCGATCGATCGAT",
+            "product_bp": "150", "primer_source": "示例", "quantity_note": "F/R 各 1 管",
+        }), is_demo=1))
+    cursor = connection.execute(
+        "INSERT INTO projects (title, project_type, note, is_demo, created_at) VALUES (?,?,?,1,?)",
+        ("【示例】人群队列", "人群", "预览数据。重新载入示例会替换这一条。", now()),
+    )
+    project_id = cursor.lastrowid
+    groups = {}
+    for index, (code, name) in enumerate((("T", "处理"), ("C", "对照"))):
+        cursor = connection.execute(
+            "INSERT INTO groups (project_id, name, code, sort_order) VALUES (?,?,?,?)",
+            (project_id, name, code, index),
+        )
+        groups[code] = cursor.lastrowid
+    cursor = connection.execute(
+        "INSERT INTO material_types (project_id, name, code) VALUES (?,?,?)",
+        (project_id, "全血", "b"),
+    )
+    material_id = cursor.lastrowid
+    concentrations = {"T1": 80, "T2": 62.5, "C1": 110, "C2": 48}
+    for code in ("T1", "T2", "C1", "C2"):
+        stock_in(connection, project_id, {
+            "sample_code": code,
+            "group_id": groups[code[0]],
+            "received_date": "2026-11-02",
+            "materials": [{"material_type_id": material_id, "volume": 2, "unit": "mL", "location": "血样盒 A"}],
+        })
+    cursor = connection.execute(
+        "INSERT INTO workflows (project_id, kind, name, created_at) VALUES (?,?,?,?)",
+        (project_id, "qpcr", "qPCR", now()),
+    )
+    workflow_id = cursor.lastrowid
+    stocks = rows(connection, "SELECT * FROM lots WHERE project_id=? AND level='stock' ORDER BY id", (project_id,))
+    save_rna(connection, workflow_id, {
+        "run_date": "2026-11-02",
+        "reagent_id": None,
+        "items": [
+            {
+                "lot_id": lot["id"], "used": 200, "unit": "μL", "concentration": concentrations[lot["lot_code"][:2]],
+                "out_volume": 50, "out_unit": "μL", "location": "RNA 盒",
+            }
+            for lot in stocks
+        ],
+    })
+    rnas = rows(connection, "SELECT id FROM lots WHERE workflow_id=? AND level='rna' ORDER BY id", (workflow_id,))
+    save_rt(connection, workflow_id, {
+        "run_date": "2026-11-03",
+        "reagent_id": kit_rt,
+        "volume_ul": 25,
+        "mass_ug": 0.5,
+        "extra_reactions": 1,
+        "lot_ids": [lot["id"] for lot in rnas],
+        "cdna_volume": 25,
+        "cdna_unit": "μL",
+    })
+    cdnas = rows(
+        connection,
+        """SELECT lots.*, samples.code AS sample_code, samples.group_id
+           FROM lots JOIN samples ON samples.id = lots.sample_id
+           WHERE lots.workflow_id=? AND lots.level='cdna' ORDER BY lots.id""",
+        (workflow_id,),
+    )
+    group_code = {row["id"]: row["code"] for row in rows(connection, "SELECT id, code FROM groups WHERE project_id=?", (project_id,))}
+    laid = calc.layout_plate(
+        "sample_row",
+        [{
+            "sample_id": lot["sample_id"], "lot_id": lot["id"], "label": lot["sample_code"],
+            "group_name": group_code.get(lot["group_id"], ""), "dilution": "10倍",
+        } for lot in cdnas],
+        [{"gene": gene, "primer_id": primer_id} for gene, primer_id in zip(("GAPDH", "YWHAZ", "DPP4", "GLP1R"), primers)],
+        2,
+    )
+    save_plate(connection, workflow_id, {
+        "run_date": "2026-11-04",
+        "title": "孔板 1",
+        "orientation": "sample_row",
+        "replicates": 2,
+        "extra_wells": 0,
+        "sybr_reagent_id": kit_sybr,
+        "wells": laid["wells"],
+        "uses": [],
+    })
+    return project_id
+
+
+def dispatch(method, path, body):
+    parts = [part for part in path.split("/") if part]
+    if parts == ["api", "health"] and method == "GET":
+        return {"ok": True}
+    if parts == ["api", "bootstrap"] and method == "GET":
+        with LOCK, connect() as connection:
+            return {
+                "reagents": rows(connection, "SELECT * FROM reagents ORDER BY id DESC"),
+                "projects": project_list(connection),
+                "options": options_store.load_options(),
+            }
+    if parts == ["api", "options"] and method == "GET":
+        return options_store.load_options()
+    if parts == ["api", "options"] and method == "PUT":
+        with LOCK, connect() as connection:
+            saved = options_store.apply_options(connection, body)
+            connection.commit()
+            return saved
+    if parts == ["api", "demo"] and method == "POST":
+        with LOCK, connect() as connection:
+            project_id = load_demo(connection)
+            connection.commit()
+            return {"project_id": project_id}
+    if parts == ["api", "reagents"] and method == "POST":
+        fields = reagent_fields(body)
+        with LOCK, connect() as connection:
+            reagent_id = write_reagent(connection, fields)
+            connection.commit()
+            return one(connection, "SELECT * FROM reagents WHERE id=?", (reagent_id,))
+    if len(parts) == 3 and parts[:2] == ["api", "reagents"] and method in {"PUT", "DELETE"}:
+        reagent_id = int(parts[2])
+        with LOCK, connect() as connection:
+            if method == "DELETE":
+                connection.execute("DELETE FROM reagents WHERE id=?", (reagent_id,))
+            else:
+                write_reagent(connection, reagent_fields(body), reagent_id)
+            connection.commit()
+            return {"ok": True}
+    if parts == ["api", "projects"] and method == "POST":
+        title = text(body.get("title"))
+        project_type = text(body.get("project_type"))
+        if not title:
+            raise ValueError("填写实验名称")
+        if project_type not in options_store.labels(options_store.load_options(), "project_types"):
+            raise ValueError("选择实验类型")
+        with LOCK, connect() as connection:
+            cursor = connection.execute(
+                "INSERT INTO projects (title, project_type, note, created_at) VALUES (?,?,?,?)",
+                (title, project_type, text(body.get("note")), now()),
+            )
+            connection.commit()
+            return {"id": cursor.lastrowid}
+    if len(parts) == 3 and parts[:2] == ["api", "projects"] and method == "GET":
+        with LOCK, connect() as connection:
+            return project_payload(connection, int(parts[2]))
+    if len(parts) == 3 and parts[:2] == ["api", "projects"] and method == "PUT":
+        with LOCK, connect() as connection:
+            connection.execute(
+                "UPDATE projects SET title=?, project_type=?, note=? WHERE id=?",
+                (text(body.get("title")) or "未命名实验", text(body.get("project_type")), text(body.get("note")), int(parts[2])),
+            )
+            connection.commit()
+            return {"ok": True}
+    if len(parts) == 3 and parts[:2] == ["api", "projects"] and method == "DELETE":
+        with LOCK, connect() as connection:
+            delete_project(connection, int(parts[2]))
+            connection.commit()
+            return {"ok": True}
+    if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "groups" and method == "POST":
+        name = text(body.get("name"))
+        code = text(body.get("code"))
+        if not name:
+            raise ValueError("填写分组名称")
+        with LOCK, connect() as connection:
+            cursor = connection.execute(
+                "INSERT INTO groups (project_id, name, code, sort_order) VALUES (?,?,?,?)",
+                (int(parts[2]), name, code, int(body.get("sort_order") or 0)),
+            )
+            connection.commit()
+            return {"id": cursor.lastrowid}
+    if len(parts) == 3 and parts[:2] == ["api", "groups"] and method == "DELETE":
+        with LOCK, connect() as connection:
+            used = one(connection, "SELECT COUNT(*) AS n FROM samples WHERE group_id=?", (int(parts[2]),))["n"]
+            if used:
+                raise ValueError("这个分组下已经有样本")
+            connection.execute("DELETE FROM groups WHERE id=?", (int(parts[2]),))
+            connection.commit()
+            return {"ok": True}
+    if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "materials" and method == "POST":
+        name = text(body.get("name"))
+        code = text(body.get("code"))
+        if not name:
+            raise ValueError("填写材料名称")
+        if not CODE_RE.fullmatch(code or ""):
+            raise ValueError("短码用 1 到 6 位字母或数字，例如全血用 b")
+        with LOCK, connect() as connection:
+            exists = one(
+                connection,
+                "SELECT id FROM material_types WHERE project_id=? AND lower(code)=lower(?)",
+                (int(parts[2]), code),
+            )
+            if exists:
+                raise ValueError("这个短码已经用过")
+            cursor = connection.execute(
+                "INSERT INTO material_types (project_id, name, code) VALUES (?,?,?)",
+                (int(parts[2]), name, code),
+            )
+            connection.commit()
+            return {"id": cursor.lastrowid}
+    if len(parts) == 3 and parts[:2] == ["api", "material-types"] and method == "DELETE":
+        with LOCK, connect() as connection:
+            used = one(connection, "SELECT COUNT(*) AS n FROM lots WHERE material_type_id=?", (int(parts[2]),))["n"]
+            if used:
+                raise ValueError("已经有样本入库使用了这种材料")
+            connection.execute("DELETE FROM material_types WHERE id=?", (int(parts[2]),))
+            connection.commit()
+            return {"ok": True}
+    if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "stock" and method == "POST":
+        with LOCK, connect() as connection:
+            created = stock_in(connection, int(parts[2]), body)
+            connection.commit()
+            return created
+    if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "stock-batch" and method == "POST":
+        codes = []
+        for code in body.get("codes") or []:
+            cleaned = text(code)
+            if cleaned and cleaned not in codes:
+                codes.append(cleaned)
+        if not codes:
+            raise ValueError("没有样本编号")
+        if len(codes) > 500:
+            raise ValueError("一次最多入库 500 个样本")
+        with LOCK, connect() as connection:
+            for code in codes:
+                stock_in(connection, int(parts[2]), {**body, "sample_code": code})
+            connection.commit()
+            return {"count": len(codes)}
+    if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "workflows" and method == "POST":
+        kind = text(body.get("kind") or "qpcr")
+        known = {item["id"] for item in options_store.load_options()["workflow_types"]}
+        if kind not in known:
+            raise ValueError("这个实验类型不在选项里")
+        if kind not in options_store.IMPLEMENTED_WORKFLOWS:
+            raise ValueError("这个类型还没有标准流程。名称可以先留在选项里，步骤要之后再加。")
+        with LOCK, connect() as connection:
+            cursor = connection.execute(
+                "INSERT INTO workflows (project_id, kind, name, created_at) VALUES (?,?,?,?)",
+                (int(parts[2]), "qpcr", text(body.get("name")) or "qPCR", now()),
+            )
+            connection.commit()
+            return {"id": cursor.lastrowid}
+    if len(parts) == 3 and parts[:2] == ["api", "workflows"] and method == "DELETE":
+        with LOCK, connect() as connection:
+            delete_workflow(connection, int(parts[2]))
+            connection.commit()
+            return {"ok": True}
+    if len(parts) == 4 and parts[:2] == ["api", "workflows"] and parts[3] == "rna" and method == "POST":
+        with LOCK, connect() as connection:
+            run_id = save_rna(connection, int(parts[2]), body)
+            connection.commit()
+            return {"id": run_id}
+    if len(parts) == 4 and parts[:2] == ["api", "workflows"] and parts[3] == "rt" and method == "POST":
+        with LOCK, connect() as connection:
+            if body.get("save"):
+                result = save_rt(connection, int(parts[2]), body)
+                connection.commit()
+                return result
+            plan = plan_rt(connection, int(parts[2]), body)
+            plan.pop("workflow", None)
+            return {"plan": plan}
+    if len(parts) == 4 and parts[:2] == ["api", "workflows"] and parts[3] == "plate" and method == "POST":
+        with LOCK, connect() as connection:
+            result = save_plate(connection, int(parts[2]), body)
+            connection.commit()
+            return result
+    if len(parts) == 3 and parts[:2] == ["api", "runs"] and method == "PUT":
+        with LOCK, connect() as connection:
+            result = update_run(connection, int(parts[2]), body)
+            connection.commit()
+            return result
+    if len(parts) == 3 and parts[:2] == ["api", "runs"] and method == "DELETE":
+        with LOCK, connect() as connection:
+            delete_run(connection, int(parts[2]))
+            connection.commit()
+            return {"ok": True}
+    if parts == ["api", "export-pdf"] and method == "POST":
+        html = str(body.get("html") or "")
+        if not html.strip():
+            raise ValueError("没有可生成的打印内容")
+        if len(html) > 1_500_000:
+            raise ValueError("打印内容太大")
+        orientation = "landscape" if body.get("orientation") == "landscape" else "portrait"
+        path = pdf_export.export_pdf(html, body.get("name"), orientation)
+        return {"name": path.name, "folder": str(path.parent), "path": str(path)}
+    if len(parts) == 4 and parts[:2] == ["api", "workflows"] and parts[3] == "analyze" and method == "POST":
+        with LOCK, connect() as connection:
+            return analyze_workflow(connection, int(parts[2]), body)
+    if parts == ["api", "layout"] and method == "POST":
+        return calc.layout_plate(
+            body.get("orientation") or "sample_row",
+            body.get("sample_lines") or [],
+            body.get("gene_lines") or [],
+            int(body.get("replicates") or 2),
+        )
+    raise ValueError("没有这个功能")
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        print("[lab-bench]", self.address_string(), fmt % args, flush=True)
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path.startswith("/api/"):
+            self._api("GET")
+            return
+        self._static(path)
+
+    def do_POST(self):
+        self._api("POST")
+
+    def do_PUT(self):
+        self._api("PUT")
+
+    def do_DELETE(self):
+        self._api("DELETE")
+
+    def _body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > 16_000_000:
+            raise ValueError("文件太大")
+        raw = self.rfile.read(length) if length else b""
+        if not raw:
+            return {}
+        return json.loads(raw.decode("utf-8"))
+
+    def _api(self, method):
+        try:
+            payload = self._body() if method in {"POST", "PUT"} else {}
+            result = dispatch(method, urlparse(self.path).path, payload)
+            self._json(result or {"ok": True})
+        except ValueError as exc:
+            self._json({"error": str(exc)}, 400)
+        except Exception as exc:
+            self._json({"error": f"处理失败：{exc}"}, 500)
+
+    def _json(self, payload, status=200):
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _static(self, path):
+        rel = path.lstrip("/") or "index.html"
+        target = (STATIC / rel).resolve()
+        root = STATIC.resolve()
+        if root != target and root not in target.parents:
+            self.send_error(404)
+            return
+        if not target.is_file():
+            self.send_error(404)
+            return
+        data = target.read_bytes()
+        mime = {".html": "text/html", ".css": "text/css", ".js": "text/javascript"}.get(target.suffix) \
+            or mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        self.send_response(200)
+        self.send_header("Content-Type", f"{mime}; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def self_check():
+    global DB_PATH
+    original = DB_PATH
+    original_options = options_store.OPTIONS_PATH
+    DB_PATH = DATA / "_check.sqlite"
+    options_store.OPTIONS_PATH = DATA / "_check_options.json"
+    if DB_PATH.exists():
+        DB_PATH.unlink()
+    if options_store.OPTIONS_PATH.exists():
+        options_store.OPTIONS_PATH.unlink()
+    try:
+        init_db()
+        project_id = dispatch("POST", "/api/demo", {})["project_id"]
+        detail = dispatch("GET", f"/api/projects/{project_id}", {})
+        codes = {lot["lot_code"]: lot for lot in detail["lots"]}
+        assert "T1b" in codes and "T1b-RNA" in codes and "T1b-cDNA" in codes
+        assert abs(codes["T1b"]["remaining_ul"] - 1800) < 1e-6
+        assert abs(codes["T1b-RNA"]["remaining_ul"] - (50 - 6.25)) < 1e-6
+        plate = next(run for run in detail["workflows"][0]["runs"] if run["step"] == "qpcr")
+        assert len(plate["wells"]) == 32
+        assert plate["wells"][0]["label"] == "T1"
+        cdnas = [lot for lot in detail["lots"] if lot["level"] == "cdna"]
+        genes = []
+        seen_genes = set()
+        for well in plate["wells"]:
+            if well["gene"] in seen_genes:
+                continue
+            seen_genes.add(well["gene"])
+            genes.append({"gene": well["gene"], "primer_id": well["primer_id"]})
+        laid = calc.layout_plate(
+            "strip8",
+            [
+                {"sample_id": cdnas[0]["sample_id"], "lot_id": cdnas[0]["id"], "label": "IRC", "role": "irc", "dilution": "10倍"},
+                {"sample_id": cdnas[1]["sample_id"], "lot_id": cdnas[1]["id"], "label": "T2", "dilution": "10倍"},
+            ],
+            genes[:1],
+            2,
+        )
+        saved = dispatch("POST", f"/api/workflows/{detail['workflows'][0]['id']}/plate", {
+            "run_date": "2026-11-05",
+            "title": "八联排",
+            "orientation": "strip8",
+            "replicates": 2,
+            "wells": laid["wells"],
+            "uses": [],
+        })
+        detail = dispatch("GET", f"/api/projects/{project_id}", {})
+        strip = next(run for run in detail["workflows"][0]["runs"] if run["id"] == saved["id"])
+        assert strip["orientation"] == "strip8"
+        assert strip["wells"][0]["role"] == "irc" and strip["wells"][0]["row_letter"] == "A"
+        csv_rows = ["Well,Cq"]
+        for well in strip["wells"]:
+            cq = 20 if well["role"] == "irc" else 22
+            csv_rows.append(f"{well['row_letter']}{int(well['col_num']):02d},{cq}")
+        checked = dispatch("POST", f"/api/workflows/{detail['workflows'][0]['id']}/analyze", {
+            "references": ["GAPDH"],
+            "control_group": "C",
+            "plates": [{
+                "run_id": strip["id"],
+                "filename": "strip.csv",
+                "content_base64": base64.b64encode("\n".join(csv_rows).encode("utf-8")).decode("ascii"),
+            }],
+        })
+        assert checked["plates"][0]["matched"] == len(strip["wells"])
+        assert checked["expression"] == []
+        dispatch("DELETE", f"/api/runs/{strip['id']}", {})
+        dispatch("DELETE", f"/api/runs/{plate['id']}", {})
+        dispatch("DELETE", f"/api/runs/{next(run['id'] for run in detail['workflows'][0]['runs'] if run['step']=='rt')}", {})
+        try:
+            dispatch("DELETE", f"/api/runs/{next(run['id'] for run in detail['workflows'][0]['runs'] if run['step']=='rt')}", {})
+        except ValueError:
+            pass
+        detail = dispatch("GET", f"/api/projects/{project_id}", {})
+        rna = next(lot for lot in detail["lots"] if lot["lot_code"] == "T1b-RNA")
+        assert abs(rna["remaining_ul"] - 50) < 1e-6
+        rna_run = next(run for run in detail["workflows"][0]["runs"] if run["step"] == "rna")
+        dispatch("PUT", f"/api/runs/{rna_run['id']}", {
+            "run_date": rna_run["run_date"],
+            "used": 200,
+            "used_unit": "μL",
+            "out_volume": 50,
+            "items": [
+                {"lot_id": item["lot_id"], "concentration": 90 if item["lot_code"].startswith("T1") else 40}
+                for item in rna_run["inputs"]
+            ],
+        })
+        detail = dispatch("GET", f"/api/projects/{project_id}", {})
+        rna = next(lot for lot in detail["lots"] if lot["lot_code"] == "T1b-RNA")
+        assert abs(rna["concentration"] - 90) < 1e-6
+        assert abs(next(lot["remaining_ul"] for lot in detail["lots"] if lot["lot_code"] == "T1b") - 1800) < 1e-6
+        options = options_store.load_options()
+        options["reagent_categories"][0]["label"] = "试剂盒甲"
+        options["storage_conditions"] = ["常温", "4℃", "冷冻20", "-80℃"]
+        options["renames"] = {"storage_conditions": {"-20℃": "冷冻20"}}
+        with connect() as connection:
+            options_store.apply_options(connection, options)
+            connection.commit()
+        renamed = dispatch("GET", "/api/bootstrap", {})
+        assert any(item["category"] == "试剂盒甲" for item in renamed["reagents"])
+        assert all(item["storage"] != "-20℃" for item in renamed["reagents"])
+        options = options_store.load_options()
+        options["workflow_types"].append({"id": "elisa", "label": "ELISA"})
+        with connect() as connection:
+            options_store.apply_options(connection, options)
+            connection.commit()
+        try:
+            dispatch("POST", f"/api/projects/{project_id}/workflows", {"kind": "elisa", "name": "ELISA"})
+        except ValueError as error:
+            assert "标准流程" in str(error)
+        else:
+            raise AssertionError("未实现的流程不应被创建")
+        print("server self-check ok")
+    finally:
+        DB_PATH = original
+        options_store.OPTIONS_PATH = original_options
+        for check in (DATA / "_check.sqlite", DATA / "_check_options.json"):
+            if check.exists():
+                try:
+                    check.unlink()
+                except OSError:
+                    pass
+
+
+def main():
+    import sys
+    if "--check" in sys.argv:
+        self_check()
+        return
+    init_db()
+    port = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 8731
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    print(f"实验登记本预览  http://127.0.0.1:{port}", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
