@@ -295,32 +295,39 @@ function Protect-Path($p) {
     $expected = [IO.Path]::GetFullPath($p)
     if ($expected -cne $p) { throw 'Unexpected path' }
     while ($p) {
-        $item = Get-Item -LiteralPath $p -Force
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected reparse point' }
-        $p = Split-Path -Parent $p
+        if ([IO.File]::GetAttributes($p) -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected reparse point' }
+        $p = [IO.Path]::GetDirectoryName($p)
     }
+}
+function Get-Sha256($file) {
+    $algo = [Security.Cryptography.SHA256]::Create()
+    $stream = [IO.File]::OpenRead($file)
+    try { [BitConverter]::ToString($algo.ComputeHash($stream)).Replace('-', '') }
+    finally { $stream.Dispose(); $algo.Dispose() }
 }
 try {
     foreach ($id in $cfg.pids) {
-        if ($proc = Get-Process -Id $id -ErrorAction SilentlyContinue) {
-            if ($proc.Path -eq $cfg.exe -and !$proc.WaitForExit(20000)) { throw 'Uninstaller did not exit' }
-        }
+        try {
+            $proc = [Diagnostics.Process]::GetProcessById($id)
+            if ($proc.MainModule.FileName -ne $cfg.exe) { continue }
+        } catch { continue }
+        if (!$proc.WaitForExit(20000)) { throw 'Uninstaller did not exit' }
     }
     Protect-Path $cfg.exe
     Protect-Path $cfg.manifest
-    if ((Get-FileHash -LiteralPath $cfg.exe -Algorithm SHA256).Hash -ne $cfg.sha -or
-        (Get-FileHash -LiteralPath $cfg.manifest -Algorithm SHA256).Hash -ne $cfg.manifest_sha) {
+    if ((Get-Sha256 $cfg.exe) -ne $cfg.sha -or
+        (Get-Sha256 $cfg.manifest) -ne $cfg.manifest_sha) {
         throw 'Cleanup file changed'
     }
-    Remove-Item -LiteralPath $cfg.exe -Force
-    Remove-Item -LiteralPath $cfg.manifest -Force
-    $parent = Split-Path -Parent $cfg.exe
-    if ($parent -and (Split-Path -Leaf $parent) -eq 'LabBench' -and $parent -ne [IO.Path]::GetPathRoot($parent)) {
+    [IO.File]::Delete($cfg.exe)
+    [IO.File]::Delete($cfg.manifest)
+    $parent = [IO.Path]::GetDirectoryName($cfg.exe)
+    if ($parent -and [IO.Path]::GetFileName($parent) -eq 'LabBench' -and $parent -ne [IO.Path]::GetPathRoot($parent)) {
         try { [IO.Directory]::Delete($parent, $false) } catch { }
     }
 } catch {
     try {
-        Add-Type -AssemblyName System.Windows.Forms
+        $null = [Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms')
         $null = [System.Windows.Forms.MessageBox]::Show('LabBench 程序已卸载，但 Windows 未能自动清理卸载器文件。请退出后重试。','卸载 LabBench')
     } catch { }
 }
@@ -331,6 +338,10 @@ try {
         raise OSError("无法定位 Windows 系统目录")
     exe = Path(directory.value) / "WindowsPowerShell" / "v1.0" / "powershell.exe"
     command = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    # PyInstaller prepends its temporary bundle to the DLL search path; do not
+    # let the system helper load those DLLs and hold the bootloader open.
+    if not ctypes.windll.kernel32.SetDllDirectoryW(None):
+        raise ctypes.WinError()
     subprocess.Popen(
         [str(exe), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", command],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
