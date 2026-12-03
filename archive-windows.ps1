@@ -8,6 +8,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $archiveRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ArchiveDir)
 if ($TestedZip) { $package = (Resolve-Path -LiteralPath $TestedZip).Path }
+$module = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'release_update.py') -Raw
+if ($module -notmatch '(?m)^VERSION = "([0-9]+\.[0-9]+\.[0-9]+)"\s*$' -or ('v'+$Matches[1]) -ne $Version) {
+    throw "Update release_update.py to the requested version before archiving."
+}
 Push-Location $PSScriptRoot
 try {
     if (!$TestedZip) {

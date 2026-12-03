@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -14,27 +15,27 @@ import matplotlib
 # Charts render from HTTP request threads; never initialize a second desktop GUI.
 matplotlib.use("Agg")
 
+import desktop_storage
 import server
 import webview
 
 TITLE = "实验登记本"
 FOLDER = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
-DATA = FOLDER / "data"
 
 
-def message(text: str, style: int = 0x10) -> None:
-    ctypes.windll.user32.MessageBoxW(None, text, TITLE, style)
+def message(text: str, style: int = 0x10) -> int:
+    return ctypes.windll.user32.MessageBoxW(None, text, TITLE, style | 0x00040000)
 
 
-def acquire_instance():
-    """Prevent two windows from editing the same portable copy."""
+def acquire_instance(data_dir, namespace="Global"):
+    """Hold a per-directory mutex until the desktop process and server exit."""
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
     kernel.CreateMutexW.restype = wintypes.HANDLE
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel.CloseHandle.restype = wintypes.BOOL
-    key = hashlib.sha256(str(DATA.resolve()).casefold().encode("utf-8")).hexdigest()[:24]
-    handle = kernel.CreateMutexW(None, False, "Local\\LabBench-" + key)
+    key = hashlib.sha256(str(data_dir.resolve()).casefold().encode("utf-8")).hexdigest()[:24]
+    handle = kernel.CreateMutexW(None, False, namespace + "\\LabBench-" + key)
     error = ctypes.get_last_error()
     if not handle:
         raise ctypes.WinError(error)
@@ -42,6 +43,71 @@ def acquire_instance():
         kernel.CloseHandle(handle)
         return None
     return kernel, handle
+
+
+@contextmanager
+def lock_legacy(data_dir):
+    # v1.0 / v1.1 desktop builds used this local, per-copy mutex name.
+    instance = acquire_instance(data_dir, "Local")
+    if instance is None:
+        raise desktop_storage.StorageIssue("旧版实验登记本仍在使用这份数据。完全退出旧版后，再打开新版迁移。")
+    kernel, handle = instance
+    try:
+        yield
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def pick_legacy_directory():
+    """Windows shell folder picker before the WebView or notebook server starts."""
+    class BrowseInfo(ctypes.Structure):
+        _fields_ = [
+            ("owner", wintypes.HWND), ("root", ctypes.c_void_p), ("display", wintypes.LPWSTR),
+            ("title", wintypes.LPCWSTR), ("flags", wintypes.UINT),
+            ("callback", ctypes.c_void_p), ("param", wintypes.LPARAM), ("image", ctypes.c_int),
+        ]
+
+    ole = ctypes.windll.ole32
+    shell = ctypes.WinDLL("shell32", use_last_error=True)
+    ole.OleInitialize.argtypes = [ctypes.c_void_p]
+    ole.OleInitialize.restype = ctypes.c_long
+    ole.OleUninitialize.argtypes = []
+    ole.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    shell.SHBrowseForFolderW.argtypes = [ctypes.POINTER(BrowseInfo)]
+    shell.SHBrowseForFolderW.restype = ctypes.c_void_p
+    shell.SHGetPathFromIDListEx.argtypes = [ctypes.c_void_p, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    shell.SHGetPathFromIDListEx.restype = wintypes.BOOL
+    initialized = ole.OleInitialize(None) in {0, 1}
+    try:
+        display = ctypes.create_unicode_buffer(260)
+        info = BrowseInfo(None, None, ctypes.cast(display, wintypes.LPWSTR), "选择旧版 data 文件夹，或选择旧版程序文件夹（其中有 data）",
+                          0x01 | (0x40 if initialized else 0), None, 0, 0)
+        item = shell.SHBrowseForFolderW(ctypes.byref(info))
+        if not item:
+            return None
+        try:
+            result = ctypes.create_unicode_buffer(32768)
+            if not shell.SHGetPathFromIDListEx(item, result, len(result), 0):
+                raise desktop_storage.StorageIssue("所选位置不是普通文件夹。请选择存有旧数据的磁盘文件夹。")
+            return Path(result.value)
+        finally:
+            ole.CoTaskMemFree(item)
+    finally:
+        if initialized:
+            ole.OleUninitialize()
+
+
+def choose_first_run():
+    selected = message(
+        "这台电脑还没有此 Windows 用户的固定台账。\n\n"
+        "是：选择旧版的 data 文件夹，复制并保留原件。\n"
+        "否：新建空白台账（不影响任何旧文件）。\n"
+        "取消：暂不使用，退出软件。",
+        0x20 | 0x03 | 0x0200,  # Yes/No/Cancel, Cancel selected by default
+    )
+    if selected == 6:
+        return pick_legacy_directory()
+    return "blank" if selected == 7 else None
 
 
 class DesktopDialogs:
@@ -59,20 +125,42 @@ class DesktopDialogs:
         return str(chosen[0]) if chosen else None
 
 
+def configure_data(data_dir):
+    server.DATA = data_dir
+    server.DB_PATH = data_dir / desktop_storage.DB_NAME
+    server.options_store.OPTIONS_PATH = data_dir / "options.json"
+    server.export_settings.configure(FOLDER, data_dir)
+
+
+def initialize_blank(data_dir):
+    configure_data(data_dir)
+    server.init_db()
+
+
 def main() -> None:
-    instance = acquire_instance()
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LabBench.ExperimentNotebook")
+    destination = desktop_storage.windows_data_folder()
+    instance = acquire_instance(destination)
     if instance is None:
-        message("这个文件夹里的实验登记本已经打开。请切换到已有窗口。", 0x40)
+        message("实验登记本已经打开。换文件夹启动也会使用同一本台账，请切换到已有窗口。", 0x40)
         return
     kernel, handle = instance
     try:
-        DATA.mkdir(exist_ok=True)
-        # SQLite and settings live beside the EXE, never in PyInstaller's _internal folder.
-        server.DATA = DATA
-        server.DB_PATH = DATA / "lab.sqlite"
-        server.options_store.OPTIONS_PATH = DATA / "options.json"
-        server.export_settings.configure(FOLDER, DATA)
-        with (DATA / "window.log").open("w", encoding="utf-8", buffering=1) as log:
+        store = desktop_storage.prepare_store(
+            FOLDER, destination, choose_first_run, initialize_blank, lock_source=lock_legacy,
+        )
+        if store is None:
+            return
+        if store.conflicting_source:
+            message(
+                "发现程序旁还有一份旧台账。为避免覆盖，这次只使用已有的固定台账。\n\n"
+                f"当前：{store.directory}\n"
+                f"未改动的旧副本：{store.conflicting_source}\n\n"
+                "如需改用旧副本，请先备份这两份数据后再处理，不要直接覆盖。",
+                0x30,
+            )
+        configure_data(store.directory)
+        with (store.directory / "window.log").open("w", encoding="utf-8", buffering=1) as log:
             original_stdout, original_stderr = sys.stdout, sys.stderr
             sys.stdout = sys.stderr = log
             try:
@@ -83,7 +171,6 @@ def main() -> None:
                     thread.start()
                     try:
                         print(f"Lab Bench listening at {url}", flush=True)
-                        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LabBench.ExperimentNotebook")
                         dialogs = DesktopDialogs(url)
                         dialogs._window = webview.create_window(TITLE, url, width=1280, height=860, js_api=dialogs)
                         webview.start(gui="edgechromium", icon=str(server.STATIC / "app.ico"))
@@ -102,7 +189,9 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
+    except desktop_storage.StorageIssue as error:
+        message(str(error))
     except PermissionError:
-        message("无法写入 data 文件夹。请把整个压缩包解压到你有写入权限的文件夹后再打开。")
+        message("无法写入 Windows 本地应用数据。请检查 %LOCALAPPDATA%\\LabBench\\data 的权限。")
     except Exception:
-        message("实验登记本未能启动。请确认已完整解压，并已安装 Microsoft Edge WebView2 运行库。详细错误见 data\\window.log。")
+        message("实验登记本未能启动。请确认已完整解压，并已安装 Microsoft Edge WebView2 运行库。详细错误见 %LOCALAPPDATA%\\LabBench\\data\\window.log。")

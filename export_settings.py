@@ -24,7 +24,7 @@ def _settings_file():
 
 
 def _default():
-    return APP / "导出"
+    return DATA.parent / "导出"
 
 
 def _validate(raw):

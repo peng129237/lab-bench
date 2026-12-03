@@ -35,6 +35,7 @@ const state = {
   editRun: null,
   options: null,
   exportSettings: null,
+  releaseUpdate: null,
 };
 function optList(key, fallback) {
   const items = state.options?.[key];
@@ -148,6 +149,7 @@ function syncNav() {
   $("#side-nav").innerHTML = `
     <button type="button" data-nav="ledger" class="${state.view === "ledger" ? "active" : ""}">试剂台账</button>
     <button type="button" data-nav="settings" class="${state.view === "settings" ? "active" : ""}">选项</button>
+    <a id="release-update-hint" href="${RELEASES_PAGE}" target="_blank" rel="noopener noreferrer" hidden></a>
     <div>
       <div class="nav-row">
         <button type="button" data-nav="projects" class="${onList ? "active" : ""}">实验项目</button>
@@ -157,6 +159,7 @@ function syncNav() {
         ${state.projects.map((item) => `<button type="button" data-act="open-project" data-id="${item.id}" class="${projectId === item.id ? "active" : ""}">${esc(item.title)}</button>`).join("")}
       </div>
     </div>`;
+  refreshReleaseWidgets();
 }
 async function refreshLists() {
   const data = await api("GET", "/api/bootstrap");
@@ -164,6 +167,7 @@ async function refreshLists() {
   state.projects = data.projects;
   state.options = data.options || state.options;
   state.exportSettings = data.export_settings || state.exportSettings;
+  state.releaseUpdate = data.release_update || state.releaseUpdate;
 }
 async function reloadProject() {
   if (!state.project) return;
@@ -1275,12 +1279,57 @@ async function updateExportDirectory(directory) {
   if (card) card.innerHTML = exportSettingsCard();
   toast(directory === null ? "已恢复默认导出位置" : "导出路径已保存");
 }
+const RELEASES_PAGE = "https://github.com/peng129237/lab-bench/releases/latest";
+function updateStatusText(result) {
+  if (result.status === "checking") return "正在检查…";
+  if (result.status === "update") return "有新版本：" + result.latest;
+  if (result.status === "current") return "已是最新版本。";
+  if (result.status === "unavailable") return "暂时无法检查。你仍可正常使用实验登记本，稍后再试。";
+  return "尚未检查。";
+}
+function releaseSettingsCard() {
+  const result = state.releaseUpdate || {};
+  return '<h2>软件更新</h2>' +
+    '<p class="help">当前版本：' + esc(result.version || "—") + '</p>' +
+    '<label><input id="update-auto-check" type="checkbox" data-act="toggle-release-check"' +
+    (result.enabled ? " checked" : "") + '> 启动时检查新版本</label>' +
+    '<p class="help">仅向公开的 GitHub 仓库查询版本号，不会上传实验数据、下载或安装更新。</p>' +
+    '<p class="help" aria-live="polite">' + esc(updateStatusText(result)) + '</p>' +
+    '<div class="row"><button type="button" class="btn-ghost" data-act="check-release"' +
+    (result.status === "checking" ? " disabled" : "") + '>检查新版本</button> ' +
+    '<a href="' + RELEASES_PAGE + '" target="_blank" rel="noopener noreferrer">打开 GitHub 下载页</a></div>';
+}
+function refreshReleaseWidgets() {
+  const result = state.releaseUpdate || {};
+  const hint = $("#release-update-hint");
+  if (hint) {
+    hint.hidden = !result.enabled || result.status !== "update";
+    hint.textContent = hint.hidden ? "" : "有新版本 " + result.latest + " · 前往下载";
+  }
+  const card = $("#release-settings-card");
+  if (card) card.innerHTML = releaseSettingsCard();
+}
+async function checkRelease(manual) {
+  state.releaseUpdate = await api("POST", "/api/update-check", { manual });
+  refreshReleaseWidgets();
+  for (let attempt = 0; state.releaseUpdate.status === "checking" && attempt < 20; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 500));
+    state.releaseUpdate = await api("GET", "/api/update-check");
+    refreshReleaseWidgets();
+  }
+  if (state.releaseUpdate.status === "checking") {
+    state.releaseUpdate = { ...state.releaseUpdate, status: "unavailable" };
+    refreshReleaseWidgets();
+  }
+}
+
 function renderSettings() {
   main().innerHTML = `
     <div class="page-head"><div><h1>选项</h1>
       <p class="lede">这里的名称可以随时改，已有记录会跟着改。删除某一项时，如果还有记录在用，会停下来。新的实验流程可以先写上名字，标准步骤要之后再加进程序。</p></div></div>
     <div class="stack">
       <section class="card stack" id="export-settings-card">${exportSettingsCard()}</section>
+      <section class="card stack" id="release-settings-card">${releaseSettingsCard()}</section>
       ${optionEditor("试剂分类", "试剂盒、引物、抗体会带上各自的填写项。新加的分类先按一般试剂来记。", "reagent_categories", true)}
       ${optionEditor("保存条件", "试剂台账的筛选项。", "storage_conditions")}
       ${optionEditor("试剂盒用途", "只出现在试剂盒上。", "kit_uses")}
@@ -1319,6 +1368,12 @@ function show() {
 }
 
 const actions = {
+  async "toggle-release-check"(node) {
+    node.disabled = true;
+    try { state.releaseUpdate = await api("PUT", "/api/update-settings", { enabled: node.checked }); }
+    finally { refreshReleaseWidgets(); }
+  },
+  async "check-release"() { await checkRelease(true); },
   "edit-reagent"(node) {
     state.reagentId = Number(node.dataset.id);
     openSheet(reagentFormHtml());
@@ -1959,6 +2014,9 @@ window.addEventListener("pywebviewready", () => {
   const picker = document.querySelector('[data-act="pick-export-directory"]');
   if (picker) picker.hidden = false;
 });
-refreshLists().then(show).catch((error) => {
+refreshLists().then(() => {
+  show();
+  if (state.releaseUpdate?.enabled) void checkRelease(false).catch(() => {});
+}).catch((error) => {
   main().innerHTML = `<div class="card">页面没有连上本地服务。${esc(error.message)}</div>`;
 });

@@ -12,6 +12,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed." }
     $out = Join-Path $PWD 'dist\LabBench'
     Copy-Item -LiteralPath 'PORTABLE-README.txt' -Destination (Join-Path $out '说明.txt')
+    Copy-Item -LiteralPath 'UNINSTALL-WINDOWS.md' -Destination (Join-Path $out '卸载说明.txt')
     $license = Join-Path $out '第三方许可'
     New-Item -Path $license -ItemType Directory -Force | Out-Null
     $base = & $Python -c "import sys; print(sys.base_prefix)"

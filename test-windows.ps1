@@ -5,10 +5,11 @@ $test = Join-Path ([IO.Path]::GetTempPath()) ('实验登记本 验收 ' + [guid]
 Expand-Archive -LiteralPath $zipPath -DestinationPath $test
 $appDir = Join-Path $test 'LabBench'
 $exe = Join-Path $appDir 'LabBench.exe'
-$data = Join-Path $appDir 'data'
+$isolated = Join-Path $test 'qa-localappdata'
+$data = Join-Path $isolated 'LabBench\data'
 $log = Join-Path $data 'window.log'
 if (!(Test-Path -LiteralPath $exe)) { throw 'Release EXE not found.' }
-if (Test-Path -LiteralPath $data) { throw 'ZIP unexpectedly contains experiment records.' }
+if (Test-Path -LiteralPath (Join-Path $appDir 'data')) { throw 'ZIP unexpectedly contains experiment records.' }
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -36,6 +37,10 @@ public static class LabBenchQANative {
 }
 '@
 $oldPath = $env:PATH
+$oldLocal = $env:LOCALAPPDATA
+$oldSetup = $env:LABBENCH_TEST_SETUP
+$env:LOCALAPPDATA = $isolated
+$env:LABBENCH_TEST_SETUP = 'blank'
 $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
 function Start-TestApp {
     $script:app = Start-Process -FilePath $exe -WorkingDirectory $test -WindowStyle Hidden -PassThru
@@ -76,6 +81,10 @@ function Rest($path, $body, $method = "Post") {
 try {
     Start-TestApp
     $first = $script:app.Id
+    $versionCheck = Rest 'update-check' $null
+    if ($versionCheck.version -notmatch '^v\d+\.\d+\.\d+$' -or !$versionCheck.enabled) { throw 'Missing packaged release checker.' }
+    $toggle = Rest 'update-settings' @{ enabled = $false } 'Put'
+    if ($toggle.enabled) { throw 'Could not disable automatic checks.' }
     $html = (Invoke-WebRequest -Uri "$script:url/" -UseBasicParsing).Content
     if ($html -notlike '*<title>实验登记本</title>*') { throw 'Wrong page served.' }
     $js = (Invoke-WebRequest -Uri "$script:url/app.js" -UseBasicParsing).Content
@@ -97,7 +106,7 @@ try {
     if ($preview.plates[0].matched -ne 32 -or $preview.expression.Count -ne 12 -or !$preview.plot_png) { throw 'Analysis did not match the synthetic inputs.' }
     $payload.save = $true
     $saved = Rest "workflows/$($wf.id)/analysis" $payload
-    $expectedDefault = Join-Path $appDir '导出'
+    $expectedDefault = Join-Path $isolated 'LabBench\导出'
     $default = Rest 'export-settings' $null
     if (!$default.is_default -or $default.directory -ne $expectedDefault) { throw 'Wrong first-run export default.' }
     $defaultExport = Rest "runs/$($saved.id)/export-analysis" @{}
@@ -128,11 +137,17 @@ try {
     }
     Close-TestApp
     if (Get-NetTCPConnection -State Listen -OwningProcess $first -ErrorAction SilentlyContinue) { throw 'Listener left running on close.' }
+    $secondRoot = Join-Path $test '新版 解压目录'
+    Expand-Archive -LiteralPath $zipPath -DestinationPath $secondRoot
+    $secondApp = Join-Path $secondRoot 'LabBench'
+    $exe = Join-Path $secondApp 'LabBench.exe'
+    $env:LABBENCH_TEST_SETUP = $null
     Start-TestApp
-    if ($first -eq $script:app.Id) { throw 'Process did not restart.' }
+    if ($first -eq $script:app.Id -or (Test-Path -LiteralPath (Join-Path $secondApp 'data'))) { throw 'The new extraction did not reuse fixed data.' }
+    if ((Rest 'update-check' $null).enabled) { throw 'Release opt-out did not persist across extraction folders.' }
     $found = (Rest "projects/$project" $null).workflows[0].runs | Where-Object id -eq $saved.id
     if ($found.title -ne 'QA-Synthetic' -or $found.calc.files[0].points.Count -ne 32 -or $found.calc.expression.Count -ne 12) { throw 'Saved record did not survive restart.' }
-    if (!(Test-Path -LiteralPath (Join-Path $data 'lab.sqlite'))) { throw 'Database not saved beside the EXE.' }
+    if (!(Test-Path -LiteralPath (Join-Path $data 'lab.sqlite'))) { throw 'Database not in fixed user folder.' }
     if ((Rest 'export-settings' $null).directory -ne $custom) { throw 'Custom path did not persist after restart.' }
     $missingLater = Join-Path $test '之后不可用'
     New-Item -ItemType Directory -Path $missingLater | Out-Null
@@ -144,9 +159,27 @@ try {
     if (!$reset.is_default -or $reset.directory -ne $expectedDefault) {throw 'Reset to default failed.'}
     $afterReset = Rest "runs/$($saved.id)/export-analysis" @{}
     if ($afterReset.folder -ne $expectedDefault) { throw 'Reset did not route exports to default.' }
+    [void](Rest 'export-settings' @{ export_directory = $custom } 'Put')
+    Close-TestApp
+    $portable = Join-Path $secondApp 'data'
+    New-Item -Path $portable -ItemType Directory | Out-Null
+    foreach($name in @('lab.sqlite','options.json','export-settings.json')){
+        Copy-Item -LiteralPath (Join-Path $data $name) -Destination (Join-Path $portable $name)
+    }
+    $sourceHash = (Get-FileHash -LiteralPath (Join-Path $portable 'lab.sqlite')).Hash
+    $env:LOCALAPPDATA = Join-Path $test 'other-isolated-user'
+    $data = Join-Path $env:LOCALAPPDATA 'LabBench\data'
+    $log = Join-Path $data 'window.log'
+    Start-TestApp
+    $migrated = (Rest "projects/$project" $null).workflows[0].runs | Where-Object id -eq $saved.id
+    if ($migrated.title -ne 'QA-Synthetic' -or (Rest 'export-settings' $null).directory -ne $custom) { throw 'One-time adjacent-data migration lost records or settings.' }
+    if ((Get-FileHash -LiteralPath (Join-Path $portable 'lab.sqlite')).Hash -ne $sourceHash) { throw 'Migration changed the legacy copy.' }
+    "PASS: isolated fixed store, second extraction reused records and settings, v1.1 adjacent store imported without overwriting the original."
     "PASS: packaged native window with no Python on PATH; Unicode extraction; 32 Cq and 12 expression results persisted; custom/default/reset destinations; PDF, PNG, CSV and duplicate-file safety."
 } finally {
     $env:PATH = $oldPath
+    $env:LOCALAPPDATA = $oldLocal
+    $env:LABBENCH_TEST_SETUP = $oldSetup
     if ($script:app -and !$script:app.HasExited) {
         try { Close-TestApp } catch {
             Stop-Process -InputObject $script:app -ErrorAction SilentlyContinue

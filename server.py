@@ -9,6 +9,7 @@ import json
 import mimetypes
 import re
 import sqlite3
+from contextlib import closing
 import threading
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,6 +20,7 @@ import calc
 import export_settings
 import options_store
 import pdf_export
+import release_update
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -199,7 +201,7 @@ def schema(connection):
 
 
 def init_db():
-    with LOCK, connect() as connection:
+    with LOCK, closing(connect()) as connection, connection:
         names = table_names(connection)
         if "projects" not in names:
             kept = []
@@ -1245,7 +1247,14 @@ def dispatch(method, path, body):
                 "projects": project_list(connection),
                 "options": options_store.load_options(),
                 "export_settings": export_settings.status(),
+                "release_update": release_update.status(DATA),
             }
+    if parts == ["api", "update-check"] and method == "GET":
+        return release_update.status(DATA)
+    if parts == ["api", "update-check"] and method == "POST":
+        return release_update.start(DATA, body.get("manual") if isinstance(body, dict) else None)
+    if parts == ["api", "update-settings"] and method == "PUT":
+        return release_update.save(DATA, body.get("enabled") if isinstance(body, dict) else None)
     if parts == ["api", "export-settings"] and method == "GET":
         return export_settings.status()
     if parts == ["api", "export-settings"] and method == "PUT":
@@ -1517,7 +1526,7 @@ class Handler(BaseHTTPRequestHandler):
     def _api(self, method):
         try:
             path = "/" + "/".join(part for part in urlparse(self.path).path.split("/") if part)
-            if path in {"/api/export-settings", "/api/export-pdf"} or path.endswith("/export-analysis"):
+            if path in {"/api/export-settings", "/api/export-pdf", "/api/update-check", "/api/update-settings"} or path.endswith("/export-analysis"):
                 port = self.server.server_port
                 host = self.headers.get("Host", "")
                 origin = self.headers.get("Origin")
@@ -1526,7 +1535,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"error": "请从本机实验登记本窗口进行此操作。"}, 403)
                     return
                 if method in {"POST", "PUT"} and self.headers.get_content_type() != "application/json":
-                    self._json({"error": "请选择软件中的导出操作。"}, 415)
+                    self._json({"error": "请在实验登记本窗口中操作。"}, 415)
                     return
             payload = self._body() if method in {"POST", "PUT"} else {}
             result = dispatch(method, path, payload)
