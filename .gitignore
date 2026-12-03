@@ -1,10 +1,9 @@
 __pycache__/
 *.pyc
 *.lnk
-data/lab.sqlite
-data/lab.sqlite-*
-data/window.log
-data/options.json
-data/_check.sqlite
-data/_check_options.json
-打印/
+/data/
+/打印/
+/导出/
+/.venv/
+/build/
+/dist/

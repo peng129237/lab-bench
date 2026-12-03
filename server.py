@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import calc
+import export_settings
 import options_store
 import pdf_export
 
@@ -1100,19 +1101,13 @@ def export_analysis_files(connection, run_id):
     chart = calc.chart_from_expression(payload.get("expression") or [], payload.get("control_group") or "C", payload.get("group_labels") or {})
     if not chart["genes"]:
         raise ValueError("这次还没有可导出的柱状图")
-    folder = pdf_export.PRINT_DIR
-    folder.mkdir(exist_ok=True)
+    folder = export_settings.destination()
     stem = pdf_export.safe_name(f"分析_{run.get('run_date') or '未填日期'}_{run.get('title') or '分析'}")
-    png_path = folder / f"{stem}.png"
-    csv_path = folder / f"{stem}.csv"
-    number = 2
-    while png_path.exists() or csv_path.exists():
-        png_path = folder / f"{stem}_{number}.png"
-        csv_path = folder / f"{stem}_{number}.csv"
-        number += 1
-    png_path.write_bytes(analysis_plot(chart))
-    csv_path.write_text("\ufeff" + analysis_csv(payload), encoding="utf-8")
-    return {"png": png_path.name, "csv": csv_path.name, "folder": str(folder)}
+    files = export_settings.write_files(folder, stem, {
+        "png": analysis_plot(chart),
+        "csv": ("\ufeff" + analysis_csv(payload)).encode("utf-8"),
+    })
+    return {"png": files["png"].name, "csv": files["csv"].name, "folder": str(folder)}
 
 
 def analyze_workflow(connection, workflow_id, body):
@@ -1249,7 +1244,14 @@ def dispatch(method, path, body):
                 "reagents": rows(connection, "SELECT * FROM reagents ORDER BY id DESC"),
                 "projects": project_list(connection),
                 "options": options_store.load_options(),
+                "export_settings": export_settings.status(),
             }
+    if parts == ["api", "export-settings"] and method == "GET":
+        return export_settings.status()
+    if parts == ["api", "export-settings"] and method == "PUT":
+        if not isinstance(body, dict) or "export_directory" not in body:
+            raise ValueError("请选择一个导出文件夹，或明确恢复默认。")
+        return export_settings.save(body["export_directory"])
     if parts == ["api", "options"] and method == "GET":
         return options_store.load_options()
     if parts == ["api", "options"] and method == "PUT":
@@ -1514,8 +1516,20 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api(self, method):
         try:
+            path = "/" + "/".join(part for part in urlparse(self.path).path.split("/") if part)
+            if path in {"/api/export-settings", "/api/export-pdf"} or path.endswith("/export-analysis"):
+                port = self.server.server_port
+                host = self.headers.get("Host", "")
+                origin = self.headers.get("Origin")
+                valid_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+                if host not in valid_hosts or (origin and origin != f"http://{host}"):
+                    self._json({"error": "请从本机实验登记本窗口进行此操作。"}, 403)
+                    return
+                if method in {"POST", "PUT"} and self.headers.get_content_type() != "application/json":
+                    self._json({"error": "请选择软件中的导出操作。"}, 415)
+                    return
             payload = self._body() if method in {"POST", "PUT"} else {}
-            result = dispatch(method, urlparse(self.path).path, payload)
+            result = dispatch(method, path, payload)
             self._json(result or {"ok": True})
         except ValueError as exc:
             self._json({"error": str(exc)}, 400)

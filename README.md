@@ -1,5 +1,15 @@
 # 实验登记本
 
+## Windows 便携版（推荐）
+
+从 [GitHub Releases](https://github.com/peng129237/lab-bench/releases/latest) 下载 `LabBench-v版本号-Windows-x64.zip`，完整解压后双击 `LabBench.exe`。保留旁边的 `_internal` 文件夹。使用者无需安装 Python，也不用运行批处理；系统需有 Microsoft Edge WebView2 运行库。
+
+- **文件导出：** 在「选项 → 个人设置」中可选择目录，PDF、分析图 PNG 和数据 CSV 一起使用这个路径。默认保存到 EXE 旁的 `导出` 文件夹。换电脑后如果自定义目录不存在，请重新选择或恢复默认。
+- **更新或迁移：** 先退出旧版和新版，把新版解压到新文件夹，备份旧版，再把旧版整个 `data` 文件夹复制到新版 EXE 旁。如果新旧两边都有记录，不要直接覆盖。历史导出文件请另外复制。下载的 ZIP 不含实验数据。
+- **维护者：** 参见 [Windows 构建与发布](BUILD-WINDOWS.md)，每个版本都先归档带版本号的本地 ZIP 和 SHA-256，再上传同一份 ZIP 到 Releases。
+
+以下为源码运行方式，不是使用便携版的必要步骤。
+
 这是一套放在自己电脑上的试剂台账和 qPCR 登记程序。下载下来的是完整源码，双击一个文件就会装好依赖并打开窗口。台账、孔板和分析结果都写在本机的 `data\lab.sqlite`，不会上传。
 
 ## 下载后怎么打开

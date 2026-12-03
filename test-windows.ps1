@@ -1,0 +1,156 @@
+param([Parameter(Mandatory=$true)][string]$Zip)
+$ErrorActionPreference = 'Stop'
+$zipPath = (Resolve-Path -LiteralPath $Zip).Path
+$test = Join-Path ([IO.Path]::GetTempPath()) ('实验登记本 验收 ' + [guid]::NewGuid().ToString('N'))
+Expand-Archive -LiteralPath $zipPath -DestinationPath $test
+$appDir = Join-Path $test 'LabBench'
+$exe = Join-Path $appDir 'LabBench.exe'
+$data = Join-Path $appDir 'data'
+$log = Join-Path $data 'window.log'
+if (!(Test-Path -LiteralPath $exe)) { throw 'Release EXE not found.' }
+if (Test-Path -LiteralPath $data) { throw 'ZIP unexpectedly contains experiment records.' }
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class LabBenchQANative {
+    private delegate bool Callback(IntPtr hwnd, IntPtr lp);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(Callback cb, IntPtr lp);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder str, int max);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp);
+    public static IntPtr FindWindow(int pid, string expected) {
+        IntPtr found=IntPtr.Zero;
+        EnumWindows((h, unused) => {
+            uint p;
+            GetWindowThreadProcessId(h, out p);
+            if (p != (uint)pid) return true;
+            var name=new StringBuilder(300);
+            GetWindowText(h, name, name.Capacity);
+            if (name.ToString() != expected) return true;
+            found=h;
+            return false;
+        }, IntPtr.Zero);
+        return found;
+    }
+}
+'@
+$oldPath = $env:PATH
+$env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+function Start-TestApp {
+    $script:app = Start-Process -FilePath $exe -WorkingDirectory $test -WindowStyle Hidden -PassThru
+    for ($i = 0; $i -lt 120; $i++) {
+        $script:app.Refresh()
+        if ($script:app.HasExited) { break }
+        if (Test-Path -LiteralPath $log) {
+            $content = Get-Content -LiteralPath $log -Raw
+            if (($content -match 'listening at (http://127\.0\.0\.1:\d+)') -and ([LabBenchQANative]::FindWindow($script:app.Id, '实验登记本') -ne [IntPtr]::Zero)) {
+                $candidate = $Matches[1]
+                $port = ([uri]$candidate).Port
+                $listen = Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $port -State Listen -ErrorAction SilentlyContinue | Where-Object OwningProcess -eq $script:app.Id
+                if ($listen) { $script:url = $candidate; return }
+            }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 25 | Write-Host }
+    throw 'The packaged desktop window did not open.'
+}
+function Close-TestApp {
+    if ($script:app) {
+        $script:app.Refresh()
+        if (!$script:app.HasExited) {
+            $handle = [LabBenchQANative]::FindWindow($script:app.Id, '实验登记本')
+            if ($handle -eq [IntPtr]::Zero -or ![LabBenchQANative]::PostMessage($handle, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) -or !$script:app.WaitForExit(8000)) {
+                Stop-Process -InputObject $script:app -ErrorAction SilentlyContinue
+                throw 'The tested app did not close normally.'
+            }
+        }
+    }
+}
+function Rest($path, $body, $method = "Post") {
+    $u = "$script:url/api/$path"
+    if ($null -eq $body) { return Invoke-RestMethod -Uri $u }
+    return Invoke-RestMethod -Uri $u -Method $method -ContentType 'application/json; charset=utf-8' -Body (ConvertTo-Json -Depth 12 -InputObject $body -Compress)
+}
+try {
+    Start-TestApp
+    $first = $script:app.Id
+    $html = (Invoke-WebRequest -Uri "$script:url/" -UseBasicParsing).Content
+    if ($html -notlike '*<title>实验登记本</title>*') { throw 'Wrong page served.' }
+    $js = (Invoke-WebRequest -Uri "$script:url/app.js" -UseBasicParsing).Content
+    if ($js -notlike '*save-analysis*') { throw 'App resources missing.' }
+    $project = (Rest 'demo' @{}).project_id
+    $wf = (Rest "projects/$project" $null).workflows[0]
+    $plate = $wf.runs | Where-Object step -eq qpcr | Select-Object -First 1
+    $rows = @('Well,Cq')
+    foreach ($well in $plate.wells) {
+        $value = if ($well.gene -eq 'GAPDH') {20} else {23}
+        $rows += ('{0}{1:00},{2}' -f $well.row_letter, ([int]$well.col_num), $value)
+    }
+    $payload = @{
+        run_date='2026-12-03'; title='QA-Synthetic'; note='synthetic'
+        references=@('GAPDH'); control_group='C'; dilution=$plate.wells[0].dilution
+        plates=@(@{run_id=$plate.id;filename='synthetic.csv';content_base64=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($rows -join [char]10)))})
+    }
+    $preview = Rest "workflows/$($wf.id)/analysis" $payload
+    if ($preview.plates[0].matched -ne 32 -or $preview.expression.Count -ne 12 -or !$preview.plot_png) { throw 'Analysis did not match the synthetic inputs.' }
+    $payload.save = $true
+    $saved = Rest "workflows/$($wf.id)/analysis" $payload
+    $expectedDefault = Join-Path $appDir '导出'
+    $default = Rest 'export-settings' $null
+    if (!$default.is_default -or $default.directory -ne $expectedDefault) { throw 'Wrong first-run export default.' }
+    $defaultExport = Rest "runs/$($saved.id)/export-analysis" @{}
+    if ($defaultExport.folder -ne $expectedDefault) { throw 'Default export folder was not used.' }
+    $custom = Join-Path $test '外部导出 测试'
+    New-Item -ItemType Directory -Path $custom | Out-Null
+    $opts = Join-Path $data 'options.json'
+    $optionsHash = (Get-FileHash -LiteralPath $opts).Hash
+    $changed = Rest 'export-settings' @{ export_directory = $custom } 'Put'
+    if ($changed.is_default -or $changed.directory -ne $custom) { throw 'Custom folder did not save.' }
+    if ((Get-FileHash -LiteralPath $opts).Hash -ne $optionsHash) { throw 'Shared options changed.' }
+    $invalid = Invoke-WebRequest -Uri "$script:url/api/export-settings" -Method Put -ContentType 'application/json' -Body '{"export_directory":"relative\\no"}' -SkipHttpErrorCheck
+    if ($invalid.StatusCode -ne 400) { throw 'Invalid path was accepted.' }
+    $export = Rest "runs/$($saved.id)/export-analysis" @{}
+    if ($export.folder -ne $custom) { throw 'The PNG/CSV pair did not use the custom folder.' }
+    $before = (Get-FileHash -LiteralPath (Join-Path $custom $export.png)).Hash
+    $again = Rest "runs/$($saved.id)/export-analysis" @{}
+    if ($again.png -eq $export.png -or $again.csv -eq $export.csv -or (Get-FileHash -LiteralPath (Join-Path $custom $export.png)).Hash -ne $before) { throw 'PNG or CSV was overwritten.' }
+    $pdfBody = @{ html = '<h1>只含模拟数据</h1><p>PDF smoke test.</p>'; name='设置测试'; orientation='landscape' }
+    $pdf = Rest 'export-pdf' $pdfBody
+    if ($pdf.folder -ne $custom -or (Get-Item -LiteralPath $pdf.path).Length -lt 800) { throw 'PDF did not use the custom folder.' }
+    if ([Text.Encoding]::ASCII.GetString(([IO.File]::ReadAllBytes($pdf.path))[0..4]) -ne '%PDF-') {throw 'Invalid PDF output.'}
+    $pdfAgain = Rest 'export-pdf' $pdfBody
+    if ($pdfAgain.path -eq $pdf.path) { throw 'PDF was overwritten.' }
+    "Verified default/custom outputs, duplicate naming and input validation."
+    foreach ($name in @($export.png,$export.csv)) {
+        if ((Get-Item -LiteralPath (Join-Path $export.folder $name)).Length -lt 10) { throw 'Invalid export.' }
+    }
+    Close-TestApp
+    if (Get-NetTCPConnection -State Listen -OwningProcess $first -ErrorAction SilentlyContinue) { throw 'Listener left running on close.' }
+    Start-TestApp
+    if ($first -eq $script:app.Id) { throw 'Process did not restart.' }
+    $found = (Rest "projects/$project" $null).workflows[0].runs | Where-Object id -eq $saved.id
+    if ($found.title -ne 'QA-Synthetic' -or $found.calc.files[0].points.Count -ne 32 -or $found.calc.expression.Count -ne 12) { throw 'Saved record did not survive restart.' }
+    if (!(Test-Path -LiteralPath (Join-Path $data 'lab.sqlite'))) { throw 'Database not saved beside the EXE.' }
+    if ((Rest 'export-settings' $null).directory -ne $custom) { throw 'Custom path did not persist after restart.' }
+    $missingLater = Join-Path $test '之后不可用'
+    New-Item -ItemType Directory -Path $missingLater | Out-Null
+    [void](Rest 'export-settings' @{ export_directory = $missingLater } 'Put')
+    Rename-Item -LiteralPath $missingLater -NewName '已经移走'
+    $missing = Invoke-WebRequest -Uri "$script:url/api/runs/$($saved.id)/export-analysis" -Method Post -ContentType 'application/json' -Body '{}' -SkipHttpErrorCheck
+    if ($missing.StatusCode -ne 400 -or (Test-Path -LiteralPath $missingLater)) { throw 'Missing custom folder failed silently or got recreated.' }
+    $reset = Rest 'export-settings' @{ export_directory = $null } 'Put'
+    if (!$reset.is_default -or $reset.directory -ne $expectedDefault) {throw 'Reset to default failed.'}
+    $afterReset = Rest "runs/$($saved.id)/export-analysis" @{}
+    if ($afterReset.folder -ne $expectedDefault) { throw 'Reset did not route exports to default.' }
+    "PASS: packaged native window with no Python on PATH; Unicode extraction; 32 Cq and 12 expression results persisted; custom/default/reset destinations; PDF, PNG, CSV and duplicate-file safety."
+} finally {
+    $env:PATH = $oldPath
+    if ($script:app -and !$script:app.HasExited) {
+        try { Close-TestApp } catch {
+            Stop-Process -InputObject $script:app -ErrorAction SilentlyContinue
+            Write-Warning $_.Exception.Message
+        }
+    }
+}

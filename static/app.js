@@ -34,6 +34,7 @@ const state = {
   added: { rna: [], rt: [] },
   editRun: null,
   options: null,
+  exportSettings: null,
 };
 function optList(key, fallback) {
   const items = state.options?.[key];
@@ -162,6 +163,7 @@ async function refreshLists() {
   state.reagents = data.reagents;
   state.projects = data.projects;
   state.options = data.options || state.options;
+  state.exportSettings = data.export_settings || state.exportSettings;
 }
 async function reloadProject() {
   if (!state.project) return;
@@ -1203,7 +1205,7 @@ function printWells(meta, wells, extra) {
 }
 async function savePdf(name, orientation, html) {
   const result = await api("POST", "/api/export-pdf", { name, orientation, html });
-  toast(`PDF 已放在「打印」文件夹：${result.name}`);
+  toast(`PDF 已保存：${result.folder}\\${result.name}`);
   return result;
 }
 function printRt(meta, plan) {
@@ -1253,11 +1255,32 @@ function optionEditor(title, help, key, paired = false) {
   return `<section class="card stack"><h2>${title}</h2><p class="help">${help}</p><div data-option-list="${key}">${rows}</div>
     <button type="button" class="btn-ghost small" data-act="add-option" data-key="${key}" data-paired="${paired ? "1" : ""}">加一项</button></section>`;
 }
+function exportSettingsCard() {
+  const exportSettings = state.exportSettings || {};
+  const usePicker = !!window.pywebview?.api?.pick_export_directory;
+  return `<h2>个人设置</h2>
+    <label for="export-directory"><strong>导出文件保存位置</strong></label>
+    <p class="help">PDF、PNG、CSV 会保存在同一文件夹。更改位置不会移动既有文件，也不影响实验记录。</p>
+    <p id="export-current" class="help" aria-live="polite">${exportSettings.export_warning ? esc(exportSettings.export_warning) : `当前位置${exportSettings.is_default ? "（默认）" : ""}：${esc(exportSettings.directory || "—")}`}</p>
+    <div class="export-folder-controls">
+      <input id="export-directory" type="text" value="${esc(exportSettings.directory || "")}" autocomplete="off" spellcheck="false">
+      <button type="button" class="btn-ghost" data-act="pick-export-directory" ${usePicker ? "" : "hidden"}>选择文件夹</button>
+    </div>
+    <div class="row"><button type="button" class="btn" data-act="save-export-directory">保存路径</button>
+      <button type="button" class="btn-ghost" data-act="reset-export-directory">恢复默认</button></div>`;
+}
+async function updateExportDirectory(directory) {
+  state.exportSettings = await api("PUT", "/api/export-settings", { export_directory: directory });
+  const card = $("#export-settings-card");
+  if (card) card.innerHTML = exportSettingsCard();
+  toast(directory === null ? "已恢复默认导出位置" : "导出路径已保存");
+}
 function renderSettings() {
   main().innerHTML = `
     <div class="page-head"><div><h1>选项</h1>
       <p class="lede">这里的名称可以随时改，已有记录会跟着改。删除某一项时，如果还有记录在用，会停下来。新的实验流程可以先写上名字，标准步骤要之后再加进程序。</p></div></div>
     <div class="stack">
+      <section class="card stack" id="export-settings-card">${exportSettingsCard()}</section>
       ${optionEditor("试剂分类", "试剂盒、引物、抗体会带上各自的填写项。新加的分类先按一般试剂来记。", "reagent_categories", true)}
       ${optionEditor("保存条件", "试剂台账的筛选项。", "storage_conditions")}
       ${optionEditor("试剂盒用途", "只出现在试剂盒上。", "kit_uses")}
@@ -1349,6 +1372,29 @@ const actions = {
     node.previousElementSibling.insertAdjacentHTML("beforeend", `<div class="row option-row"><input data-option="${key}" data-previous=""${extra} value=""><button type="button" class="btn-ghost small" data-act="remove-option">移除</button></div>`);
   },
   "remove-option"(node) { node.closest(".option-row").remove(); },
+  async "pick-export-directory"(node) {
+    const pick = window.pywebview?.api?.pick_export_directory;
+    if (!pick) return;
+    node.disabled = true;
+    try {
+      const folder = await pick();
+      const input = $("#export-directory");
+      if (folder && input) {
+        input.value = folder;
+        input.focus();
+      }
+    } catch (error) {
+      throw new Error("无法打开文件夹选择窗口，可以手动输入完整路径。");
+    } finally { node.disabled = false; }
+  },
+  async "save-export-directory"() {
+    const value = $("#export-directory").value.trim();
+    if (!value) throw new Error("请输入完整路径，或点击「恢复默认」。");
+    await updateExportDirectory(value);
+  },
+  async "reset-export-directory"() {
+    await updateExportDirectory(null);
+  },
   async "save-options"() {
     const payload = {};
     const renames = {};
@@ -1783,7 +1829,7 @@ const actions = {
   },
   async "export-analysis"(node) {
     const result = await api("POST", `/api/runs/${node.dataset.id}/export-analysis`, {});
-    toast(`已放到「打印」文件夹：${result.png}、${result.csv}`);
+    toast(`已保存到 ${result.folder}：${result.png}、${result.csv}`);
   },
   "print-draft"() {
     syncDraft();
@@ -1908,6 +1954,10 @@ $("#theme").value = document.documentElement.dataset.theme || "mist";
 $("#theme").addEventListener("change", () => {
   document.documentElement.dataset.theme = $("#theme").value;
   localStorage.setItem("lab-bench-theme", $("#theme").value);
+});
+window.addEventListener("pywebviewready", () => {
+  const picker = document.querySelector('[data-act="pick-export-directory"]');
+  if (picker) picker.hidden = false;
 });
 refreshLists().then(show).catch((error) => {
   main().innerHTML = `<div class="card">页面没有连上本地服务。${esc(error.message)}</div>`;
