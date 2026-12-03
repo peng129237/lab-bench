@@ -3,7 +3,10 @@ param(
     [Parameter(Mandatory=$true)][ValidatePattern('^v[0-9]+\.[0-9]+\.[0-9]+$')][string]$Version,
     [string]$ArchiveDir = (Join-Path $HOME 'Downloads\LabBench-版本包'),
     [string]$Python = 'python',
-    [string]$TestedZip
+    [string]$TestedZip,
+    [string]$WebViewInstaller,
+    [string]$SigningThumbprint,
+    [string]$SignTool = 'signtool.exe'
 )
 $ErrorActionPreference = 'Stop'
 $archiveRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ArchiveDir)
@@ -15,13 +18,17 @@ if ($module -notmatch '(?m)^VERSION = "([0-9]+\.[0-9]+\.[0-9]+)"\s*$' -or ('v'+$
 Push-Location $PSScriptRoot
 try {
     if (!$TestedZip) {
-        & .\build-windows.ps1 -Python $Python
+        $build = @{Python=$Python; SignTool=$SignTool}
+        if ($WebViewInstaller) { $build.WebViewInstaller=$WebViewInstaller }
+        if ($SigningThumbprint) { $build.SigningThumbprint=$SigningThumbprint }
+        & .\build-windows.ps1 @build
         $package = (Resolve-Path -LiteralPath '.\dist\LabBench-Windows-x64.zip').Path
     }
     $z = [IO.Compression.ZipFile]::OpenRead($package)
     try {
-        if (!($z.Entries | Where-Object FullName -Match '^LabBench[/\\]LabBench\.exe$')) {
-            throw 'ZIP does not contain the Windows EXE.'
+        $paths = @($z.Entries | ForEach-Object {$_.FullName.Replace('\','/')})
+        foreach ($name in @('LabBench.exe','Uninstall.exe','LabBench.package.json','_internal/MicrosoftEdgeWebView2RuntimeInstallerX64.exe')) {
+            if ($paths -cnotcontains ('LabBench/'+$name)) { throw "ZIP is missing $name." }
         }
         if ($z.Entries | Where-Object FullName -Match '^LabBench[/\\](data|导出|打印)([/\\]|$)|(^|[/\\])(lab\.sqlite|export-settings\.json|window\.log)([/\\]|$)') {
             throw 'Do not distribute a ZIP that contains experiment data, personal export settings or outputs.'

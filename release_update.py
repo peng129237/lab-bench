@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 ENDPOINT = "https://api.github.com/repos/peng129237/lab-bench/releases/latest"
 _BODY_LIMIT = 256 * 1024
 _MIN_INTERVAL = 15.0

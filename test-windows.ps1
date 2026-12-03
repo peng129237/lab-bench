@@ -9,6 +9,9 @@ $isolated = Join-Path $test 'qa-localappdata'
 $data = Join-Path $isolated 'LabBench\data'
 $log = Join-Path $data 'window.log'
 if (!(Test-Path -LiteralPath $exe)) { throw 'Release EXE not found.' }
+foreach ($f in @('Uninstall.exe','LabBench.package.json','_internal\MicrosoftEdgeWebView2RuntimeInstallerX64.exe')) {
+    if (!(Test-Path -LiteralPath (Join-Path $appDir $f) -PathType Leaf)) { throw "Missing packaged file: $f" }
+}
 if (Test-Path -LiteralPath (Join-Path $appDir 'data')) { throw 'ZIP unexpectedly contains experiment records.' }
 Add-Type -TypeDefinition @'
 using System;
@@ -40,7 +43,7 @@ $oldPath = $env:PATH
 $oldLocal = $env:LOCALAPPDATA
 $oldSetup = $env:LABBENCH_TEST_SETUP
 $env:LOCALAPPDATA = $isolated
-$env:LABBENCH_TEST_SETUP = 'blank'
+$env:LABBENCH_TEST_SETUP = $null
 $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
 function Start-TestApp {
     $script:app = Start-Process -FilePath $exe -WorkingDirectory $test -WindowStyle Hidden -PassThru
@@ -81,6 +84,9 @@ function Rest($path, $body, $method = "Post") {
 try {
     Start-TestApp
     $first = $script:app.Id
+    $fresh = Rest 'bootstrap' $null
+    if (@($fresh.projects).Count -ne 0 -or !(Test-Path -LiteralPath (Join-Path $data 'lab.sqlite'))) { throw 'Fresh EXE did not start with a new empty notebook in fixed storage.' }
+    'PASS: no startup prompt or test override; blank notebook created in the fixed user directory.'
     $versionCheck = Rest 'update-check' $null
     if ($versionCheck.version -notmatch '^v\d+\.\d+\.\d+$' -or !$versionCheck.enabled) { throw 'Missing packaged release checker.' }
     $toggle = Rest 'update-settings' @{ enabled = $false } 'Put'

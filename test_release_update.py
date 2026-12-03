@@ -17,6 +17,9 @@ class ReleaseUpdateTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.data = Path(self.temp.name) / "data"
+        version = patch.object(update, "VERSION", "1.2.0")
+        version.start()
+        self.addCleanup(version.stop)
         self.data_patch = patch.object(server, "DATA", self.data)
         self.data_patch.start()
         self.addCleanup(self.data_patch.stop)

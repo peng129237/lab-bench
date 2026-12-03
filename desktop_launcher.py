@@ -18,9 +18,11 @@ matplotlib.use("Agg")
 import desktop_storage
 import server
 import webview
+from webview_runtime import ensure_runtime, WebViewRuntimeError
 
 TITLE = "实验登记本"
 FOLDER = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
+RESOURCES = Path(getattr(sys, "_MEIPASS", FOLDER))
 
 
 def message(text: str, style: int = 0x10) -> int:
@@ -98,16 +100,9 @@ def pick_legacy_directory():
 
 
 def choose_first_run():
-    selected = message(
-        "这台电脑还没有此 Windows 用户的固定台账。\n\n"
-        "是：选择旧版的 data 文件夹，复制并保留原件。\n"
-        "否：新建空白台账（不影响任何旧文件）。\n"
-        "取消：暂不使用，退出软件。",
-        0x20 | 0x03 | 0x0200,  # Yes/No/Cancel, Cancel selected by default
-    )
-    if selected == 6:
-        return pick_legacy_directory()
-    return "blank" if selected == 7 else None
+    # Normal launch needs no setup: prepare_store already prefers existing fixed
+    # data and imports adjacent legacy data before asking us to initialize.
+    return pick_legacy_directory() if "--import-legacy" in sys.argv[1:] else "blank"
 
 
 class DesktopDialogs:
@@ -146,6 +141,10 @@ def main() -> None:
         return
     kernel, handle = instance
     try:
+        if "--import-legacy" in sys.argv[1:] and (destination / desktop_storage.DB_NAME).is_file():
+            message("当前已有台账。为防止覆盖，本次未导入；没有改动任何台账。", 0x30)
+            return
+        ensure_runtime(RESOURCES)
         store = desktop_storage.prepare_store(
             FOLDER, destination, choose_first_run, initialize_blank, lock_source=lock_legacy,
         )
@@ -189,9 +188,9 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except desktop_storage.StorageIssue as error:
+    except (desktop_storage.StorageIssue, WebViewRuntimeError) as error:
         message(str(error))
     except PermissionError:
         message("无法写入 Windows 本地应用数据。请检查 %LOCALAPPDATA%\\LabBench\\data 的权限。")
     except Exception:
-        message("实验登记本未能启动。请确认已完整解压，并已安装 Microsoft Edge WebView2 运行库。详细错误见 %LOCALAPPDATA%\\LabBench\\data\\window.log。")
+        message("实验登记本未能启动。请确认已完整解压。详细错误见 %LOCALAPPDATA%\\LabBench\\data\\window.log。")
