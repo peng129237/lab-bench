@@ -881,7 +881,14 @@ function refreshAnalysisPanels() {
 function analysisPreviewHtml(result) {
   if (!result) return "";
   const plates = (result.plates || []).map((plate) => `<p class="help">${esc(plate.title)}：对上 ${plate.matched} 个孔${plate.missing ? `，${plate.missing} 个孔没有 Cq` : ""}${plate.unmatched ? `，文件里另有 ${plate.unmatched} 个孔不在设计上` : ""}。</p>`).join("");
-  const scope = (result.irc_scope || []).map((item) => `${item.gene}${item.applied ? " 已做 IRC" : item.plates > 1 ? " 跨板但 IRC 不足，未纳入" : " 单板，未校正"}`).join("；");
+  const scope = (result.irc_scope || []).map((item) => {
+    const matched = item.matched_plates ?? (item.applied ? item.plates : 0);
+    const status = item.plates <= 1 ? "单板，未校正"
+      : matched === item.plates ? "已做 IRC"
+      : matched > 0 ? `匹配 ${matched}/${item.plates} 块板，未匹配的板未纳入`
+      : "跨板但无可匹配 IRC，未纳入";
+    return `${item.gene} ${status}`;
+  }).join("；");
   const flags = (result.qc || []).slice(0, 3).map((item) => `${item.label} ${item.gene}：${item.note}`).join("；");
   const plot = result.plot_png
     ? `<img class="analysis-plot" alt="相对表达柱状图" src="data:image/png;base64,${result.plot_png}">`
@@ -956,7 +963,7 @@ function ensureDraft() {
     date: today(),
     orientation: "sample_row",
     blockOrder: "dilution",
-    ircLotId: "",
+    ircLotId: "", ircPoolName: "", ircPlacement: "last",
     replicates: 2,
     extra: 0,
     sybr: "",
@@ -967,6 +974,32 @@ function ensureDraft() {
     lines: [],
     wells: [], warning: "", tool: "edit", selected: null,
   };
+}
+const POOLED_IRC = "pooled";
+const DEFAULT_IRC_POOL = "混合样本";
+const IRC_PREFIX = "IRC · ";
+function ircFields(draft) {
+  if (!draft.ircLotId) return null;
+  if (draft.ircLotId === POOLED_IRC) {
+    const name = (draft.ircPoolName || "").trim() || DEFAULT_IRC_POOL;
+    return { lot_id: null, sample_id: null, label: IRC_PREFIX + name, group_name: "IRC", role: "irc" };
+  }
+  const id = Number(draft.ircLotId);
+  const lot = state.project.lots.find((entry) => entry.id === id);
+  if (!lot) return null;
+  return { lot_id: id, sample_id: lot.sample_id || null, label: "IRC", group_name: "IRC", role: "irc" };
+}
+function isPoolWell(well) {
+  return well.role === "irc" && !well.lot_id && !well.sample_id;
+}
+function moveIrcWell(draft, from, to) {
+  if (!/^[A-H]:(?:[1-9]|1[0-2])$/.test(to || "")) throw new Error("选择要移动到的空孔");
+  const original = draft.wells.find((well) => `${well.row}:${well.col}` === from && well.role === "irc");
+  if (!original) throw new Error("请先选中要移动的 IRC 孔");
+  if (draft.wells.some((well) => `${well.row}:${well.col}` === to)) throw new Error("目标孔已有内容，未移动");
+  const [row, col] = to.split(":");
+  draft.wells = draft.wells.map((well) => well === original ? { ...well, row, col: Number(col) } : well);
+  draft.selected = to;
 }
 function plateLabel(lot, lots) {
   const mates = lots.filter((item) => item.sample_id === lot.sample_id);
@@ -1015,8 +1048,12 @@ function qpcrStep() {
         <strong>cDNA</strong>
         ${pickerHtml("qpcr")}
         <div id="picked-qpcr">${addedRows("qpcr")}</div>
-        <label>跨板对照 IRC<select id="plate-irc">${options(candidateLots("qpcr").map((lot) => ({ value: lot.id, label: `${sampleOf(lot.sample_id)?.code || lot.lot_code} · ${lot.lot_code}` })), draft.ircLotId, "本板不加")}</select></label>
-        <p class="help">IRC 排在每种稀释的最前面，各块板用同一份材料时孔位一致。它只用于校正板间差异。</p>
+        <label>跨板对照 IRC<select id="plate-irc">${options([{ value: POOLED_IRC, label: "混合样本（独立 IRC）" }, ...candidateLots("qpcr").map((lot) => ({ value: lot.id, label: `单一样本 · ${sampleOf(lot.sample_id)?.code || lot.lot_code} · ${lot.lot_code}` }))], draft.ircLotId, "本板不加")}</select></label>
+        <div id="irc-options" class="stack" ${draft.ircLotId ? "" : "hidden"}>
+          <label id="irc-pool-option" ${draft.ircLotId === POOLED_IRC ? "" : "hidden"}>混合对照名称 / 批次<input id="irc-pool-name" maxlength="64" placeholder="混合样本" value="${esc(draft.ircPoolName)}"></label>
+          <label>IRC 自动排在<select id="irc-placement">${options([{ value: "last", label: "样本之后" }, { value: "first", label: "样本之前" }, { value: "manual", label: "不自动排，手动指定" }], draft.ircPlacement)}</select></label>
+          <p class="help">同一份混合对照在各板用同一名称，不同批次用不同名称。IRC 仍按各孔的实际基因和稀释登记，不作为普通样本。录入已做孔板时，可点选实际孔位填写，或移动已有的 IRC 孔。</p>
+        </div>
         <strong>稀释倍数</strong>
         <div id="dilution-list">${dilutionRows()}</div>
         <button type="button" class="btn-ghost small" data-act="add-dilution">添加稀释倍数</button>
@@ -1026,7 +1063,7 @@ function qpcrStep() {
         <button type="button" class="btn" data-act="generate-plate">生成排布</button>
         <label>SYBR<select id="plate-sybr">${options(sybr.map((item) => ({ value: item.id, label: item.name })), draft.sybr, "不指定")}</select></label>
         <label>每种工作液额外孔数<input id="extra-wells" type="number" min="0" value="${esc(draft.extra)}"></label>
-        <p class="help">每种稀释倍数都会套到全部已选样本、IRC 和全部基因上。9 μL 是稀释后的加样量，不自动扣 cDNA 库存。</p>
+        <p class="help">自动排布会为样本和自动放置的 IRC 使用所选稀释与基因。手工填写以每孔所选为准。9 μL 是稀释后的加样量，不自动扣 cDNA 库存。</p>
         <div class="row"><button type="button" class="btn" data-act="save-plate">${run ? "保存修改" : "保存孔板"}</button>
           <button type="button" class="btn-ghost" data-act="print-draft">黑白打印</button>
           <button type="button" class="btn-ghost" data-act="pdf-draft">生成 PDF</button>
@@ -1058,6 +1095,8 @@ function syncDraft() {
   draft.orientation = $("#plate-orientation").value;
   draft.blockOrder = $("#plate-block")?.value || "dilution";
   draft.ircLotId = $("#plate-irc")?.value || "";
+  draft.ircPoolName = $("#irc-pool-name")?.value || "";
+  draft.ircPlacement = $("#irc-placement")?.value || "last";
   draft.replicates = Number($("#plate-reps").value || 2);
   draft.extra = Number($("#extra-wells").value || 0);
   draft.sybr = $("#plate-sybr").value;
@@ -1076,27 +1115,36 @@ function renderGrid() {
       const selected = draft.selected === key ? " selected" : "";
       if (!well) html += `<button type="button" class="well${selected}" data-act="well" data-key="${key}" aria-label="${row}${col}"></button>`;
       else html += `<button type="button" class="well filled${selected}" style="--liquid:${colorFor(well.sample_id || well.label)}" data-act="well" data-key="${key}" title="${wellCode(row, col)} ${esc(well.label)} ${esc(well.dilution || "")} ${esc(well.gene)}">
-        <span>${esc(well.role === "irc" ? "IRC" : well.label)}${well.dilution ? ` ${esc(well.dilution)}` : ""}</span><span>${esc(well.gene)}</span></button>`;
+        <span>${esc(well.label || (well.role === "irc" ? "IRC" : ""))}${well.dilution ? ` ${esc(well.dilution)}` : ""}</span><span>${esc(well.gene)}</span></button>`;
     }
   }
   const legend = [...new Map(draft.wells.map((well) => [`${well.label}|${well.dilution || ""}`, well])).values()];
   html += `</div></div><div class="legend">${legend.map((well) => `<span><i style="background:${colorFor(well.sample_id || well.label)}"></i>${esc(well.label)}${well.dilution ? ` ${esc(well.dilution)}` : ""}</span>`).join("")}</div>`;
   $("#plate-grid").innerHTML = html;
   $("#plate-warning").textContent = draft.warning || `${draft.wells.length} 个孔`;
-  const lines = [...draft.lines];
-  if (draft.ircLotId && !lines.some((line) => Number(line.lot_id) === Number(draft.ircLotId))) {
-    const lot = state.project.lots.find((entry) => entry.id === Number(draft.ircLotId));
-    lines.unshift({ lot_id: Number(draft.ircLotId), label: lot ? `IRC · ${lot.lot_code}` : "IRC" });
-  }
-  const genes = draft.genes.filter((gene) => gene.gene);
   const current = draft.wells.find((well) => `${well.row}:${well.col}` === draft.selected);
+  const irc = ircFields(draft);
+  const lines = draft.lines.map((line) => ({ value: line.lot_id, label: line.label }));
+  if (irc) lines.unshift({ value: "irc-selected", label: irc.label });
+  const sameIrc = current?.role === "irc" && irc && current.label === irc.label && (current.lot_id || null) === irc.lot_id;
+  if (current?.role === "irc" && !sameIrc) lines.unshift({ value: "irc-current", label: `保留当前：${current.label || "IRC"}` });
+  const sampleValue = current?.role === "irc" ? (sameIrc ? "irc-selected" : "irc-current") : (current?.lot_id || "");
+  const genes = draft.genes.filter((gene) => gene.gene);
+  const emptyWells = [];
+  for (const row of "ABCDEFGH") for (let col = 1; col <= 12; col += 1) {
+    const key = `${row}:${col}`;
+    if (!map.has(key)) emptyWells.push({ value: key, label: wellCode(row, col) });
+  }
   $("#plate-inspector").innerHTML = `<div class="grid-3" style="margin-top:10px">
-    <label>样本<select id="insp-sample">${options(lines.map((line) => ({ value: line.lot_id, label: line.label })), current?.lot_id || "", "选择")}</select></label>
+    <label>样本 / IRC<select id="insp-sample">${options(lines, sampleValue, "选择")}</select></label>
     <label>基因<select id="insp-gene">${options(genes.map((gene) => ({ value: gene.gene, label: gene.gene })), current?.gene || "", "选择")}</select></label>
-    <label>稀释<select id="insp-dilution">${options((draft.dilutions || []).filter(Boolean).map((item) => ({ value: item, label: item })), current?.dilution || "", "选择")}</select></label>
+    <label>稀释<select id="insp-dilution">${options([...new Set((draft.dilutions || []).map((item) => item.trim()).filter(Boolean))].map((item) => ({ value: item, label: item })), current?.dilution || "", "未填写")}</select></label>
   </div>
   <div class="row" style="margin-top:8px"><button type="button" class="btn small" data-act="apply-well" ${draft.selected ? "" : "disabled"}>写入 ${esc(draft.selected ? draft.selected.replace(":", "") : "选中孔")}</button>
-    <button type="button" class="btn-ghost small" data-act="clear-well">清空此孔</button></div>`;
+    <button type="button" class="btn-ghost small" data-act="clear-well">清空此孔</button></div>
+    ${current?.role === "irc" && emptyWells.length ? `<div class="row" style="margin-top:8px"><label>移动到空孔<select id="irc-move-target">${options(emptyWells, "", "选择孔位")}</select></label>
+      <button type="button" class="btn-ghost small" data-act="move-irc">移动此 IRC 孔</button></div>` : ""}
+    ${draft.ircLotId === POOLED_IRC && draft.wells.some((well) => well.role === "irc" && (!isPoolWell(well) || well.label !== irc?.label)) ? `<div class="row" style="margin-top:8px"><button type="button" class="btn-ghost small" data-act="convert-irc-pool">将本板已有 IRC 改为此混合对照（孔位不变）</button></div>` : ""}`;
 }
 function renderMix() {
   const draft = state.qpcrDraft;
@@ -1134,40 +1182,41 @@ function wellCode(row, col) {
   return `${row}${String(col).padStart(2, "0")}`;
 }
 function expandPlateLines(draft) {
-  const dilutions = (draft.dilutions || []).map((item) => item.trim()).filter(Boolean);
-  const ircId = Number(draft.ircLotId || 0);
-  const regular = draft.lines.filter((line) => Number(line.lot_id) !== ircId);
+  const dilutions = [...new Set((draft.dilutions || []).map((item) => item.trim()).filter(Boolean))];
+  const irc = ircFields(draft);
+  const regular = draft.lines.filter((line) => !irc?.lot_id || Number(line.lot_id) !== irc.lot_id);
   const sampleLines = draft.blockOrder === "sample"
     ? regular.flatMap((line) => dilutions.map((dilution) => ({ ...line, dilution, role: "" })))
     : dilutions.flatMap((dilution) => regular.map((line) => ({ ...line, dilution, role: "" })));
-  if (!ircId) return sampleLines;
-  const lot = state.project.lots.find((entry) => entry.id === ircId);
-  const irc = { lot_id: ircId, sample_id: lot?.sample_id || null, label: "IRC", group_name: "IRC", role: "irc" };
-  if (draft.blockOrder === "sample") return [...dilutions.map((dilution) => ({ ...irc, dilution })), ...sampleLines];
-  const ordered = [];
-  for (const dilution of dilutions) {
-    ordered.push({ ...irc, dilution });
-    for (const line of sampleLines) if (line.dilution === dilution) ordered.push(line);
-  }
-  return ordered;
+  if (!irc || draft.ircPlacement === "manual") return sampleLines;
+  const controls = dilutions.map((dilution) => ({ ...irc, dilution }));
+  if (draft.ircPlacement === "last") return [...sampleLines, ...controls];
+  if (draft.blockOrder === "sample") return [...controls, ...sampleLines];
+  return controls.flatMap((control) => [control, ...sampleLines.filter((line) => line.dilution === control.dilution)]);
 }
 function inspectorFields() {
-  const lotId = Number($("#insp-sample").value);
+  const sampleValue = $("#insp-sample").value;
   const geneName = $("#insp-gene").value;
-  if (!lotId || !geneName) throw new Error("先选择样本和基因");
+  if (!sampleValue || !geneName) throw new Error("先选择样本或 IRC，再选择基因");
   const draft = state.qpcrDraft;
-  const line = draft.lines.find((item) => item.lot_id === lotId);
-  const irc = Number(draft.ircLotId) === lotId;
-  const lot = state.project.lots.find((entry) => entry.id === lotId);
+  const dilution = $("#insp-dilution").value.trim();
   const gene = draft.genes.find((item) => item.gene === geneName) || { gene: geneName, primer_id: null };
-  return {
-    lot_id: lotId,
-    sample_id: line?.sample_id || lot?.sample_id || null,
-    label: irc ? "IRC" : (line?.label || ""),
-    group_name: irc ? "IRC" : (line?.group_name || ""),
-    gene: gene.gene, primer_id: gene.primer_id || null, dilution: $("#insp-dilution").value.trim(), rep: null,
-    role: irc ? "irc" : "",
-  };
+  let material;
+  if (sampleValue === "irc-selected") material = ircFields(draft);
+  else if (sampleValue === "irc-current") {
+    const existing = draft.wells.find((well) => `${well.row}:${well.col}` === draft.selected && well.role === "irc");
+    if (existing) {
+      const { lot_id, sample_id, label, group_name, role } = existing;
+      material = { lot_id, sample_id, label, group_name, role };
+    }
+  } else {
+    const line = draft.lines.find((item) => Number(item.lot_id) === Number(sampleValue));
+    if (line) material = { lot_id: line.lot_id, sample_id: line.sample_id || null, label: line.label, group_name: line.group_name || "", role: "" };
+  }
+  if (!material) throw new Error("请选择有效的样本或 IRC");
+  const current = draft.wells.find((well) => `${well.row}:${well.col}` === draft.selected);
+  const unchanged = current?.gene === geneName && (current.dilution || "") === dilution;
+  return { ...material, gene: gene.gene, primer_id: gene.primer_id || (current?.gene === geneName ? current.primer_id : null) || null, dilution, rep: unchanged ? current.rep : null };
 }
 function writeWell(key, fields) {
   const [row, colText] = key.split(":");
@@ -1183,7 +1232,7 @@ function printWells(meta, wells, extra) {
     plate += `<tr><th>${row}</th>`;
     for (let col = 1; col <= 12; col += 1) {
       const well = map.get(`${row}:${col}`);
-      plate += `<td>${well ? `<span class="well-id">${wellCode(row, col)}</span><br>${esc(well.role === "irc" ? "IRC" : well.label)}<br>${esc(well.gene)}` : ""}</td>`;
+      plate += `<td>${well ? `<span class="well-id">${wellCode(row, col)}</span><br>${esc(well.label || (well.role === "irc" ? "IRC" : ""))}<br>${esc(well.gene)}` : ""}</td>`;
     }
     plate += `</tr>`;
   }
@@ -1708,7 +1757,12 @@ const actions = {
         else bucket.other += 1;
         roles.set(well.lot_id, bucket);
       }
-      const ircLotId = [...roles.entries()].find(([, bucket]) => bucket.irc && !bucket.other)?.[0] || "";
+      const existingPool = (run.wells || []).find(isPoolWell);
+      const legacyIrc = (run.wells || []).find((well) => well.role === "irc" && well.lot_id);
+      const ircLotId = existingPool ? POOLED_IRC : ([...roles.entries()].find(([, bucket]) => bucket.irc && !bucket.other)?.[0] || legacyIrc?.lot_id || "");
+      const poolName = existingPool
+        ? (existingPool.label || "").replace(/^IRC · /, "").trim()
+        : "";
       for (const well of run.wells || []) {
         if (!well.lot_id || well.role === "irc" || seen.has(well.lot_id)) continue;
         seen.add(well.lot_id);
@@ -1721,7 +1775,7 @@ const actions = {
       state.qpcrDraft = {
         title: run.title || "孔板", date: run.run_date || today(), orientation: run.orientation || "sample_row",
         blockOrder: run.block_order || inferBlockOrder(run.wells || []),
-        ircLotId,
+        ircLotId, ircPoolName: poolName, ircPlacement: "manual",
         replicates: run.replicates || 2, extra: run.extra_wells || 0, sybr: run.sybr_reagent_id || "", note: run.note || "",
         geneText: genes.join("\n"), genes: genes.map((gene) => ({ gene, primer_id: null, primer_name: "", ok: false })),
         dilutions, lines,
@@ -1807,8 +1861,9 @@ const actions = {
     if (!genes.length) throw new Error("先填写基因并核对引物");
     const dilutions = (draft.dilutions || []).map((item) => item.trim()).filter(Boolean);
     if (!dilutions.length) throw new Error("先添加至少一种稀释倍数");
-    if (!draft.lines.length) throw new Error("先选择样本");
     const sampleLines = expandPlateLines(draft);
+    if (!sampleLines.length) throw new Error("先选择样本，或手动点选孔位填写 IRC");
+    if (draft.wells.length && !confirm("重新生成会替换当前草稿孔位，包括手动调整。确定重新排布？")) return;
     const laid = await api("POST", "/api/layout", {
       orientation: draft.orientation,
       replicates: draft.replicates,
@@ -1829,9 +1884,35 @@ const actions = {
   },
   well(node) {
     const key = node.dataset.key;
-    if (state.qpcrDraft.tool === "erase") writeWell(key, null);
-    else if (state.qpcrDraft.tool === "paint") writeWell(key, inspectorFields());
-    state.qpcrDraft.selected = key;
+    const draft = state.qpcrDraft;
+    let paint = null;
+    if (draft.tool === "erase") writeWell(key, null);
+    else if (draft.tool === "paint") {
+      paint = { sample: $("#insp-sample").value, gene: $("#insp-gene").value, dilution: $("#insp-dilution").value };
+      writeWell(key, { ...inspectorFields(), rep: null });
+    }
+    draft.selected = key;
+    renderGrid();
+    if (paint && paint.sample !== "irc-current") {
+      $("#insp-sample").value = paint.sample;
+      $("#insp-gene").value = paint.gene;
+      $("#insp-dilution").value = paint.dilution;
+    }
+    renderMix();
+  },
+  "move-irc"() {
+    const draft = state.qpcrDraft;
+    moveIrcWell(draft, draft.selected, $("#irc-move-target")?.value);
+    renderGrid();
+    renderMix();
+  },
+  "convert-irc-pool"() {
+    syncDraft();
+    const draft = state.qpcrDraft;
+    const pool = draft.ircLotId === POOLED_IRC && ircFields(draft);
+    if (!pool || !draft.wells.some((well) => well.role === "irc")) return;
+    if (!confirm(`将本板所有已有 IRC 孔改为「${pool.label}」？基因、稀释、孔位和普通样本不变。`)) return;
+    draft.wells = draft.wells.map((well) => well.role === "irc" ? { ...well, ...pool } : well);
     renderGrid();
     renderMix();
   },
@@ -1853,7 +1934,7 @@ const actions = {
     if (!draft.wells.length) throw new Error("先生成或填写孔板");
     const payload = {
       run_date: draft.date, title: draft.title, orientation: draft.orientation, block_order: draft.blockOrder || "dilution", replicates: draft.replicates,
-      extra_wells: draft.extra, sybr_reagent_id: draft.sybr || null, wells: draft.wells,
+      extra_wells: draft.extra, sybr_reagent_id: draft.sybr || null, note: draft.note, wells: draft.wells,
       uses: draft.lines.filter((line) => line.use !== "" && line.use !== null && line.use !== undefined).map((line) => ({ lot_id: line.lot_id, volume_used_ul: Number(line.use) })),
     };
     if (editing("qpcr")) await api("PUT", `/api/runs/${state.editRun.id}`, payload);
@@ -1988,6 +2069,12 @@ document.body.addEventListener("change", (event) => {
         if (hint) hint.textContent = file.name;
       }).catch((error) => toast(error.message, true));
     }
+  }
+  if (["plate-irc", "irc-pool-name", "irc-placement"].includes(event.target.id) && state.qpcrDraft) {
+    syncDraft();
+    $("#irc-options").hidden = !state.qpcrDraft.ircLotId;
+    $("#irc-pool-option").hidden = state.qpcrDraft.ircLotId !== POOLED_IRC;
+    renderGrid();
   }
   if (event.target.id === "extra-wells" && state.qpcrDraft) {
     state.qpcrDraft.extra = Number(event.target.value || 0);

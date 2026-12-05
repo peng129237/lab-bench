@@ -94,7 +94,37 @@ def rt_plan(volume_ul, mass_ug, samples, extra_reactions=0):
     }
 
 
+POOLED_IRC_PREFIX = "IRC · "
+POOLED_IRC_DEFAULT = "混合样本"
+POOLED_IRC_BATCH_MAX = 64
+
+
+def pooled_irc_label(label):
+    """Keep pooled material identity in the saved label without changing the schema."""
+    batch = str(label or "").strip()
+    if batch.startswith("IRC ·"):
+        batch = batch[len("IRC ·"):].strip()
+    if not batch or batch == "IRC":
+        batch = POOLED_IRC_DEFAULT
+    if len(batch) > POOLED_IRC_BATCH_MAX or any(ord(char) < 32 for char in batch):
+        raise ValueError("混合 IRC 的批次名称最多 64 个字符，不能包含换行或控制字符")
+    return POOLED_IRC_PREFIX + batch
+
+
+def _irc_identity(well):
+    label = well.get("label") or ""
+    if not well.get("sample_id") and not well.get("lot_id") and label.startswith(POOLED_IRC_PREFIX):
+        return ("pooled", label)
+    # Historical releases treated all linked/legacy IRC wells as one class.
+    return ("legacy", "")
+
+
 def layout_plate(orientation, sample_lines, gene_lines, replicates):
+    sample_lines = [
+        {**line, "label": pooled_irc_label(line.get("label"))}
+        if line.get("role") == "irc" and not line.get("sample_id") and not line.get("lot_id") else line
+        for line in sample_lines
+    ]
     replicates = int(replicates)
     if orientation not in {"sample_row", "gene_row", "strip8"}:
         raise ValueError("排板方向无效")
@@ -505,6 +535,7 @@ def align_results(wells, points):
             "col": key[1],
             "label": label,
             "sample_id": well.get("sample_id"),
+            "lot_id": well.get("lot_id"),
             "group_name": well.get("group_name") or "",
             "gene": well.get("gene") or "",
             "dilution": well.get("dilution") or "",
@@ -766,11 +797,12 @@ def analyze_plates(plates, references, control_group="C", max_cq=35, max_rep_del
             record.get("gene") or "",
             dilution_key(record.get("dilution")),
             record.get("role") or "",
+            _irc_identity(record) if record.get("role") == "irc" else None,
         )
         grouped.setdefault(key, []).append(record.get("cq"))
     technical = []
     for key, values in grouped.items():
-        plate_id, sample_id, label, group, gene, dil, role = key
+        plate_id, sample_id, label, group, gene, dil, role, irc_identity = key
         finite = [value for value in values if isinstance(value, (int, float))]
         mean_cq = _mean(finite)
         rep_delta = (max(finite) - min(finite)) if len(finite) >= 2 else None
@@ -799,6 +831,7 @@ def analyze_plates(plates, references, control_group="C", max_cq=35, max_rep_del
             "gene": gene,
             "dilution": dil,
             "role": role,
+            "irc_identity": irc_identity,
             "n_wells": len(values),
             "n_ok": len(finite),
             "mean_cq": mean_cq,
@@ -811,11 +844,38 @@ def analyze_plates(plates, references, control_group="C", max_cq=35, max_rep_del
         if row["role"] == "irc":
             continue
         gene_plates.setdefault((row["gene"], row["dilution"]), set()).add(row["plate_id"])
-    irc_by_plate = {}
+    irc_by_identity = {}
     for row in technical:
         if row["role"] != "irc" or not row["usable"]:
             continue
-        irc_by_plate.setdefault((row["gene"], row["dilution"]), {}).setdefault(row["plate_id"], []).append(row["mean_cq"])
+        gene_key = (row["gene"], row["dilution"])
+        irc_by_identity.setdefault(gene_key, {}).setdefault(row["irc_identity"], {}).setdefault(
+            row["plate_id"], []
+        ).append(row["mean_cq"])
+
+    offsets_by_gene = {}
+    reason_by_gene = {}
+    for gene_key, on_plates in gene_plates.items():
+        if len(on_plates) <= 1:
+            continue
+        # Keep centers separate by material. Never average absolute Cq values
+        # from unlike material, or assume they link disjoint plate groups.
+        pools = [
+            {plate_id: _mean(values) for plate_id, values in by_plate.items() if plate_id in on_plates}
+            for by_plate in irc_by_identity.get(gene_key, {}).values()
+        ]
+        covered = {plate_id for pool in pools for plate_id in pool}
+        largest = max((len(pool) for pool in pools), default=0)
+        candidates = [pool for pool in pools if len(pool) == largest and largest >= 2]
+        if not candidates or any(pool.keys() != candidates[0].keys() for pool in candidates):
+            reason_by_gene[gene_key] = "no_shared_irc" if len(covered) >= 2 else "missing_or_failed_irc"
+            continue
+        centers = [_mean(pool.values()) for pool in candidates]
+        offsets_by_gene[gene_key] = {
+            plate_id: _mean(pool[plate_id] - center for pool, center in zip(candidates, centers))
+            for plate_id in candidates[0]
+        }
+
     calibrated = []
     missing_irc = []
     for row in technical:
@@ -826,39 +886,31 @@ def analyze_plates(plates, references, control_group="C", max_cq=35, max_rep_del
         if len(on_plates) <= 1:
             calibrated.append({**row, "cq_cal": row["mean_cq"], "irc_calibrated": False})
             continue
-        plate_irc = {}
-        for plate_id, values in irc_by_plate.get(gene_key, {}).items():
-            if plate_id not in on_plates:
-                continue
-            level = _mean(values)
-            if level is not None:
-                plate_irc[plate_id] = level
-        if len(plate_irc) < 2 or row["plate_id"] not in plate_irc:
+        offsets = offsets_by_gene.get(gene_key, {})
+        if row["plate_id"] not in offsets:
             missing_irc.append({
                 "label": row["label"],
                 "gene": row["gene"],
                 "dilution": row["dilution"],
                 "plate_id": row["plate_id"],
+                "reason": reason_by_gene.get(gene_key, "missing_matched_irc"),
             })
             continue
-        center = _mean(plate_irc.values())
         calibrated.append({
             **row,
-            "cq_cal": row["mean_cq"] - (plate_irc[row["plate_id"]] - center),
+            "cq_cal": row["mean_cq"] - offsets[row["plate_id"]],
             "irc_calibrated": True,
         })
     irc_scope = []
     for gene_key, on_plates in sorted(gene_plates.items()):
         gene, dil = gene_key
-        present = []
-        for plate_id, values in irc_by_plate.get(gene_key, {}).items():
-            if plate_id in on_plates and _mean(values) is not None:
-                present.append(plate_id)
+        matched = len(offsets_by_gene.get(gene_key, {}))
         irc_scope.append({
             "gene": gene,
             "dilution": dil,
             "plates": len(on_plates),
-            "applied": len(on_plates) > 1 and len(present) >= 2,
+            "matched_plates": matched,
+            "applied": matched >= 2,
         })
     ref_values = {}
     present_refs = {}

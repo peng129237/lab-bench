@@ -823,17 +823,23 @@ def clean_wells(wells):
         if (row, col) in seen:
             raise ValueError(f"孔 {row}{col} 重复了")
         seen.add((row, col))
+        lot_id = well.get("lot_id") or None
+        sample_id = well.get("sample_id") or None
+        role = "irc" if text(well.get("role")) == "irc" else ""
+        label = text(well.get("label"))
+        if role == "irc" and not lot_id and not sample_id:
+            label = calc.pooled_irc_label(label)
         cleaned.append({
             "row": row,
             "col": col,
-            "lot_id": well.get("lot_id") or None,
-            "sample_id": well.get("sample_id") or None,
-            "label": text(well.get("label")),
+            "lot_id": lot_id,
+            "sample_id": sample_id,
+            "label": label,
             "gene": text(well.get("gene")),
             "primer_id": well.get("primer_id") or None,
             "dilution": text(well.get("dilution")),
             "rep": well.get("rep") or None,
-            "role": "irc" if text(well.get("role")) == "irc" else "",
+            "role": role,
         })
     if not cleaned:
         raise ValueError("板上还没有孔")
@@ -958,6 +964,7 @@ def prepare_analysis(connection, workflow_id, body):
                 "gene": well["gene"],
                 "label": well["label"],
                 "sample_id": well["sample_id"],
+                "lot_id": well["lot_id"],
                 "group_name": "IRC" if well.get("role") == "irc" else ((sample or {}).get("group_code") or ""),
                 "dilution": well["dilution"],
                 "rep": well["rep"],

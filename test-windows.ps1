@@ -98,6 +98,19 @@ try {
     $project = (Rest 'demo' @{}).project_id
     $wf = (Rest "projects/$project" $null).workflows[0]
     $plate = $wf.runs | Where-Object step -eq qpcr | Select-Object -First 1
+    if ($js -notlike '*irc-placement*' -or $js -notlike '*move-irc*') { throw 'Missing IRC controls in the installed UI.' }
+    $pooled = Rest 'layout' @{orientation='sample_row';replicates=1;sample_lines=@(
+        @{lot_id=$plate.wells[0].lot_id;sample_id=$plate.wells[0].sample_id;label='QA-sample';dilution='10倍'},
+        @{label='IRC · QA pool';role='irc';dilution='10倍'}
+    );gene_lines=@(@{gene='GAPDH'})}
+    $real = @($pooled.wells | Where-Object {!$_.empty})
+    if ($real.Count -ne 2 -or $real[0].role -eq 'irc' -or $real[1].role -ne 'irc') {throw 'Pooled IRC was not placed after ordinary sample.'}
+    $real[1].row='H'; $real[1].col=12
+    $ircBody=@{title='QA-IRC fixture';orientation='sample_row';replicates=1;wells=$real}
+    $ircId=(Rest "workflows/$($wf.id)/plate" $ircBody).id
+    $ircSaved=((Rest "projects/$project" $null).workflows[0].runs | Where-Object id -eq $ircId).wells | Where-Object role -eq irc
+    if ($ircSaved.row_letter -ne 'H' -or $ircSaved.col_num -ne 12 -or $ircSaved.lot_id -or $ircSaved.sample_id -or $ircSaved.label -ne 'IRC · QA pool') {throw 'Saving pooled IRC changed its label, position, or independent identity.'}
+    'PASS: pooled IRC is independent and preserves the manually chosen end well H12.'
     $rows = @('Well,Cq')
     foreach ($well in $plate.wells) {
         $value = if ($well.gene -eq 'GAPDH') {20} else {23}
