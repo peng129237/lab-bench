@@ -123,6 +123,25 @@ try {
     }
     $preview = Rest "workflows/$($wf.id)/analysis" $payload
     if ($preview.plates[0].matched -ne 32 -or $preview.expression.Count -ne 12 -or !$preview.plot_png) { throw 'Analysis did not match the synthetic inputs.' }
+    $firstWell = $rows[1].Split(',')[0]
+    $secondWell = $rows[2].Split(',')[0]
+    $extra = @('H12','A12','H01','G12') | Where-Object { $_ -notin ($rows | ForEach-Object { $_.Split(',')[0] }) } | Select-Object -First 1
+    if (!$extra) { throw 'Fixture has no unused well for Cq import test.' }
+    $experiment = $payload.Clone()
+    $experiment.title = 'QA-Cq exclusions'
+    $noisyRows = $rows.Clone()
+    $noisyRows[1] = "$firstWell,NA"
+    $noisyRows += "$extra,18"
+    $experiment.plates = @(@{run_id=$plate.id;filename='noisy.csv';excluded_wells=$secondWell;content_base64=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($noisyRows -join [char]10)))})
+    $cq = Rest "workflows/$($wf.id)/analysis" $experiment
+    if ($cq.plates[0].unmatched -ne 1 -or $cq.plates[0].unmatched_wells[0] -ne $extra -or !$cq.plot_png -or !$cq.sample_counts) { throw 'Missing Cq or off-design wells did not survive preview correctly.' }
+    $na = $cq.well_qc | Where-Object well_id -eq $firstWell | Select-Object -First 1
+    $manual = $cq.well_qc | Where-Object well_id -eq $secondWell | Select-Object -First 1
+    if ($na.status -ne 'missing' -or $na.cq_raw -ne 'NA' -or $manual.status -ne 'manual_excluded') { throw 'Cq exclusions and raw values did not persist in the result.' }
+    $experiment.save = $true
+    $cqSaved = Rest "workflows/$($wf.id)/analysis" $experiment
+    $cqExport = Rest "runs/$($cqSaved.id)/export-analysis" @{}
+    if (!$cqExport.qc_csv -or !(Test-Path -LiteralPath (Join-Path $cqExport.folder $cqExport.qc_csv))) { throw 'Cq well audit did not export.' }
     $payload.save = $true
     $saved = Rest "workflows/$($wf.id)/analysis" $payload
     $expectedDefault = Join-Path $isolated 'LabBench\导出'
@@ -166,6 +185,14 @@ try {
     if ((Rest 'update-check' $null).enabled) { throw 'Release opt-out did not persist across extraction folders.' }
     $found = (Rest "projects/$project" $null).workflows[0].runs | Where-Object id -eq $saved.id
     if ($found.title -ne 'QA-Synthetic' -or $found.calc.files[0].points.Count -ne 32 -or $found.calc.expression.Count -ne 12) { throw 'Saved record did not survive restart.' }
+    $reopened = (Rest "projects/$project" $null).workflows[0].runs | Where-Object id -eq $cqSaved.id
+    if ($reopened.calc.files[0].excluded_wells[0] -ne $secondWell -or $reopened.calc.files[0].points.Count -ne 33 -or !$reopened.calc.sample_counts) { throw 'Cq results or per-analysis exclusions did not survive reopen.' }
+    $stored = $experiment.Clone()
+    $stored.plates = @($reopened.calc.files[0])
+    $stored.save = $false
+    $recalculated = Rest "workflows/$($wf.id)/analysis" $stored
+    if ($recalculated.plates[0].unmatched_wells[0] -ne $extra -or !($recalculated.well_qc | Where-Object { $_.well_id -eq $firstWell -and $_.cq_raw -eq 'NA' })) { throw 'Saved Cq data did not round trip through preview.' }
+    "PASS: packaged analysis preview, NA audit, automatic extra-well exclusion, per-analysis manual exclusion, CSV export, save/reopen and replay."
     if (!(Test-Path -LiteralPath (Join-Path $data 'lab.sqlite'))) { throw 'Database not in fixed user folder.' }
     if ((Rest 'export-settings' $null).directory -ne $custom) { throw 'Custom path did not persist after restart.' }
     $missingLater = Join-Path $test '之后不可用'

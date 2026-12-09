@@ -916,7 +916,11 @@ def _cq_points(item, title):
             raise ValueError(f"{title} 的结果文件没有读全") from exc
         if len(blob) > 8_000_000:
             raise ValueError("结果文件太大")
-        parsed = calc.parse_cq_file(item.get("filename") or "cq.csv", blob)
+        try:
+            parsed = calc.parse_cq_file(item.get("filename") or "cq.csv", blob)
+        except (ValueError, IndexError) as exc:
+            detail = str(exc) if isinstance(exc, ValueError) else "表格格式异常，请从仪器软件重新导出或另存为 CSV"
+            raise ValueError(f"「{title}」的 Cq 文件：{detail}") from exc
         return parsed["points"], item.get("filename") or "cq.csv"
     points = []
     for point in item.get("points") or []:
@@ -927,13 +931,31 @@ def _cq_points(item, title):
         points.append({
             "row": parsed[0],
             "col": parsed[1],
-            "cq": float(cq) if isinstance(cq, (int, float)) else None,
+            "cq": calc.parse_cq_value(cq),
             "raw_well": f"{parsed[0]}{parsed[1]:02d}",
-            "sample_hint": "",
+            "cq_raw": str(point.get("cq_raw") if point.get("cq_raw") is not None else (cq if cq is not None else "")),
+            "sample_hint": str(point.get("sample_hint") or ""),
         })
     if not points:
         raise ValueError(f"先为「{title}」选择含 Well 和 Cq 的文件")
     return points, item.get("filename") or "已保存的 Cq"
+
+
+def _well_exclusions(value, title, design):
+    if isinstance(value, str):
+        value = re.split(r"[\s,，、;；]+", value.strip()) if value.strip() else []
+    if not isinstance(value, list):
+        raise ValueError(f"「{title}」的排除孔位格式不正确")
+    designed = {(item["row"], int(item["col"])) for item in design if item.get("gene")}
+    excluded = set()
+    for token in value:
+        coord = calc.parse_well(token)
+        if coord is None:
+            raise ValueError(f"「{title}」的排除孔位「{token}」不正确，请输入 A1 至 H12")
+        if coord not in designed:
+            raise ValueError(f"「{title}」的 {coord[0]}{coord[1]:02d} 不在已登记的孔位里，文件里的额外孔会自动忽略")
+        excluded.add(coord)
+    return [f"{row}{col:02d}" for row, col in sorted(excluded)]
 
 
 def prepare_analysis(connection, workflow_id, body):
@@ -943,6 +965,7 @@ def prepare_analysis(connection, workflow_id, body):
     plates = []
     summaries = []
     stored_files = []
+    excluded_wells = {}
     for item in body.get("plates") or []:
         run = one(connection, "SELECT * FROM runs WHERE id=?", (int(item.get("run_id")),))
         if not run or run["workflow_id"] != workflow_id or run["step"] != "qpcr":
@@ -971,7 +994,10 @@ def prepare_analysis(connection, workflow_id, body):
                 "role": well.get("role") or "",
                 "empty": False,
             })
+        excluded = _well_exclusions(item.get("excluded_wells") or [], title, design)
+        excluded_wells[run["id"]] = excluded
         aligned = calc.align_results(design, points)
+        extra = sorted((calc.parse_well(point["well"]), point) for point in aligned["unmatched"])
         plates.append({
             "plate_id": run["id"],
             "plate_name": title,
@@ -983,14 +1009,18 @@ def prepare_analysis(connection, workflow_id, body):
             "date": run["run_date"] or "",
             "matched": sum(1 for row in aligned["aligned"] if row.get("cq") is not None),
             "missing": sum(1 for row in aligned["aligned"] if row.get("cq") is None),
-            "unmatched": len(aligned["unmatched"]),
+            "unmatched": len(extra),
+            "unmatched_wells": [f"{row}{col:02d}" for (row, col), _ in extra],
+            "unmatched_points": [{"well_id": f"{row}{col:02d}", "cq_raw": point.get("cq_raw"), "cq": point.get("cq")} for (row, col), point in extra],
+            "excluded_wells": excluded,
             "conflicts": aligned["conflicts"][:8],
         })
         stored_files.append({
             "run_id": run["id"],
             "filename": filename,
+            "excluded_wells": excluded,
             "points": [
-                {"row": point["row"], "col": point["col"], "cq": point.get("cq")}
+                {key: point.get(key) for key in ("row", "col", "cq", "cq_raw", "sample_hint")}
                 for point in points
             ],
         })
@@ -1001,6 +1031,7 @@ def prepare_analysis(connection, workflow_id, body):
         calc.dilution_key(record.get("dilution"))
         for plate in plates for record in plate["records"]
         if record.get("gene") and record.get("role") != "irc"
+        and record["well_id"] not in excluded_wells[plate["plate_id"]]
     }
     if not chosen and len(dilutions) > 1:
         raise ValueError("这几块板有多种稀释，先选择一种再计算")
@@ -1010,7 +1041,10 @@ def prepare_analysis(connection, workflow_id, body):
             plate["records"] = [record for record in plate["records"] if calc.dilution_key(record.get("dilution")) == wanted]
     references = [text(item) for item in (body.get("references") or []) if text(item)]
     control = text(body.get("control_group")) or "C"
-    result = calc.analyze_plates(plates, references, control, body.get("max_cq") or 35, body.get("max_rep_delta") or 0.5)
+    result = calc.analyze_plates(
+        plates, references, control, body.get("max_cq") or 35,
+        body.get("max_rep_delta") or 0.5, excluded_wells=excluded_wells,
+    )
     labels = {
         group["code"]: group["name"] or group["code"]
         for group in rows(connection, "SELECT code, name FROM groups WHERE project_id=?", (workflow["project_id"],))
@@ -1029,12 +1063,21 @@ def prepare_analysis(connection, workflow_id, body):
         }
         for row in result["expression"]
     ]
-    chart = calc.chart_from_expression(expression, control, labels)
     qc = [
         {"label": row["label"], "gene": row["gene"], "note": row["note"]}
         for row in result["technical"]
-        if row["role"] != "irc" and not row["usable"] and row["note"]
-    ][:8]
+        if row.get("note")
+    ] + result["normalization_qc"]
+    targets = set()
+    planned_groups = set()
+    ref_keys = {gene.casefold() for gene in references}
+    for plate in plates:
+        for row in plate["records"]:
+            if row.get("role") == "irc" or not row.get("sample_id"):
+                continue
+            planned_groups.add(row.get("group_name") or "")
+            if row.get("gene") and row["gene"].casefold() not in ref_keys and row["well_id"] not in excluded_wells[plate["plate_id"]]:
+                targets.add(row["gene"])
     payload = {
         "plate_ids": [item["run_id"] for item in stored_files],
         "references": references,
@@ -1047,9 +1090,39 @@ def prepare_analysis(connection, workflow_id, body):
         "missing_irc": result["missing_irc"][:12],
         "expression": expression,
         "qc": qc,
-        "target_genes": chart["genes"],
+        "well_qc": result["well_qc"],
+        "planned_genes": sorted(targets),
+        "planned_groups": sorted(planned_groups),
     }
+    chart = _analysis_chart(payload)
+    payload["target_genes"] = chart["genes"]
+    payload["sample_counts"] = [{
+        "gene": gene,
+        "groups": [{"label": group["label"], "n": chart["series"][gene][group["id"]]["n"]} for group in chart["groups"]],
+    } for gene in chart["genes"]]
     return payload, chart
+
+
+def _analysis_chart(payload):
+    control = payload.get("control_group") or "C"
+    labels = payload.get("group_labels") or {}
+    chart = calc.chart_from_expression(payload.get("expression") or [], control, labels)
+    if "planned_groups" not in payload:
+        return chart
+    groups = {group["id"]: group for group in chart["groups"]}
+    codes = set(groups) | set(payload["planned_groups"])
+    order = sorted(codes, key=lambda code: (code != control, code))
+    chart["groups"] = [
+        {**groups.get(code, {"id": code, "label": labels.get(code) or code or "未分组"}),
+         "color": calc.CHART_COLORS[i % len(calc.CHART_COLORS)]}
+        for i, code in enumerate(order)
+    ]
+    chart["genes"] = sorted(set(chart["genes"]) | (set(payload.get("planned_genes") or []) if order else set()))
+    for gene in chart["genes"]:
+        series = chart["series"].setdefault(gene, {})
+        for code in order:
+            series.setdefault(code, {"values": [], "mean": None, "sd": None, "n": 0})
+    return chart
 
 
 def analysis_plot(chart):
@@ -1075,6 +1148,20 @@ def analysis_csv(payload):
             "" if row.get("relative_expression") is None else row["relative_expression"],
             "是" if row.get("irc_calibrated") else "",
         ])
+    return buffer.getvalue()
+
+
+def analysis_qc_csv(payload):
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    titles = {plate["run_id"]: plate["title"] for plate in payload.get("plates") or []}
+    writer.writerow(["孔板", "孔位", "样本／对照", "基因", "稀释", "原始 Cq", "处理", "原因"])
+    for row in payload.get("well_qc") or []:
+        writer.writerow([titles.get(row.get("plate_id"), ""), row.get("well_id"), row.get("label"),
+                         row.get("gene"), row.get("dilution"), row.get("cq_raw") or row.get("cq"), row.get("status"), row.get("reason")])
+    for plate in payload.get("plates") or []:
+        for point in plate.get("unmatched_points") or []:
+            writer.writerow([plate["title"], point["well_id"], "", "", "", point.get("cq_raw") or point.get("cq"), "extra_well", "未登记额外孔，自动忽略"])
     return buffer.getvalue()
 
 
@@ -1107,7 +1194,7 @@ def export_analysis_files(connection, run_id):
     if not run or run["step"] != "analysis" or not run.get("calc_json"):
         raise ValueError("这次分析还没有结果")
     payload = json.loads(run["calc_json"])
-    chart = calc.chart_from_expression(payload.get("expression") or [], payload.get("control_group") or "C", payload.get("group_labels") or {})
+    chart = _analysis_chart(payload)
     if not chart["genes"]:
         raise ValueError("这次还没有可导出的柱状图")
     folder = export_settings.destination()
@@ -1116,7 +1203,13 @@ def export_analysis_files(connection, run_id):
         "png": analysis_plot(chart),
         "csv": ("\ufeff" + analysis_csv(payload)).encode("utf-8"),
     })
-    return {"png": files["png"].name, "csv": files["csv"].name, "folder": str(folder)}
+    result = {"png": files["png"].name, "csv": files["csv"].name, "folder": str(folder)}
+    if "well_qc" in payload:
+        qc = export_settings.write_files(folder, stem + "_孔位质控", {
+            "csv": ("\ufeff" + analysis_qc_csv(payload)).encode("utf-8"),
+        })
+        result["qc_csv"] = qc["csv"].name
+    return result
 
 
 def analyze_workflow(connection, workflow_id, body):
@@ -1496,11 +1589,7 @@ class Handler(BaseHTTPRequestHandler):
             if not run or not run.get("calc_json"):
                 raise ValueError("这次分析还没有图")
             payload = json.loads(run["calc_json"])
-            chart = calc.chart_from_expression(
-                payload.get("expression") or [],
-                payload.get("control_group") or "C",
-                payload.get("group_labels") or {},
-            )
+            chart = _analysis_chart(payload)
             png = analysis_plot(chart)
         except Exception as exc:
             self._json({"error": str(exc)}, 400)

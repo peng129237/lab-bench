@@ -355,7 +355,13 @@ def _cell_text(cell, shared):
     value = cell.find("m:v", NS)
     inline = cell.find("m:is", NS)
     if kind == "s" and value is not None and value.text:
-        return shared[int(value.text)]
+        try:
+            index = int(value.text)
+        except ValueError as exc:
+            raise ValueError("Excel 单元格的共享文本编号无效") from exc
+        if not 0 <= index < len(shared):
+            raise ValueError("Excel 单元格引用了缺失的共享文本。请用 Excel 另存为 .xlsx 或 CSV 后再导入。")
+        return shared[index]
     if kind == "inlineStr" and inline is not None:
         return "".join(node.text or "" for node in inline.findall(".//m:t", NS))
     if value is not None and value.text:
@@ -365,13 +371,19 @@ def _cell_text(cell, shared):
 
 def _xlsx_rows(blob, max_row=400, max_col=40):
     with zipfile.ZipFile(io.BytesIO(blob)) as book:
+        # Instrument exporters can lowercase the package part names.
+        names = set(book.namelist())
+        folded_names = {name.casefold(): name for name in sorted(names)}
+        def part(name):
+            return name if name in names else folded_names.get(name.casefold(), name)
         shared = []
-        if "xl/sharedStrings.xml" in book.namelist():
-            root = ET.fromstring(book.read("xl/sharedStrings.xml"))
+        strings_part = part("xl/sharedStrings.xml")
+        if strings_part in names:
+            root = ET.fromstring(book.read(strings_part))
             for item in root.findall("m:si", NS):
                 shared.append("".join(node.text or "" for node in item.findall(".//m:t", NS)))
-        workbook = ET.fromstring(book.read("xl/workbook.xml"))
-        rels = ET.fromstring(book.read("xl/_rels/workbook.xml.rels"))
+        workbook = ET.fromstring(book.read(part("xl/workbook.xml")))
+        rels = ET.fromstring(book.read(part("xl/_rels/workbook.xml.rels")))
         targets = {rel.attrib["Id"]: rel.attrib["Target"] for rel in rels}
         sheets = []
         for sheet in workbook.findall("m:sheets/m:sheet", NS):
@@ -382,37 +394,45 @@ def _xlsx_rows(blob, max_row=400, max_col=40):
             sheets.append((sheet.attrib["name"], target))
         tables = []
         for name, target in sheets:
-            root = ET.fromstring(book.read(target))
-            grid = {}
-            for cell in root.findall(".//m:c", NS):
-                ref = cell.attrib.get("r", "")
-                if not ref:
-                    continue
-                letters = "".join(ch for ch in ref if ch.isalpha())
-                numbers = "".join(ch for ch in ref if ch.isdigit())
-                if not letters or not numbers:
-                    continue
-                col = 0
-                for ch in letters:
-                    col = col * 26 + ord(ch) - 64
-                row = int(numbers)
-                if row > max_row or col > max_col:
-                    continue
-                grid.setdefault(row, {})[col] = _cell_text(cell, shared).strip()
-            rows = []
-            for row in range(1, (max(grid) if grid else 0) + 1):
-                values = grid.get(row, {})
-                last = max(values) if values else 0
-                rows.append([values.get(col, "") for col in range(1, last + 1)])
-            tables.append({"sheet": name, "rows": rows})
+            try:
+                root = ET.fromstring(book.read(part(target)))
+                grid = {}
+                for cell in root.findall(".//m:c", NS):
+                    ref = cell.attrib.get("r", "")
+                    if not ref:
+                        continue
+                    letters = "".join(ch for ch in ref if ch.isalpha())
+                    numbers = "".join(ch for ch in ref if ch.isdigit())
+                    if not letters or not numbers:
+                        continue
+                    col = 0
+                    for ch in letters:
+                        col = col * 26 + ord(ch) - 64
+                    row = int(numbers)
+                    if row > max_row or col > max_col:
+                        continue
+                    grid.setdefault(row, {})[col] = _cell_text(cell, shared).strip()
+                rows = []
+                for row in range(1, (max(grid) if grid else 0) + 1):
+                    values = grid.get(row, {})
+                    last = max(values) if values else 0
+                    rows.append([values.get(col, "") for col in range(1, last + 1)])
+                tables.append({"sheet": name, "rows": rows})
+            except (ValueError, KeyError, ET.ParseError) as exc:
+                tables.append({"sheet": name, "error": str(exc)})
         return tables
 
 
 def _decode_text(blob):
-    for encoding in ("utf-8-sig", "utf-16", "gb18030"):
+    encodings = ["utf-8-sig", "gb18030"]
+    if blob.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encodings.insert(0, "utf-16")
+    elif b"\x00" in blob[:128]:
+        encodings[:0] = ["utf-16-be" if blob[:1] == b"\x00" else "utf-16-le"]
+    for encoding in encodings:
         try:
             return blob.decode(encoding)
-        except UnicodeDecodeError:
+        except UnicodeError:
             continue
     return blob.decode("utf-8", errors="replace")
 
@@ -429,23 +449,25 @@ def parse_well(text):
 
 
 def parse_cq_value(text):
-    token = str(text or "").strip()
+    if text is None or isinstance(text, bool):
+        return None
+    token = str(text).strip()
     if token.lower() in UNDETERMINED:
         return None
     try:
         value = float(token)
     except ValueError:
         return None
-    if math.isnan(value) or math.isinf(value):
-        return None
-    return value
+    return value if math.isfinite(value) else None
 
 
 def _header_map(row):
     found = {}
     for index, name in enumerate(row):
         key = re.sub(r"\s+", " ", str(name).strip().lower())
-        found[key] = index
+        if key in {"ct", "cq value", "ct value", "c(t)", "c(q)"}:
+            key = "cq"
+        found.setdefault(key, index)
     return found
 
 
@@ -487,9 +509,12 @@ def extract_cq(rows):
             "row": parsed[0],
             "col": parsed[1],
             "cq": parse_cq_value(cq_text),
+            "cq_raw": str(cq_text).strip(),
             "raw_well": str(row[header["well"]]).strip(),
             "sample_hint": hint,
         }
+    if not points:
+        raise ValueError("找到了 Well 和 Cq 列，但没有有效孔位（A01–H12）")
     return {
         "points": list(points.values()),
         "duplicate_wells": duplicates,
@@ -500,10 +525,15 @@ def extract_cq(rows):
 def parse_cq_file(filename, blob):
     name = (filename or "").lower()
     if name.endswith(".xlsx"):
-        tables = _xlsx_rows(blob)
+        try:
+            tables = _xlsx_rows(blob)
+        except (zipfile.BadZipFile, KeyError, ET.ParseError) as exc:
+            raise ValueError("无法读取这个 .xlsx 文件。请用 Excel 另存为 .xlsx 或 CSV 后再导入。") from exc
         errors = []
         for table in tables:
             try:
+                if "error" in table:
+                    raise ValueError(table["error"])
                 parsed = extract_cq(table["rows"])
                 parsed["sheet"] = table["sheet"]
                 return parsed
@@ -511,7 +541,13 @@ def parse_cq_file(filename, blob):
                 errors.append(f"{table['sheet']}: {exc}")
         raise ValueError("；".join(errors) or "Excel 里没有可用的 Cq 表")
     text = _decode_text(blob)
-    return extract_cq(list(csv.reader(io.StringIO(text))))
+    errors = []
+    for delimiter in (",", "\t", ";"):
+        try:
+            return extract_cq(list(csv.reader(io.StringIO(text), delimiter=delimiter)))
+        except (csv.Error, ValueError) as exc:
+            errors.append(exc)
+    raise ValueError(str(errors[0]))
 
 
 def align_results(wells, points):
@@ -541,7 +577,8 @@ def align_results(wells, points):
             "dilution": well.get("dilution") or "",
             "rep": well.get("rep"),
             "role": well.get("role") or "",
-            "cq": None if point is None else point.get("cq"),
+            "cq": None if point is None else parse_cq_value(point.get("cq")),
+            "cq_raw": None if point is None else point.get("cq_raw"),
             "in_file": point is not None,
             "raw_well": "" if point is None else point.get("raw_well") or "",
         })
@@ -550,7 +587,8 @@ def align_results(wells, points):
         if key not in design:
             unmatched.append({
                 "well": f"{key[0]}{key[1]}",
-                "cq": point.get("cq"),
+                "cq": parse_cq_value(point.get("cq")),
+                "cq_raw": point.get("cq_raw"),
                 "sample_hint": point.get("sample_hint") or "",
             })
     return {"aligned": aligned, "unmatched": unmatched, "conflicts": conflicts}
@@ -601,7 +639,7 @@ def analyze_plate(records, references, reference_candidates=None, control_group=
             record.get("gene") or "",
             key,
         ), [])
-        bucket.append(record.get("cq"))
+        bucket.append(parse_cq_value(record.get("cq")))
 
     technical = []
     for (sample_id, label, group, gene, dil), values in grouped.items():
@@ -765,7 +803,129 @@ def analyze_plate(records, references, reference_candidates=None, control_group=
     }
 
 
-def analyze_plates(plates, references, control_group="C", max_cq=35, max_rep_delta=0.5):
+IRC_DISCORDANCE_CQ = 5.0
+
+
+def _well_code(record):
+    parsed = parse_well(record.get("well_id")) or parse_well(f"{record.get('row', '')}{record.get('col', '')}")
+    return None if parsed is None else f"{parsed[0]}{parsed[1]:02d}"
+
+
+def _majority_replicates(values, max_rep_delta):
+    """Return the unique compact majority around the median, or no safe choice.
+
+    A narrow majority alone is not enough: every omitted value must also differ
+    by strictly more than 5 cycles from every retained one.
+    """
+    ordered = sorted(range(len(values)), key=values.__getitem__)
+    if len(ordered) < 3:
+        return None
+    candidates = set()
+    for start in range(len(ordered)):
+        stop = start
+        while stop < len(ordered) and values[ordered[stop]] - values[ordered[start]] <= max_rep_delta:
+            stop += 1
+        if (stop - start) * 2 <= len(ordered):
+            continue
+        low = values[ordered[start]]
+        high = values[ordered[stop - 1]]
+        if start > 0 and low - values[ordered[start - 1]] <= IRC_DISCORDANCE_CQ:
+            continue
+        if stop < len(ordered) and values[ordered[stop]] - high <= IRC_DISCORDANCE_CQ:
+            continue
+        candidates.add(frozenset(ordered[start:stop]))
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
+def _replicate_quality(records, excluded, max_cq, max_rep_delta):
+    """Screen only within a single plate/sample (or IRC)/target/dilution group."""
+    audit = []
+    pending = []
+    notes = []
+    codes = []
+    for record in records:
+        well_id = _well_code(record)
+        cq = parse_cq_value(record.get("cq"))
+        item = {
+            "plate_id": record.get("plate_id"),
+            "well_id": well_id,
+            "label": record.get("label") or "",
+            "gene": record.get("gene") or "",
+            "dilution": dilution_key(record.get("dilution")),
+            "role": record.get("role") or "",
+            "cq": cq,
+            "cq_raw": record.get("cq_raw"),
+            "status": "used",
+            "reason": "",
+        }
+        audit.append(item)
+        if well_id and well_id in excluded:
+            item.update(status="manual_excluded", reason="手动排除")
+        elif cq is None or cq < 0:
+            reason = "无有效 Cq" if cq is None else "Cq 不能为负"
+            item.update(status="missing", reason=reason)
+        else:
+            pending.append(item)
+    if any(item["status"] == "missing" for item in audit):
+        notes.append("有孔没有有效 Cq")
+        codes.append("missing_cq")
+    if any(item["status"] == "manual_excluded" for item in audit):
+        notes.append("已手动排除孔")
+        codes.append("manual_excluded")
+
+    ambiguous = False
+    values = [item["cq"] for item in pending]
+    if len(values) >= 2 and max(values) - min(values) > IRC_DISCORDANCE_CQ:
+        kept = _majority_replicates(values, max_rep_delta)
+        if kept:
+            for index, item in enumerate(pending):
+                if index not in kept:
+                    item.update(status="auto_excluded", reason="与一致的多数复孔相差超过 5 Cq")
+            pending = [item for index, item in enumerate(pending) if index in kept]
+            notes.append("已自动排除与一致复孔相差超过 5 Cq 的孔")
+            codes.append("auto_excluded")
+        else:
+            for item in pending:
+                item.update(status="ambiguous", reason="复孔相差超过 5 Cq，无法自动判断哪孔异常")
+            ambiguous = True
+            notes.append("复孔相差超过 5 Cq，需人工复核")
+            codes.append("ambiguous")
+
+    kept_cq = [] if ambiguous else [item["cq"] for item in pending]
+    mean_cq = _mean(kept_cq)
+    rep_delta = max(kept_cq) - min(kept_cq) if len(kept_cq) >= 2 else None
+    if len(kept_cq) == 1:
+        notes.append("仅 1 个有效复孔")
+        codes.append("single_replicate")
+        pending[0]["reason"] = "仅 1 个有效复孔"
+    if not kept_cq and not ambiguous:
+        notes.append("无可用复孔")
+        codes.append("no_valid_replicates")
+    rejected = []
+    if rep_delta is not None and rep_delta > max_rep_delta:
+        rejected.append("复孔差值超过阈值")
+        codes.append("replicate_spread")
+    if mean_cq is not None and mean_cq > max_cq:
+        rejected.append("Cq 晚于阈值")
+        codes.append("late_cq")
+    notes.extend(rejected)
+    if rejected:
+        for item in pending:
+            item.update(status="group_qc", reason="；".join(rejected))
+    usable = bool(kept_cq) and not rejected
+    return {
+        "n_wells": len(records),
+        "n_ok": sum(item["cq"] is not None and item["cq"] >= 0 for item in audit),
+        "n_used": len(kept_cq) if usable else 0,
+        "mean_cq": mean_cq,
+        "rep_delta": rep_delta,
+        "usable": usable,
+        "note": "；".join(notes),
+        "qc_codes": codes,
+    }, audit
+
+
+def analyze_plates(plates, references, control_group="C", max_cq=35, max_rep_delta=0.5, excluded_wells=None):
     """多块孔板的 2^-ΔΔCq。同一个基因出现在多块板上时，用 IRC 校正板间差异。
 
     只在一块板上的基因不做校正。校正后 ΔCq = Cq_目标 - Cq_内参，
@@ -776,6 +936,15 @@ def analyze_plates(plates, references, control_group="C", max_cq=35, max_rep_del
         raise ValueError("先选择至少一个内参基因")
     max_cq = float(max_cq)
     max_rep_delta = float(max_rep_delta)
+    if not math.isfinite(max_cq) or not math.isfinite(max_rep_delta) or max_cq <= 0 or max_rep_delta < 0:
+        raise ValueError("Cq 和复孔差值阈值必须是有效数字")
+    excluded_by_plate = {
+        str(plate_id): {
+            f"{parsed[0]}{parsed[1]:02d}" for name in names
+            if (parsed := parse_well(name)) is not None
+        }
+        for plate_id, names in (excluded_wells or {}).items()
+    }
     wells = []
     for plate in plates:
         for record in plate.get("records") or []:
@@ -799,30 +968,13 @@ def analyze_plates(plates, references, control_group="C", max_cq=35, max_rep_del
             record.get("role") or "",
             _irc_identity(record) if record.get("role") == "irc" else None,
         )
-        grouped.setdefault(key, []).append(record.get("cq"))
+        grouped.setdefault(key, []).append(record)
     technical = []
-    for key, values in grouped.items():
+    well_qc = []
+    for key, records in grouped.items():
         plate_id, sample_id, label, group, gene, dil, role, irc_identity = key
-        finite = [value for value in values if isinstance(value, (int, float))]
-        mean_cq = _mean(finite)
-        rep_delta = (max(finite) - min(finite)) if len(finite) >= 2 else None
-        notes = []
-        if len(finite) < len(values):
-            notes.append("有孔没有 Cq")
-        if len(values) < 2:
-            notes.append("重复不足")
-        if rep_delta is not None and rep_delta > max_rep_delta:
-            notes.append("重复差值偏大")
-        if mean_cq is not None and mean_cq > max_cq:
-            notes.append("Cq 晚于阈值")
-        usable = (
-            len(values) >= 2
-            and len(finite) == len(values)
-            and mean_cq is not None
-            and mean_cq <= max_cq
-            and rep_delta is not None
-            and rep_delta <= max_rep_delta
-        )
+        metrics, audit = _replicate_quality(records, excluded_by_plate.get(str(plate_id), ()), max_cq, max_rep_delta)
+        well_qc.extend(audit)
         technical.append({
             "plate_id": plate_id,
             "sample_id": sample_id,
@@ -832,12 +984,7 @@ def analyze_plates(plates, references, control_group="C", max_cq=35, max_rep_del
             "dilution": dil,
             "role": role,
             "irc_identity": irc_identity,
-            "n_wells": len(values),
-            "n_ok": len(finite),
-            "mean_cq": mean_cq,
-            "rep_delta": rep_delta,
-            "usable": usable,
-            "note": "；".join(notes),
+            **metrics,
         })
     gene_plates = {}
     for row in technical:
@@ -912,22 +1059,39 @@ def analyze_plates(plates, references, control_group="C", max_cq=35, max_rep_del
             "matched_plates": matched,
             "applied": matched >= 2,
         })
+    def sample_key(row):
+        identity = ("id", row["sample_id"]) if row["sample_id"] is not None else ("label", row["label"])
+        return (identity, row["group_name"], row["dilution"])
+
+    # Once registered plates are calibrated, a sample re-run on several plates
+    # is still one biological sample. Average each gene before normalizing.
+    samples_by_gene = {}
+    for row in calibrated:
+        samples_by_gene.setdefault((sample_key(row), row["gene"]), []).append(row)
+    sample_measurements = []
+    for _, repeats in samples_by_gene.items():
+        sample_measurements.append({
+            **repeats[0],
+            "cq_cal": _mean(row["cq_cal"] for row in repeats),
+            "irc_calibrated": any(row["irc_calibrated"] for row in repeats),
+        })
+
     ref_values = {}
-    present_refs = {}
-    for row in calibrated:
-        if row["gene"] not in references:
-            continue
-        key = (row["sample_id"], row["label"], row["dilution"])
-        present_refs.setdefault(key, set()).add(row["gene"])
-        ref_values.setdefault(key, []).append(row["cq_cal"])
+    for row in sample_measurements:
+        if row["gene"] in references:
+            ref_values.setdefault(sample_key(row), {})[row["gene"]] = row["cq_cal"]
     expression = []
-    for row in calibrated:
+    normalization_qc = []
+    for row in sample_measurements:
         if row["gene"] in references:
             continue
-        key = (row["sample_id"], row["label"], row["dilution"])
-        if present_refs.get(key) != set(references):
+        refs = ref_values.get(sample_key(row), {})
+        missing = [gene for gene in references if gene not in refs]
+        if missing:
+            normalization_qc.append({"label": row["label"], "gene": row["gene"],
+                                     "note": "缺少有效内参：" + "、".join(missing)})
             continue
-        ref_cq = _mean(ref_values[key])
+        ref_cq = _mean(refs.values())
         delta = row["cq_cal"] - ref_cq
         expression.append({**row, "ref_cq": ref_cq, "delta_cq": delta, "rq": 2 ** (-delta)})
     control_delta = {}
@@ -940,11 +1104,15 @@ def analyze_plates(plates, references, control_group="C", max_cq=35, max_rep_del
         if base is None:
             row["delta_delta_cq"] = None
             row["relative_expression"] = None
+            normalization_qc.append({"label": row["label"], "gene": row["gene"],
+                                     "note": "此基因没有有效的对照组样本，无法计算相对表达"})
         else:
             row["delta_delta_cq"] = row["delta_cq"] - base
             row["relative_expression"] = 2 ** (-row["delta_delta_cq"])
     return {
         "technical": technical,
+        "well_qc": well_qc,
+        "normalization_qc": normalization_qc,
         "calibrated": calibrated,
         "expression": expression,
         "missing_irc": missing_irc,

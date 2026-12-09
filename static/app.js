@@ -613,10 +613,11 @@ function runSheet(run) {
   let body = "";
   if (run.step === "analysis") {
     const calc = run.calc || {};
-    const scope = (calc.irc_scope || []).map((item) => `${item.gene}${item.applied ? " 已做 IRC" : item.plates > 1 ? " 跨板但 IRC 不足" : " 单板"}`).join("；");
+    const scope = analysisIrcSummary(calc);
     const plates = (calc.plates || []).map((plate) => plate.title).filter(Boolean).join("、");
     body = `<p class="help">孔板 ${esc(plates || "未记录")} · 内参 ${esc((calc.references || []).join("、") || "未选")} · 对照 ${esc(calc.control_group || "")}</p>
       <p class="help">${esc(scope)}</p>
+      ${analysisReviewHtml(calc)}
       ${calc.target_genes?.length ? `<img class="analysis-plot" alt="相对表达柱状图" src="/api/runs/${run.id}/plot">` : `<p>这次没有可绘制的目标基因。</p>`}`;
   } else if (run.step === "rt" && run.calc) body = rtSummary(run.calc);
   else if (run.step === "qpcr") {
@@ -817,6 +818,8 @@ function ensureAnalysisDraft() {
     dilution: "",
     files: {},
     stored: {},
+    excluded: {},
+    pending: {},
     preview: null,
   };
 }
@@ -865,7 +868,10 @@ function refreshAnalysisPanels() {
     const known = draft.files[run.id]?.name || draft.stored[run.id]?.filename || "";
     return `<div class="row"><strong>${esc(run.title || "孔板")}</strong><span class="help">${esc(run.run_date || "")}</span>
       <input type="file" accept=".csv,.txt,.xlsx" data-cq-run="${run.id}">
-      <span class="help" data-cq-name="${run.id}">${esc(known || "选择 Well、Cq 文件")}</span></div>`;
+      <span class="help" data-cq-name="${run.id}">${esc(known || "选择 Well、Cq 文件")}</span></div>
+      ${run.wells?.length ? `<details ${draft.excluded[run.id] ? "open" : ""}><summary>排除这块板的指定孔（可选）</summary>
+        <label>仅对此次分析生效 <input type="text" data-analysis-excluded="${run.id}" value="${esc(draft.excluded[run.id] || "")}" placeholder="例如 A1、H12"></label>
+        <p class="help">用空格或逗号分开。文件里没登记的额外孔会自动忽略，不必填在这里。</p></details>` : ""}`;
   }).join("") || `<p class="help">勾选孔板后，为每一块上传仪器导出的 Cq 表。表里要有 Well 和 Cq 两列，孔号写成 A01 或 A1 都可以。</p>`;
   const measured = analysisMeasured();
   if (measured.dilutions.length && !measured.dilutions.includes(draft.dilution)) draft.dilution = measured.dilutions[0];
@@ -878,10 +884,8 @@ function refreshAnalysisPanels() {
     ${dilution}
     <p class="help">内参不画进柱状图。同一个基因出现在多块板上时，用各板的 IRC 校正；只在一块板上的基因直接使用 Cq。</p>`;
 }
-function analysisPreviewHtml(result) {
-  if (!result) return "";
-  const plates = (result.plates || []).map((plate) => `<p class="help">${esc(plate.title)}：对上 ${plate.matched} 个孔${plate.missing ? `，${plate.missing} 个孔没有 Cq` : ""}${plate.unmatched ? `，文件里另有 ${plate.unmatched} 个孔不在设计上` : ""}。</p>`).join("");
-  const scope = (result.irc_scope || []).map((item) => {
+function analysisIrcSummary(result) {
+  return (result.irc_scope || []).map((item) => {
     const matched = item.matched_plates ?? (item.applied ? item.plates : 0);
     const status = item.plates <= 1 ? "单板，未校正"
       : matched === item.plates ? "已做 IRC"
@@ -889,16 +893,35 @@ function analysisPreviewHtml(result) {
       : "跨板但无可匹配 IRC，未纳入";
     return `${item.gene} ${status}`;
   }).join("；");
-  const flags = (result.qc || []).slice(0, 3).map((item) => `${item.label} ${item.gene}：${item.note}`).join("；");
+}
+function analysisReviewHtml(result) {
+  const plates = result.plates || [];
+  const titles = new Map(plates.map((plate) => [String(plate.run_id), plate.title]));
+  const plateNotes = plates.map((plate) => `<p class="help">${esc(plate.title)}：读取到 ${plate.matched} 个已登记孔的 Cq${plate.missing ? `，${plate.missing} 个已登记孔无有效 Cq` : ""}${plate.unmatched ? `；已忽略 ${plate.unmatched} 个未登记孔${plate.unmatched_wells?.length ? "（" + esc(plate.unmatched_wells.join("、")) + "）" : ""}` : ""}${plate.excluded_wells?.length ? "；手动排除 " + esc(plate.excluded_wells.join("、")) : ""}。</p>`).join("");
+  const wellRows = (result.well_qc || []).filter((row) => row.status !== "used");
+  const statusText = {missing: "无有效 Cq", manual_excluded: "手动排除", auto_excluded: "排除异常复孔", ambiguous: "复孔冲突", group_qc: "未通过复孔质控"};
+  const wellList = wellRows.map((row) => `<li>${esc(titles.get(String(row.plate_id)) || "")} ${esc(row.well_id)} · ${esc(row.label || "")} ${esc(row.gene || "")}${row.cq == null && !row.cq_raw ? "" : " · Cq " + esc(row.cq_raw || row.cq)}：${esc(statusText[row.status] || row.status || "")}${row.reason ? " · " + esc(row.reason) : ""}</li>`).join("");
+  const flags = (result.qc || []).map((row) => `<li>${esc(row.label || "")} ${esc(row.gene || "")}：${esc(row.note || "")}</li>`).join("");
+  const counts = (result.sample_counts || []).map((row) => `<li>${esc(row.gene)}：${row.groups.map((group) => `${esc(group.label)} n=${esc(group.n)}`).join("；")}</li>`).join("");
+  return `${plateNotes}
+    ${wellList || flags ? `<details><summary>Cq 质控与剔除明细${wellRows.length ? "（" + wellRows.length + " 个孔）" : ""}</summary>${wellList ? "<ul>" + wellList + "</ul>" : ""}${flags ? "<p class='help'>复孔与归一化提示</p><ul>" + flags + "</ul>" : ""}</details>` : ""}
+    ${counts ? `<details><summary>各基因及组的有效生物学样本数</summary><ul>${counts}</ul></details>` : ""}`;
+}
+function analysisPreviewHtml(result) {
+  if (!result) return "";
+  const scope = analysisIrcSummary(result);
   const plot = result.plot_png
     ? `<img class="analysis-plot" alt="相对表达柱状图" src="data:image/png;base64,${result.plot_png}">`
     : `<p>还没有可画的目标基因。需要内参之外的基因，以及能算出相对表达的对照样本。</p>`;
-  return `${plates}<p class="help">${esc(scope)}</p>${flags ? `<p class="help">质控：${esc(flags)}</p>` : ""}
-    <p class="help">柱高是各组生物学样本的均值，误差线是标准差，圆点是每个样本。星号是该组相对对照组的 Welch t 检验，p &lt; 0.05 为 *，p &lt; 0.01 为 **，p &lt; 0.001 为 ***。</p>${plot}`;
+  return `<p class="help">${esc(scope)}</p>${analysisReviewHtml(result)}
+    <p class="help">柱高是各组有效生物学样本的均值，每个点代表一个样本，n 是该基因该组的有效样本数。n 小于 2 时不画标准差；n=0 不画柱。星号是该组相对对照组的 Welch t 检验，p &lt; 0.05 为 *，p &lt; 0.01 为 **，p &lt; 0.001 为 ***。</p>${plot}`;
 }
-function analysisBody() {
+async function analysisBody() {
   syncAnalysisDraft();
   const draft = state.analysisDraft;
+  await Promise.all(draft.plateIds.map((id) => draft.pending[id]).filter(Boolean));
+  if (draft !== state.analysisDraft) throw new Error("分析编辑已关闭，请重新打开");
+  syncAnalysisDraft();
   return {
     run_date: draft.date,
     title: draft.title,
@@ -914,6 +937,7 @@ function analysisBody() {
         filename: file?.name || stored?.filename || "",
         content_base64: file?.content || "",
         points: file?.content ? [] : (stored?.points || []),
+        excluded_wells: draft.excluded[id] || "",
       };
     }),
   };
@@ -1738,6 +1762,8 @@ const actions = {
         dilution: calc.dilution || "",
         files: {},
         stored,
+        excluded: Object.fromEntries(Object.entries(stored).map(([id, file]) => [id, (file.excluded_wells || []).join(", ")])),
+        pending: {},
         preview: null,
       };
     } else {
@@ -1946,13 +1972,13 @@ const actions = {
     toast("孔板已保存");
   },
   async "preview-analysis"() {
-    const result = await api("POST", `/api/workflows/${state.workflowId}/analysis`, analysisBody());
+    const result = await api("POST", `/api/workflows/${state.workflowId}/analysis`, await analysisBody());
     state.analysisDraft.preview = result;
     const box = $("#analysis-preview");
     if (box) box.innerHTML = analysisPreviewHtml(result);
   },
   async "save-analysis"() {
-    const payload = { ...analysisBody(), save: true };
+    const payload = { ...(await analysisBody()), save: true };
     if (!payload.plates.length) throw new Error("先选择孔板");
     if (editing("analysis")) await api("PUT", `/api/runs/${state.editRun.id}`, payload);
     else await api("POST", `/api/workflows/${state.workflowId}/analysis`, payload);
@@ -1965,7 +1991,7 @@ const actions = {
   },
   async "export-analysis"(node) {
     const result = await api("POST", `/api/runs/${node.dataset.id}/export-analysis`, {});
-    toast(`已保存到 ${result.folder}：${result.png}、${result.csv}`);
+    toast(`已保存到 ${result.folder}：${result.png}、${result.csv}${result.qc_csv ? "、" + result.qc_csv : ""}`);
   },
   "print-draft"() {
     syncDraft();
@@ -2059,15 +2085,29 @@ document.body.addEventListener("change", (event) => {
     if (preview) preview.innerHTML = "";
     refreshAnalysisPanels();
   }
+  if (event.target.dataset.analysisExcluded !== undefined && state.analysisDraft) {
+    const draft = state.analysisDraft;
+    draft.excluded[event.target.dataset.analysisExcluded] = event.target.value;
+    draft.preview = null;
+    const preview = $("#analysis-preview");
+    if (preview) preview.innerHTML = "";
+  }
   if (event.target.dataset.cqRun && state.analysisDraft) {
     const file = event.target.files?.[0];
     const runId = event.target.dataset.cqRun;
     const hint = document.querySelector(`[data-cq-name="${runId}"]`);
     if (file) {
-      readFileBase64(file).then((content) => {
-        state.analysisDraft.files[runId] = { name: file.name, content };
+      const draft = state.analysisDraft;
+      draft.preview = null;
+      const preview = $("#analysis-preview");
+      if (preview) preview.innerHTML = "";
+      const pending = readFileBase64(file).then((content) => {
+        if (draft.pending[runId] !== pending) return;
+        draft.files[runId] = { name: file.name, content };
         if (hint) hint.textContent = file.name;
-      }).catch((error) => toast(error.message, true));
+      });
+      draft.pending[runId] = pending;
+      pending.catch((error) => { if (draft.pending[runId] === pending) toast(error.message, true); });
     }
   }
   if (["plate-irc", "irc-pool-name", "irc-placement"].includes(event.target.id) && state.qpcrDraft) {
