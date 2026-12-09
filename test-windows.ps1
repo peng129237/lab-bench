@@ -142,6 +142,16 @@ try {
     $cqSaved = Rest "workflows/$($wf.id)/analysis" $experiment
     $cqExport = Rest "runs/$($cqSaved.id)/export-analysis" @{}
     if (!$cqExport.qc_csv -or !(Test-Path -LiteralPath (Join-Path $cqExport.folder $cqExport.qc_csv))) { throw 'Cq well audit did not export.' }
+    if (!$cqExport.xlsx -or !(Test-Path -LiteralPath (Join-Path $cqExport.folder $cqExport.xlsx))) { throw 'Analysis Excel workbook did not export.' }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $workbook = [IO.Compression.ZipFile]::OpenRead((Join-Path $cqExport.folder $cqExport.xlsx))
+    try {
+        foreach ($part in @('xl/workbook.xml','xl/worksheets/sheet2.xml','xl/worksheets/sheet4.xml')) {
+            if (!$workbook.GetEntry($part)) { throw "Excel export did not contain $part." }
+        }
+    } finally {
+        $workbook.Dispose()
+    }
     $payload.save = $true
     $saved = Rest "workflows/$($wf.id)/analysis" $payload
     $expectedDefault = Join-Path $isolated 'LabBench\导出'

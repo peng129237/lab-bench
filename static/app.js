@@ -636,7 +636,7 @@ function runSheet(run) {
       <button type="button" class="btn" data-act="edit-run" data-id="${run.id}">修改</button>
       ${run.step === "qpcr" ? `<button type="button" class="btn-ghost" data-act="print-run" data-id="${run.id}">打印孔板</button><button type="button" class="btn-ghost" data-act="pdf-run" data-id="${run.id}">生成 PDF</button>` : ""}
       ${run.step === "rt" ? `<button type="button" class="btn-ghost" data-act="print-run" data-id="${run.id}">打印八联排</button><button type="button" class="btn-ghost" data-act="pdf-run" data-id="${run.id}">生成 PDF</button>` : ""}
-      ${run.step === "analysis" ? `<button type="button" class="btn-ghost" data-act="export-analysis" data-id="${run.id}">导出图片和数据</button>` : ""}
+      ${run.step === "analysis" ? `<button type="button" class="btn-ghost" data-act="export-analysis" data-id="${run.id}">导出图片和 Excel</button>` : ""}
       <button type="button" class="btn-danger" data-act="delete-run" data-id="${run.id}">删除这次记录</button>
     </div>`;
 }
@@ -902,10 +902,13 @@ function analysisReviewHtml(result) {
   const statusText = {missing: "无有效 Cq", manual_excluded: "手动排除", auto_excluded: "排除异常复孔", ambiguous: "复孔冲突", group_qc: "未通过复孔质控"};
   const wellList = wellRows.map((row) => `<li>${esc(titles.get(String(row.plate_id)) || "")} ${esc(row.well_id)} · ${esc(row.label || "")} ${esc(row.gene || "")}${row.cq == null && !row.cq_raw ? "" : " · Cq " + esc(row.cq_raw || row.cq)}：${esc(statusText[row.status] || row.status || "")}${row.reason ? " · " + esc(row.reason) : ""}</li>`).join("");
   const flags = (result.qc || []).map((row) => `<li>${esc(row.label || "")} ${esc(row.gene || "")}：${esc(row.note || "")}</li>`).join("");
+  const pText = (p) => p == null ? "不可检验" : Number(p).toPrecision(3);
+  const tests = (result.comparisons || []).map((row) => `<li>${esc(row.gene)} · ${esc(row.group)} vs ${esc(row.control)}：原始 p=${esc(pText(row.p))}；BH 校正 p=${esc(pText(row.p_adjusted))}${row.stars ? " " + esc(row.stars) : ""}</li>`).join("");
   const counts = (result.sample_counts || []).map((row) => `<li>${esc(row.gene)}：${row.groups.map((group) => `${esc(group.label)} n=${esc(group.n)}`).join("；")}</li>`).join("");
   return `${plateNotes}
     ${wellList || flags ? `<details><summary>Cq 质控与剔除明细${wellRows.length ? "（" + wellRows.length + " 个孔）" : ""}</summary>${wellList ? "<ul>" + wellList + "</ul>" : ""}${flags ? "<p class='help'>复孔与归一化提示</p><ul>" + flags + "</ul>" : ""}</details>` : ""}
-    ${counts ? `<details><summary>各基因及组的有效生物学样本数</summary><ul>${counts}</ul></details>` : ""}`;
+    ${counts ? `<details><summary>各基因及组的有效生物学样本数</summary><ul>${counts}</ul></details>` : ""}
+    ${tests ? `<details><summary>组间检验（ΔCq 上的 Welch 检验）</summary><ul>${tests}</ul></details>` : ""}`;
 }
 function analysisPreviewHtml(result) {
   if (!result) return "";
@@ -914,7 +917,7 @@ function analysisPreviewHtml(result) {
     ? `<img class="analysis-plot" alt="相对表达柱状图" src="data:image/png;base64,${result.plot_png}">`
     : `<p>还没有可画的目标基因。需要内参之外的基因，以及能算出相对表达的对照样本。</p>`;
   return `<p class="help">${esc(scope)}</p>${analysisReviewHtml(result)}
-    <p class="help">柱高是各组有效生物学样本的均值，每个点代表一个样本，n 是该基因该组的有效样本数。n 小于 2 时不画标准差；n=0 不画柱。星号是该组相对对照组的 Welch t 检验，p &lt; 0.05 为 *，p &lt; 0.01 为 **，p &lt; 0.001 为 ***。</p>${plot}`;
+    <p class="help">柱高是各组有效生物学样本的均值，每个点代表一个样本，n 是该基因该组的有效样本数。n 小于 2 时不画标准差；n=0 不画柱。星号依据各组相对对照组在 ΔCq 上的双侧 Welch t 检验。对所有可检验的比较做 BH 校正：校正 p &lt; 0.05 为 *，&lt; 0.01 为 **，&lt; 0.001 为 ***。</p>${plot}`;
 }
 async function analysisBody() {
   syncAnalysisDraft();
@@ -1991,7 +1994,7 @@ const actions = {
   },
   async "export-analysis"(node) {
     const result = await api("POST", `/api/runs/${node.dataset.id}/export-analysis`, {});
-    toast(`已保存到 ${result.folder}：${result.png}、${result.csv}${result.qc_csv ? "、" + result.qc_csv : ""}`);
+    toast(`已保存到 ${result.folder}：${result.png}、${result.xlsx}、${result.csv}${result.qc_csv ? "、" + result.qc_csv : ""}`);
   },
   "print-draft"() {
     syncDraft();

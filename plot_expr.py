@@ -8,6 +8,7 @@ from numbers import Real
 from statistics import mean, stdev
 
 from matplotlib import font_manager
+from matplotlib.colors import to_rgb
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 from matplotlib.ticker import FormatStrFormatter, MaxNLocator
@@ -38,6 +39,12 @@ def _values(stats):
         n for value in stats.get("values") or ()
         if (n := _finite_number(value)) is not None and n >= 0
     ]
+
+
+def _dot_color(bar_color):
+    # Keep the hue of the sample group but use a much darker fill so the
+    # small dots remain visible on both the bar and the white background.
+    return tuple(component * 0.48 for component in to_rgb(bar_color))
 
 
 def _draw_chart(chart):
@@ -95,8 +102,8 @@ def _draw_chart(chart):
                 span = bar_w * 0.72
                 point_x = [x + (-0.5 + index / (n - 1)) * span for index in range(n)]
             ax.scatter(
-                point_x, values, s=max(8, 32 * min(1, 6 / n) ** 2),
-                facecolors="white", edgecolors=color, linewidths=1.15, zorder=4,
+                point_x, values, s=max(4, 14 * min(1, 6 / n) ** 2),
+                color=_dot_color(color), edgecolors="none", linewidths=0, zorder=4,
             )
             heights.append(top)
 
@@ -157,8 +164,8 @@ def _draw_chart(chart):
     ax.tick_params(axis="x", direction="out", length=0, pad=20)
     handles = [
         Line2D(
-            [0], [0], marker="o", linestyle="none", markerfacecolor="white",
-            markeredgecolor=group["color"], markeredgewidth=1.3, markersize=7,
+            [0], [0], marker="o", linestyle="none", markerfacecolor=_dot_color(group["color"]),
+            markeredgecolor="none", markeredgewidth=0, markersize=4.5,
             label=group["label"],
         )
         for group in groups

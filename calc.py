@@ -1189,24 +1189,35 @@ def student_t_two_tail(t_value, df):
     return _regularized_beta(df / 2, 0.5, x)
 
 
+def _finite_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return float(value) if math.isfinite(value) else None
+    except OverflowError:
+        return None
+
+
 def welch_p(left, right):
-    left = [float(value) for value in left]
-    right = [float(value) for value in right]
+    left = [number for value in left if (number := _finite_number(value)) is not None]
+    right = [number for value in right if (number := _finite_number(value)) is not None]
     n1, n2 = len(left), len(right)
     if n1 < 2 or n2 < 2:
         return None
     m1, m2 = _mean(left), _mean(right)
-    v1 = statistics.variance(left)
-    v2 = statistics.variance(right)
-    se2 = v1 / n1 + v2 / n2
+    v1 = statistics.variance(left) / n1
+    v2 = statistics.variance(right) / n2
+    se2 = v1 + v2
+    # Two zero-variance groups do not have an estimable test statistic.
     if se2 <= 0:
-        return 1.0 if abs(m1 - m2) < 1e-12 else 0.0
-    df = se2 * se2 / ((v1 / n1) ** 2 / (n1 - 1) + (v2 / n2) ** 2 / (n2 - 1))
-    return student_t_two_tail(abs(m1 - m2) / math.sqrt(se2), df)
+        return None
+    df = 1 / ((v1 / se2) ** 2 / (n1 - 1) + (v2 / se2) ** 2 / (n2 - 1))
+    p = student_t_two_tail(abs(m1 - m2) / math.sqrt(se2), df)
+    return max(0.0, min(1.0, p)) if p is not None and math.isfinite(p) else None
 
 
 def significance_stars(p_value):
-    if p_value is None or p_value >= 0.05:
+    if p_value is None or not 0 <= p_value < 0.05:
         return ""
     if p_value < 0.001:
         return "***"
@@ -1215,42 +1226,126 @@ def significance_stars(p_value):
     return "*"
 
 
-def chart_from_expression(rows, control_group, labels=None):
-    """柱状图数据：每组一条，高度是生物学样本的均值，误差是标准差，圆点是各个样本。"""
+def _adjust_bh(comparisons):
+    """Adjust the entire planned family among estimable comparisons only."""
+    estimable = sorted((row for row in comparisons if row["p"] is not None), key=lambda row: row["p"])
+    n = len(estimable)
+    tail = 1.0
+    for rank in range(n, 0, -1):
+        row = estimable[rank - 1]
+        tail = min(tail, row["p"] * n / rank)
+        row["p_adjusted"] = tail
+        row["stars"] = significance_stars(tail)
+    return n
+
+
+def chart_from_expression(rows, control_group, labels=None, *, planned_genes=None, planned_groups=None):
+    """Fold plots show biological mean and SD; Welch tests use biological ΔCq."""
     labels = labels or {}
-    usable = [row for row in rows if isinstance(row.get("relative_expression"), (int, float))]
-    genes = sorted({row["gene"] for row in usable})
-    codes = []
-    if any(row["group_name"] == control_group for row in usable):
-        codes.append(control_group)
-    for row in usable:
-        if row["group_name"] not in codes:
-            codes.append(row["group_name"])
+    codes = set(planned_groups or ())
+    genes = set(planned_genes or ())
+    by_cell = {}
+    # Files made before rerun deduplication can contain several rows for one
+    # biological sample. Collapse them, not count plate runs as extra samples.
+    for index, row in enumerate(rows):
+        gene = row.get("gene") or ""
+        expression = _finite_number(row.get("relative_expression"))
+        delta = _finite_number(row.get("delta_cq"))
+        if not gene or (expression is None and delta is None):
+            continue
+        code = row.get("group_name") or ""
+        genes.add(gene)
+        codes.add(code)
+        sample_id = row.get("sample_id")
+        if sample_id is not None and sample_id != "":
+            identity = ("id", str(sample_id))
+        elif row.get("label"):
+            identity = ("label", row["label"])
+        else:
+            identity = ("unidentified", index)
+        sample = by_cell.setdefault((gene, code), {}).setdefault(identity, {
+            "first": row, "fold": [], "delta": [], "cq_cal": [], "irc_calibrated": False,
+        })
+        if expression is not None:
+            sample["fold"].append(expression)
+        sample["delta"].append(delta)
+        if (cq_cal := _finite_number(row.get("cq_cal"))) is not None:
+            sample["cq_cal"].append(cq_cal)
+        sample["irc_calibrated"] |= bool(row.get("irc_calibrated"))
+    genes = sorted(genes)
+    codes = sorted(codes, key=lambda code: (code != control_group, code))
     groups = [
         {"id": code, "label": labels.get(code) or code or "未分组", "color": CHART_COLORS[index % len(CHART_COLORS)]}
         for index, code in enumerate(codes)
     ]
     series = {}
-    tests = []
+    comparisons = []
+    point_rows = []
     for gene in genes:
         series[gene] = {}
-        for group in groups:
-            values = [row["relative_expression"] for row in usable if row["gene"] == gene and row["group_name"] == group["id"]]
-            series[gene][group["id"]] = {
-                "values": values,
-                "mean": _mean(values) if values else None,
-                "sd": statistics.stdev(values) if len(values) >= 2 else 0,
-                "n": len(values),
-            }
-        control_values = series[gene].get(control_group, {}).get("values") or []
-        for group in groups:
-            if group["id"] == control_group:
+        deltas = {}
+        missing_delta = {}
+        # Consider the control even when it has no planned or measured groups.
+        for code in dict.fromkeys([control_group, *codes]):
+            samples = by_cell.get((gene, code), {})
+            points = [{
+                "sample_id": sample["first"].get("sample_id"),
+                "label": sample["first"].get("label") or "",
+                "group_name": code,
+                "gene": gene,
+                "dilution": sample["first"].get("dilution") or "",
+                "cq_cal": _mean(sample["cq_cal"]),
+                "delta_cq": _mean(sample["delta"]) if all(value is not None for value in sample["delta"]) else None,
+                "relative_expression": _mean(sample["fold"]),
+                "irc_calibrated": sample["irc_calibrated"],
+                "source_rows": len(sample["delta"]),
+            } for sample in samples.values() if sample["fold"]]
+            if code in codes:
+                point_rows.extend(points)
+                values = [point["relative_expression"] for point in points]
+                series[gene][code] = {
+                    "values": values,
+                    "mean": _mean(values),
+                    "sd": statistics.stdev(values) if len(values) >= 2 else None,
+                    "n": len(values),
+                }
+            missing_delta[code] = any(
+                any(value is None for value in sample["delta"]) for sample in samples.values()
+            )
+            deltas[code] = [
+                _mean(sample["delta"]) for identity, sample in samples.items()
+                if identity[0] != "unidentified" and all(value is not None for value in sample["delta"])
+            ]
+        control_delta = deltas[control_group]
+        for code in codes:
+            if code == control_group:
                 continue
-            p_value = welch_p(series[gene][group["id"]]["values"], control_values)
-            stars = significance_stars(p_value)
-            if stars:
-                tests.append({"gene": gene, "group": group["id"], "p": p_value, "stars": stars})
-    return {"genes": genes, "groups": groups, "series": series, "tests": tests, "control": control_group}
+            treatment_delta = deltas[code]
+            p = None
+            if missing_delta[code] or missing_delta[control_group]:
+                # Never use stored folds to reconstruct or substitute for ΔCq.
+                state = "missing_delta_cq"
+            elif len(treatment_delta) < 2 or len(control_delta) < 2:
+                state = "insufficient_n"
+            else:
+                p = welch_p(treatment_delta, control_delta)
+                state = "ok" if p is not None else "zero_variance"
+            comparisons.append({
+                "gene": gene, "group": code, "control": control_group,
+                "p": p, "p_adjusted": None, "stars": "",
+                "n_group": len(treatment_delta), "n_control": len(control_delta), "state": state,
+            })
+    n_estimable = _adjust_bh(comparisons)
+    return {
+        "genes": genes, "groups": groups, "series": series,
+        "tests": [row for row in comparisons if row["stars"]],
+        "comparisons": comparisons, "point_rows": point_rows, "control": control_group,
+        "statistics": {
+            "method": "welch_delta_cq", "adjustment": "BH",
+            "family": "estimable_gene_vs_control_comparisons", "stars_basis": "p_adjusted",
+            "n_planned": len(comparisons), "n_estimable": n_estimable,
+        },
+    }
 
 
 def _assert_close(actual, expected, tolerance=1e-6):
@@ -1372,11 +1467,10 @@ def _self_check():
         raise AssertionError("two-sided t probability is off")
     chart = chart_from_expression(
         [
-            {"gene": "DPP4", "group_name": "C", "relative_expression": value}
-            for value in (0.9, 1.0, 1.1)
-        ] + [
-            {"gene": "DPP4", "group_name": "T", "relative_expression": value}
-            for value in (1.8, 2.0, 2.2)
+            {"gene": "DPP4", "group_name": group, "sample_id": f"{group}{i}",
+             "delta_cq": delta, "relative_expression": 2 ** (3 - delta)}
+            for group, values in (("C", (2.9, 3.0, 3.1)), ("T", (1.9, 2.0, 2.1)))
+            for i, delta in enumerate(values)
         ],
         "C",
         {"C": "对照", "T": "处理"},

@@ -6,6 +6,7 @@ import base64
 import csv
 import io
 import json
+import math
 import mimetypes
 import re
 import sqlite3
@@ -16,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
+import analysis_xlsx
 import calc
 import export_settings
 import options_store
@@ -1057,7 +1059,10 @@ def prepare_analysis(connection, workflow_id, body):
             "gene": row.get("gene") or "",
             "dilution": row.get("dilution") or "",
             "cq_cal": row.get("cq_cal"),
+            "ref_cq": row.get("ref_cq"),
             "delta_cq": row.get("delta_cq"),
+            "control_delta_cq": row.get("control_delta_cq"),
+            "delta_delta_cq": row.get("delta_delta_cq"),
             "relative_expression": row.get("relative_expression"),
             "irc_calibrated": bool(row.get("irc_calibrated")),
         }
@@ -1096,6 +1101,8 @@ def prepare_analysis(connection, workflow_id, body):
     }
     chart = _analysis_chart(payload)
     payload["target_genes"] = chart["genes"]
+    payload["statistics"] = chart["statistics"]
+    payload["comparisons"] = chart["comparisons"]
     payload["sample_counts"] = [{
         "gene": gene,
         "groups": [{"label": group["label"], "n": chart["series"][gene][group["id"]]["n"]} for group in chart["groups"]],
@@ -1106,23 +1113,10 @@ def prepare_analysis(connection, workflow_id, body):
 def _analysis_chart(payload):
     control = payload.get("control_group") or "C"
     labels = payload.get("group_labels") or {}
-    chart = calc.chart_from_expression(payload.get("expression") or [], control, labels)
-    if "planned_groups" not in payload:
-        return chart
-    groups = {group["id"]: group for group in chart["groups"]}
-    codes = set(groups) | set(payload["planned_groups"])
-    order = sorted(codes, key=lambda code: (code != control, code))
-    chart["groups"] = [
-        {**groups.get(code, {"id": code, "label": labels.get(code) or code or "未分组"}),
-         "color": calc.CHART_COLORS[i % len(calc.CHART_COLORS)]}
-        for i, code in enumerate(order)
-    ]
-    chart["genes"] = sorted(set(chart["genes"]) | (set(payload.get("planned_genes") or []) if order else set()))
-    for gene in chart["genes"]:
-        series = chart["series"].setdefault(gene, {})
-        for code in order:
-            series.setdefault(code, {"values": [], "mean": None, "sd": None, "n": 0})
-    return chart
+    return calc.chart_from_expression(
+        payload.get("expression") or [], control, labels,
+        planned_genes=payload.get("planned_genes"), planned_groups=payload.get("planned_groups"),
+    )
 
 
 def analysis_plot(chart):
@@ -1165,6 +1159,76 @@ def analysis_qc_csv(payload):
     return buffer.getvalue()
 
 
+def analysis_workbook(payload, chart, title="", note=""):
+    labels = {group["id"]: group["label"] for group in chart["groups"]}
+    origin = chart["control"]
+    plot_rows = [["基因", "样本", "组代码", "组", "稀释", "目标校正 Cq", "内参校正 Cq", "ΔCq",
+                  "对照组平均 ΔCq", "ΔΔCq", "相对表达（散点 Y）", "合并的旧记录条数", "IRC 校正"]]
+    for row in chart["point_rows"]:
+        gene, group = row.get("gene"), row.get("group_name")
+        delta = row.get("delta_cq")
+        target = row.get("cq_cal")
+        reference = row.get("ref_cq")
+        if reference is None and target is not None and delta is not None:
+            reference = target - delta
+        fold = row.get("relative_expression")
+        source_rows = row.get("source_rows", 1)
+        dd = row.get("delta_delta_cq")
+        if dd is None and fold > 0:
+            dd = -math.log2(fold)
+        base = row.get("control_delta_cq")
+        if base is None and dd is not None and delta is not None:
+            base = delta - dd
+        if source_rows > 1:
+            # Historical repeat means do not imply an invertible ΔΔCq.
+            base = dd = None
+        plot_rows.append([gene, row.get("label"), group, labels.get(group, group), row.get("dilution"), target, reference,
+                          delta, base, dd, fold, source_rows, bool(row.get("irc_calibrated"))])
+    bars = [["基因", "组代码", "组", "生物学样本 n", "柱高（相对表达算术均值）", "标准差 SD"]]
+    for gene in chart["genes"]:
+        for group in chart["groups"]:
+            stats = chart["series"][gene][group["id"]]
+            bars.append([gene, group["id"], group["label"], stats["n"], stats["mean"], stats["sd"]])
+    legacy = "statistics" not in payload
+    tests = [["基因", "比较组", "对照组", "比较组可检验 n", "对照组可检验 n", "原始 p（ΔCq）",
+              "BH 校正 p（ΔCq）", "图中星号", "状态"] + (["旧版原始 p（相对表达 Welch）"] if legacy else [])]
+    state_text = {"ok":"可检验", "missing_delta_cq":"缺少 ΔCq", "insufficient_n":"有效样本不足", "zero_variance":"无法估计方差"}
+    for row in chart["comparisons"]:
+        gene, group = row["gene"], row["group"]
+        cells = [gene, labels.get(group, group), labels.get(origin, origin), row["n_group"], row["n_control"],
+                 row["p"], row["p_adjusted"], row["stars"], state_text.get(row["state"], row["state"])]
+        if legacy:
+            group_vals = chart["series"][gene][group]["values"]
+            control_vals = chart["series"][gene].get(origin, {}).get("values", [])
+            cells.append(calc.welch_p(group_vals, control_vals))
+        tests.append(cells)
+    stats_meta = chart["statistics"]
+    help_rows = [
+        ["项目", "说明"],
+        ["分析", title],
+        ["记录备注", note],
+        ["内参", "、".join(payload.get("references") or [])],
+        ["对照组", labels.get(origin, origin)],
+        ["Ct 与 Cq", "这里 Ct 与 Cq 都指阈值对应的循环数。"],
+        ["ΔCq", "目标校正 Cq − 同一样本所选内参的平均校正 Cq。"],
+        ["ΔΔCq", "样本 ΔCq − 同一基因和稀释的对照组生物学样本平均 ΔCq。"],
+        ["相对表达", "2^(−ΔΔCq)。对照组的相对表达几何均值为 1；各点的算术均值不一定为 1。"],
+        ["适用前提", "内参表达稳定，目标与内参扩增效率相近且接近倍增。当前数据表不能验证扩增效率。"],
+        ["统计检验", "以生物学样本的 ΔCq 对各组与对照组做双侧 Welch t 检验（独立组），不是检验倍数值。"],
+        ["多重校正", f"本次分析所有可检验的基因×对照比较一起 BH 校正（{stats_meta['n_estimable']}/{stats_meta['n_planned']} 项可检验）。"],
+        ["星号", "按 BH 校正 p：<0.05 为 *，<0.01 为 **，<0.001 为 ***；未达阈值或无法检验不标星。"],
+        ["误差线与样本数", "柱高和标准差来自图中相对表达散点；n=0 不画柱；n<2 不画标准差。"],
+        ["旧记录", "旧版原始 p 列仅用于回看旧图；新版图按 ΔCq 的 BH 校正 p。旧记录源数据未改写。重复记录若已经合并为一个点，不反推对应的 ΔΔCq。" if legacy else ""],
+        ["方法原文", "Livak & Schmittgen (2001), https://doi.org/10.1006/meth.2001.1262"],
+        ["检验参考", "Yuan et al. (2006), https://doi.org/10.1186/1471-2105-7-85"],
+    ]
+    qc_rows = list(csv.reader(io.StringIO(analysis_qc_csv(payload)))) if "well_qc" in payload else None
+    sheets = [("说明", help_rows), ("绘图样本", plot_rows), ("柱高与误差", bars), ("显著性检验", tests)]
+    if qc_rows:
+        sheets.append(("孔位质控", qc_rows))
+    return analysis_xlsx.write_workbook(sheets)
+
+
 def save_analysis(connection, workflow_id, body, run_id=None):
     payload, chart = prepare_analysis(connection, workflow_id, body)
     if run_id:
@@ -1201,9 +1265,10 @@ def export_analysis_files(connection, run_id):
     stem = pdf_export.safe_name(f"分析_{run.get('run_date') or '未填日期'}_{run.get('title') or '分析'}")
     files = export_settings.write_files(folder, stem, {
         "png": analysis_plot(chart),
+        "xlsx": analysis_workbook(payload, chart, run.get("title") or "", run.get("note") or ""),
         "csv": ("\ufeff" + analysis_csv(payload)).encode("utf-8"),
     })
-    result = {"png": files["png"].name, "csv": files["csv"].name, "folder": str(folder)}
+    result = {"png": files["png"].name, "xlsx": files["xlsx"].name, "csv": files["csv"].name, "folder": str(folder)}
     if "well_qc" in payload:
         qc = export_settings.write_files(folder, stem + "_孔位质控", {
             "csv": ("\ufeff" + analysis_qc_csv(payload)).encode("utf-8"),
