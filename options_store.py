@@ -62,7 +62,18 @@ DEFAULTS = {
         {"name": "肺组织", "code": "lu"},
         {"name": "脑组织", "code": "br"},
     ],
-    "workflow_types": [{"id": "qpcr", "label": "qPCR"}],
+    "workflow_types": [
+        {"id": "qpcr", "label": "qPCR"},
+        {"id": "generic", "label": "通用记录"},
+        {"id": "elisa", "label": "ELISA"},
+        {"id": "wb", "label": "WB"},
+        {"id": "biochem", "label": "生化检测"},
+        {"id": "cell_culture", "label": "细胞培养"},
+        {"id": "animal_study", "label": "动物实验"},
+        {"id": "histology", "label": "组织学染色"},
+        {"id": "dna_pcr", "label": "DNA提取/PCR"},
+        {"id": "flow", "label": "流式"},
+    ],
     "quantity_units": ["μL", "mL", "g", "份"],
 }
 
@@ -318,6 +329,7 @@ def fill_defaults():
     current["storage_conditions"] = storage
     current["kit_uses"] = _append_missing_pairs(current["kit_uses"], DEFAULTS["kit_uses"])
     current["project_types"] = _append_missing_pairs(current["project_types"], DEFAULTS["project_types"])
+    current["workflow_types"] = _append_missing_pairs(current["workflow_types"], DEFAULTS["workflow_types"])
     templates = [dict(item) for item in current.get("material_templates") or []]
     codes = {item["code"].lower() for item in templates}
     for item in DEFAULTS["material_templates"]:

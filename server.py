@@ -8,6 +8,7 @@ import io
 import json
 import math
 import mimetypes
+import os
 import re
 import sqlite3
 from contextlib import closing
@@ -35,6 +36,8 @@ EFFECTS = ("尚未使用", "能用", "不好用", "不能用")
 REAGENT_STATUS = ("未开封", "使用中", "快用完", "用完", "已过期", "报废", "借出")
 LOT_STATUSES = ("在库", "已用完", "外送检测", "销毁", "丢失")
 SOURCE_LEVELS = ("stock", "aliquot", "derived")
+RECORD_STATUSES = ("计划中", "进行中", "已完成", "失败需重做")
+WORKFLOW_MODULES = {"qpcr": {"steps": ["rna", "rt", "qpcr", "analysis"]}}
 CODE_RE = re.compile(r"^[A-Za-z0-9]{1,6}$")
 
 
@@ -237,7 +240,35 @@ def schema(connection):
             unit TEXT DEFAULT '',
             used_at TEXT DEFAULT '',
             note TEXT DEFAULT '',
-            stock_delta REAL
+            stock_delta REAL,
+            applied INTEGER DEFAULT 1
+        );
+        CREATE TABLE IF NOT EXISTS records (
+            id INTEGER PRIMARY KEY,
+            project_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            title TEXT DEFAULT '',
+            record_date TEXT DEFAULT '',
+            status TEXT DEFAULT '计划中',
+            objective TEXT DEFAULT '',
+            protocol TEXT DEFAULT '',
+            steps_json TEXT DEFAULT '[]',
+            results TEXT DEFAULT '',
+            results_table_json TEXT DEFAULT '{}',
+            conclusion TEXT DEFAULT '',
+            attachments TEXT DEFAULT '[]',
+            tags TEXT DEFAULT '',
+            created_at TEXT DEFAULT '',
+            updated_at TEXT DEFAULT '',
+            deleted_at TEXT DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS record_inputs (
+            id INTEGER PRIMARY KEY,
+            record_id INTEGER NOT NULL,
+            lot_id INTEGER NOT NULL,
+            amount REAL DEFAULT 0,
+            unit TEXT DEFAULT '',
+            applied INTEGER DEFAULT 1
         );
         """
     )
@@ -292,6 +323,7 @@ def init_db():
             ensure_reagent_columns(connection)
             ensure_sample_columns(connection)
             ensure_lot_columns(connection)
+            ensure_usage_columns(connection)
             migrate_reagent_uses(connection)
         else:
             schema(connection)
@@ -301,6 +333,7 @@ def init_db():
             ensure_reagent_columns(connection)
             ensure_sample_columns(connection)
             ensure_lot_columns(connection)
+            ensure_usage_columns(connection)
             migrate_reagent_uses(connection)
         connection.commit()
 
@@ -368,6 +401,10 @@ def ensure_sample_columns(connection):
 
 def ensure_lot_columns(connection):
     ensure_column(connection, "lots", "status_note", "TEXT DEFAULT ''")
+
+
+def ensure_usage_columns(connection):
+    ensure_column(connection, "reagent_usage", "applied", "INTEGER DEFAULT 1")
 
 
 def ensure_reagent_columns(connection):
@@ -891,6 +928,7 @@ def project_payload(connection, project_id):
         "samples": samples,
         "lots": lots,
         "workflows": workflows,
+        "records": project_records(connection, project_id),
     }
 
 
@@ -1943,6 +1981,277 @@ def load_demo(connection):
     return project_id
 
 
+def html_text(value):
+    return str(value or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def load_json_value(value, fallback):
+    if isinstance(fallback, dict) and isinstance(value, dict):
+        return value
+    if isinstance(fallback, list) and isinstance(value, list):
+        return value
+    if value in (None, ""):
+        return fallback
+    try:
+        parsed = json.loads(value)
+    except (TypeError, json.JSONDecodeError):
+        return fallback
+    if isinstance(fallback, dict) and not isinstance(parsed, dict):
+        return fallback
+    if isinstance(fallback, list) and not isinstance(parsed, list):
+        return fallback
+    return parsed
+
+
+def clean_steps(value):
+    steps = []
+    for item in value or []:
+        if isinstance(item, str):
+            label, done = text(item), False
+        elif isinstance(item, dict):
+            label, done = text(item.get("text")), bool(item.get("done"))
+        else:
+            continue
+        if label:
+            steps.append({"text": label, "done": done})
+    return steps
+
+
+def clean_result_table(value):
+    table = value if isinstance(value, dict) else load_json_value(value, {})
+    columns = [text(item) for item in (table.get("columns") or []) if text(item)]
+    table_rows = []
+    for row in table.get("rows") or []:
+        if isinstance(row, list):
+            table_rows.append([text(cell) for cell in row])
+    return {"columns": columns, "rows": table_rows}
+
+
+def record_fields(body, existing=None):
+    current = existing or {}
+    status = text(body.get("status")) or current.get("status") or "计划中"
+    if status not in RECORD_STATUSES:
+        raise ValueError("记录状态无效")
+    kind = text(body.get("kind")) or current.get("kind") or ""
+    if not kind:
+        raise ValueError("选择实验类型")
+    title = text(body.get("title")) or current.get("title") or ""
+    if not title:
+        raise ValueError("填写记录标题")
+    attachments = []
+    for item in body.get("attachments") or []:
+        path = text(item)
+        if path and path not in attachments:
+            attachments.append(path)
+    steps = body.get("steps")
+    if steps is None and current.get("steps_json"):
+        steps = load_json_value(current.get("steps_json"), [])
+    table = body.get("results_table")
+    if table is None and current.get("results_table_json"):
+        table = load_json_value(current.get("results_table_json"), {})
+    return {
+        "kind": kind,
+        "title": title,
+        "record_date": text(body.get("record_date")) if "record_date" in body else (current.get("record_date") or ""),
+        "status": status,
+        "objective": text(body.get("objective")) if "objective" in body else (current.get("objective") or ""),
+        "protocol": text(body.get("protocol")) if "protocol" in body else (current.get("protocol") or ""),
+        "steps_json": json.dumps(clean_steps(steps), ensure_ascii=False),
+        "results": text(body.get("results")) if "results" in body else (current.get("results") or ""),
+        "results_table_json": json.dumps(clean_result_table(table), ensure_ascii=False),
+        "conclusion": text(body.get("conclusion")) if "conclusion" in body else (current.get("conclusion") or ""),
+        "attachments": json.dumps(attachments if "attachments" in body else options_store.parse_uses_value(current.get("attachments")), ensure_ascii=False),
+        "tags": text(body.get("tags")) if "tags" in body else (current.get("tags") or ""),
+    }
+
+
+def public_record(item, connection=None):
+    row = dict(item)
+    row["steps"] = clean_steps(load_json_value(row.get("steps_json"), []))
+    row["results_table"] = clean_result_table(row.get("results_table_json"))
+    row["attachments"] = options_store.parse_uses_value(row.get("attachments"))
+    if connection is not None:
+        row["inputs"] = rows(
+            connection,
+            """SELECT record_inputs.*, lots.lot_code, lots.level
+               FROM record_inputs JOIN lots ON lots.id = record_inputs.lot_id
+               WHERE record_id=? ORDER BY record_inputs.id""",
+            (row["id"],),
+        )
+        row["reagents"] = rows(connection, "SELECT * FROM reagent_usage WHERE record_id=? ORDER BY id", (row["id"],))
+    return row
+
+
+def project_records(connection, project_id):
+    if "records" not in table_names(connection):
+        return []
+    items = rows(
+        connection,
+        "SELECT * FROM records WHERE project_id=? AND COALESCE(deleted_at, '')='' ORDER BY record_date DESC, id DESC",
+        (project_id,),
+    )
+    return [public_record(item, connection) for item in items]
+
+
+def replace_record_inputs(connection, record, inputs):
+    for item in rows(connection, "SELECT * FROM record_inputs WHERE record_id=?", (record["id"],)):
+        if item.get("applied") in (None, 1):
+            adjust_remaining(connection, item["lot_id"], item["amount"] or 0)
+    connection.execute("DELETE FROM record_inputs WHERE record_id=?", (record["id"],))
+    for item in inputs or []:
+        lot = one(connection, "SELECT * FROM lots WHERE id=?", (item.get("lot_id"),))
+        if not lot or lot["project_id"] != record["project_id"] or lot["level"] not in SOURCE_LEVELS:
+            raise ValueError("通用记录只能选择本项目的入库、分装或派生材料")
+        stored = amount_in_lot_unit(item.get("amount"), item.get("unit") or lot.get("unit"), lot)
+        adjust_remaining(connection, lot["id"], -stored)
+        connection.execute(
+            "INSERT INTO record_inputs (record_id, lot_id, amount, unit, applied) VALUES (?,?,?,?,1)",
+            (record["id"], lot["id"], stored, lot.get("unit") or "μL"),
+        )
+
+
+def save_record(connection, project_id, body, record_id=None):
+    if not one(connection, "SELECT id FROM projects WHERE id=?", (project_id,)):
+        raise ValueError("找不到这个实验项目")
+    existing = None
+    if record_id:
+        existing = one(connection, "SELECT * FROM records WHERE id=? AND project_id=?", (record_id, project_id))
+        if not existing or existing.get("deleted_at"):
+            raise ValueError("找不到这条实验记录")
+    fields = record_fields(body, existing)
+    if record_id:
+        assignments = ",".join(f"{key}=?" for key in fields)
+        connection.execute(
+            f"UPDATE records SET {assignments}, updated_at=? WHERE id=?",
+            [*fields.values(), now(), record_id],
+        )
+    else:
+        columns = ["project_id", *fields.keys(), "created_at", "updated_at"]
+        values = [project_id, *fields.values(), now(), now()]
+        cursor = connection.execute(
+            f"INSERT INTO records ({','.join(columns)}) VALUES ({','.join('?' for _ in values)})",
+            values,
+        )
+        record_id = cursor.lastrowid
+    record = one(connection, "SELECT * FROM records WHERE id=?", (record_id,))
+    if "inputs" in body:
+        replace_record_inputs(connection, record, body.get("inputs") or [])
+    if "reagents" in body:
+        record_reagent_uses(connection, body.get("reagents") or [], body.get("record_date"), fields["title"], record_id=record_id)
+    return public_record(one(connection, "SELECT * FROM records WHERE id=?", (record_id,)), connection)
+
+
+def release_record_effects(connection, record_id):
+    for item in rows(connection, "SELECT * FROM record_inputs WHERE record_id=?", (record_id,)):
+        if item.get("applied") in (None, 1):
+            adjust_remaining(connection, item["lot_id"], item["amount"] or 0)
+            connection.execute("UPDATE record_inputs SET applied=0 WHERE id=?", (item["id"],))
+    for usage in rows(connection, "SELECT * FROM reagent_usage WHERE record_id=?", (record_id,)):
+        if usage.get("applied") in (None, 1) and usage.get("stock_delta"):
+            connection.execute(
+                "UPDATE reagents SET stock_qty = COALESCE(stock_qty, 0) + ? WHERE id=?",
+                (usage["stock_delta"], usage["reagent_id"]),
+            )
+        connection.execute("UPDATE reagent_usage SET applied=0 WHERE id=?", (usage["id"],))
+
+
+def restore_record_effects(connection, record_id):
+    for item in rows(connection, "SELECT * FROM record_inputs WHERE record_id=? AND applied=0", (record_id,)):
+        adjust_remaining(connection, item["lot_id"], -(item["amount"] or 0))
+        connection.execute("UPDATE record_inputs SET applied=1 WHERE id=?", (item["id"],))
+    for usage in rows(connection, "SELECT * FROM reagent_usage WHERE record_id=? AND applied=0", (record_id,)):
+        delta = usage.get("stock_delta") or 0
+        if delta:
+            reagent = one(connection, "SELECT * FROM reagents WHERE id=?", (usage["reagent_id"],))
+            if not reagent or reagent.get("stock_qty") is None:
+                pass
+            elif reagent["stock_qty"] - delta < -1e-9:
+                raise ValueError(f"{reagent['name']} 库存不够，不能恢复这条记录")
+            else:
+                connection.execute("UPDATE reagents SET stock_qty=? WHERE id=?", (reagent["stock_qty"] - delta, reagent["id"]))
+        connection.execute("UPDATE reagent_usage SET applied=1 WHERE id=?", (usage["id"],))
+
+
+def delete_record(connection, record_id):
+    record = one(connection, "SELECT * FROM records WHERE id=?", (record_id,))
+    if not record or record.get("deleted_at"):
+        raise ValueError("找不到这条实验记录")
+    release_record_effects(connection, record_id)
+    connection.execute("UPDATE records SET deleted_at=?, updated_at=? WHERE id=?", (now(), now(), record_id))
+    return {"ok": True}
+
+
+def start_study(connection, project_id, body):
+    kind = text(body.get("kind") or "qpcr")
+    options = options_store.load_options()
+    known = {item["id"]: item["label"] for item in options["workflow_types"]}
+    if kind not in known:
+        raise ValueError("这个实验类型不在选项里")
+    name = text(body.get("name")) or known[kind]
+    if kind in WORKFLOW_MODULES:
+        cursor = connection.execute(
+            "INSERT INTO workflows (project_id, kind, name, created_at) VALUES (?,?,?,?)",
+            (project_id, kind, name, now()),
+        )
+        return {"id": cursor.lastrowid, "entity": "workflow", "kind": kind}
+    saved = save_record(connection, project_id, {
+        "kind": kind,
+        "title": name,
+        "record_date": datetime.now().strftime("%Y-%m-%d"),
+        "status": "计划中",
+        "inputs": [],
+        "reagents": [],
+    })
+    return {"id": saved["id"], "entity": "record", "kind": kind}
+
+
+def record_html(record):
+    steps = "".join(
+        f"<li>{'完成' if item.get('done') else '未完成'} · {html_text(item.get('text'))}</li>"
+        for item in record.get("steps") or []
+    )
+    table = record.get("results_table") or {}
+    header = "".join(f"<th>{html_text(cell)}</th>" for cell in table.get("columns") or [])
+    body = "".join(
+        "<tr>" + "".join(f"<td>{html_text(cell)}</td>" for cell in row) + "</tr>"
+        for row in table.get("rows") or []
+    )
+    inputs = "、".join(
+        f"{html_text(item.get('lot_code'))} {item.get('amount')} {html_text(item.get('unit'))}"
+        for item in record.get("inputs") or []
+    )
+    return (
+        f"<h1>{html_text(record.get('title') or '实验记录')}</h1>"
+        f"<p>{html_text(record.get('record_date'))} · {html_text(record.get('kind'))} · {html_text(record.get('status'))}</p>"
+        f"<h2>目的</h2><p>{html_text(record.get('objective'))}</p>"
+        f"<h2>方案</h2><p>{html_text(record.get('protocol')).replace(chr(10), '<br>')}</p>"
+        f"<h2>步骤</h2><ul>{steps}</ul>"
+        f"<h2>样本</h2><p>{inputs or '无'}</p>"
+        f"<h2>结果</h2><p>{html_text(record.get('results')).replace(chr(10), '<br>')}</p>"
+        f"<table>{('<tr>' + header + '</tr>') if header else ''}{body}</table>"
+        f"<h2>结论</h2><p>{html_text(record.get('conclusion'))}</p>"
+    )
+
+
+def export_record_pdf(connection, record_id):
+    record = one(connection, "SELECT * FROM records WHERE id=? AND COALESCE(deleted_at, '')=''", (record_id,))
+    if not record:
+        raise ValueError("找不到这条实验记录")
+    full = public_record(record, connection)
+    path = pdf_export.export_pdf(record_html(full), full.get("title") or "实验记录", "portrait")
+    return {"name": path.name, "folder": str(path.parent), "path": str(path)}
+
+
+def open_local_file(raw):
+    target = Path(text(raw))
+    if not target.is_file():
+        raise ValueError("找不到这个文件")
+    if os.name != "nt":
+        raise ValueError("当前系统不能直接打开文件")
+    os.startfile(target)
+    return {"ok": True}
+
+
 def dispatch(method, path, body):
     parts = [part for part in path.split("/") if part]
     if parts == ["api", "health"] and method == "GET":
@@ -2122,19 +2431,33 @@ def dispatch(method, path, body):
             connection.commit()
             return saved
     if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "workflows" and method == "POST":
-        kind = text(body.get("kind") or "qpcr")
-        known = {item["id"] for item in options_store.load_options()["workflow_types"]}
-        if kind not in known:
-            raise ValueError("这个实验类型不在选项里")
-        if kind not in options_store.IMPLEMENTED_WORKFLOWS:
-            raise ValueError("这个类型还没有标准流程。名称可以先留在选项里，步骤要之后再加。")
         with LOCK, connect() as connection:
-            cursor = connection.execute(
-                "INSERT INTO workflows (project_id, kind, name, created_at) VALUES (?,?,?,?)",
-                (int(parts[2]), "qpcr", text(body.get("name")) or "qPCR", now()),
-            )
+            created = start_study(connection, int(parts[2]), body)
             connection.commit()
-            return {"id": cursor.lastrowid}
+            return created
+    if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "records" and method == "POST":
+        with LOCK, connect() as connection:
+            saved = save_record(connection, int(parts[2]), body)
+            connection.commit()
+            return saved
+    if len(parts) == 3 and parts[:2] == ["api", "records"] and method == "PUT":
+        with LOCK, connect() as connection:
+            current = one(connection, "SELECT project_id FROM records WHERE id=?", (int(parts[2]),))
+            if not current:
+                raise ValueError("找不到这条实验记录")
+            saved = save_record(connection, current["project_id"], body, int(parts[2]))
+            connection.commit()
+            return saved
+    if len(parts) == 3 and parts[:2] == ["api", "records"] and method == "DELETE":
+        with LOCK, connect() as connection:
+            result = delete_record(connection, int(parts[2]))
+            connection.commit()
+            return result
+    if len(parts) == 4 and parts[:2] == ["api", "records"] and parts[3] == "export" and method == "POST":
+        with LOCK, connect() as connection:
+            return export_record_pdf(connection, int(parts[2]))
+    if parts == ["api", "open-path"] and method == "POST":
+        return open_local_file(body.get("path"))
     if len(parts) == 3 and parts[:2] == ["api", "workflows"] and method == "DELETE":
         with LOCK, connect() as connection:
             delete_workflow(connection, int(parts[2]))
@@ -2410,12 +2733,12 @@ def self_check():
         with connect() as connection:
             options_store.apply_options(connection, options)
             connection.commit()
-        try:
-            dispatch("POST", f"/api/projects/{project_id}/workflows", {"kind": "elisa", "name": "ELISA"})
-        except ValueError as error:
-            assert "标准流程" in str(error)
-        else:
-            raise AssertionError("未实现的流程不应被创建")
+        created = dispatch("POST", f"/api/projects/{project_id}/workflows", {"kind": "elisa", "name": "ELISA"})
+        assert created["entity"] == "record" and created["kind"] == "elisa"
+        detail = dispatch("GET", f"/api/projects/{project_id}", {})
+        assert any(item["title"] == "ELISA" and item["kind"] == "elisa" for item in detail["records"])
+        qpcr = dispatch("POST", f"/api/projects/{project_id}/workflows", {"kind": "qpcr", "name": "另一块 qPCR"})
+        assert qpcr["entity"] == "workflow" and qpcr["kind"] == "qpcr"
         print("server self-check ok")
     finally:
         DB_PATH = original

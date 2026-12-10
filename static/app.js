@@ -37,6 +37,8 @@ const state = {
   project: null,
   section: "groups",
   workflowId: null,
+  recordId: null,
+  recordDraft: null,
   step: "rna",
   reagentId: null,
   ledgerQuery: "",
@@ -799,16 +801,117 @@ function sampleSheet(sample) {
 function studiesSection() {
   return `<section class="card stack">
     <h2>下属实验</h2>
-    <p class="help">目前可以添加 qPCR。它包含 RNA 提取、反转录、孔板，以及按孔号对齐的相对表达。</p>
+    <p class="help">qPCR 有完整的提取、反转录、孔板和分析。其他类型先记成通用记录，结构化模块将在后续版本提供。</p>
     <div class="row"><label>名称<input id="workflow-name" value="qPCR"></label>
-      <label>类型<select id="workflow-kind">${(state.options?.workflow_types || [{ id: "qpcr", label: "qPCR" }]).map((item) => `<option value="${esc(item.id)}">${esc(item.label)}</option>`).join("")}</select></label>
-      <button type="button" class="btn" data-act="add-workflow">添加流程</button></div>
-    <div class="cards">${state.project.workflows.map((item) => `<button type="button" class="card project-card" data-act="open-workflow" data-id="${item.id}">
-      <strong>${esc(item.name)}</strong><div class="row" style="margin-top:6px"><span class="pill teal">${esc(workflowLabel(item.kind))}</span><span class="help">${item.runs.length} 次记录</span></div></button>`).join("")
-      || `<span class="help">还没有流程。</span>`}</div>
+      <label>类型<select id="workflow-kind">${(state.options?.workflow_types || [{ id: "qpcr", label: "qPCR" }]).map((item) => `<option value="${esc(item.id)}">${esc(item.label)}${item.id === "qpcr" ? "" : " · 通用记录"}</option>`).join("")}</select></label>
+      <button type="button" class="btn" data-act="add-workflow">添加</button></div>
+    <div class="cards">${studyCards()}</div>
   </section>`;
 }
 
+function studyCards() {
+  const items = [
+    ...state.project.workflows.map((item) => ({
+      entity: "workflow", id: item.id, title: item.name, kind: workflowLabel(item.kind),
+      date: item.created_at || "", meta: `${item.runs.length} 次记录`, status: "qPCR",
+    })),
+    ...(state.project.records || []).map((item) => ({
+      entity: "record", id: item.id, title: item.title, kind: workflowLabel(item.kind),
+      date: item.record_date || item.created_at || "", meta: item.objective || "", status: item.status,
+    })),
+  ].sort((a, b) => String(b.date).localeCompare(String(a.date)) || b.id - a.id);
+  if (!items.length) return `<span class="help">还没有实验。</span>`;
+  return items.map((item) => `<button type="button" class="card project-card" data-act="open-study" data-entity="${item.entity}" data-id="${item.id}">
+    <em>${esc(item.date || "未填日期")}</em><strong>${esc(item.title)}</strong>
+    <div class="row" style="margin-top:6px">${pill(item.status)}<span class="pill teal">${esc(item.kind)}</span></div>
+    <span class="help">${esc(item.meta)}</span></button>`).join("");
+}
+function ensureRecordDraft(record) {
+  if (state.recordDraft?.id === record.id) return;
+  const table = record.results_table || { columns: ["项目", "结果"], rows: [] };
+  state.recordDraft = {
+    id: record.id,
+    steps: (record.steps || []).map((item) => ({ ...item })),
+    inputs: (record.inputs || []).filter((item) => item.applied !== 0).map((item) => ({
+      lot_id: item.lot_id, sample_id: state.project.lots.find((lot) => lot.id === item.lot_id)?.sample_id, amount: item.amount, unit: item.unit,
+    })),
+    reagents: (record.reagents || []).filter((item) => item.applied !== 0).map((item) => ({
+      reagent_id: item.reagent_id, amount: item.amount, unit: item.unit,
+    })),
+    columns: table.columns?.length ? table.columns : ["项目", "结果"],
+    rows: table.rows || [],
+  };
+}
+function recordStepsHtml() {
+  const steps = state.recordDraft?.steps || [];
+  if (!steps.length) return `<p class="help">还没有步骤。</p>`;
+  return steps.map((step, index) => `<div class="added-row" data-step-row><label class="check"><input data-step-done type="checkbox" ${step.done ? "checked" : ""}>完成</label><input data-step-text value="${esc(step.text)}"><button type="button" class="btn-ghost small" data-act="remove-step" data-index="${index}">移除</button></div>`).join("");
+}
+function recordTableHtml() {
+  const draft = state.recordDraft;
+  const head = draft.columns.map((column, index) => `<th><input data-column-index="${index}" value="${esc(column)}"></th>`).join("");
+  const body = draft.rows.map((row, rowIndex) => `<tr>${draft.columns.map((_, colIndex) => `<td><input data-cell="${rowIndex}:${colIndex}" value="${esc(row[colIndex] || "")}"></td>`).join("")}<td><button type="button" class="btn-ghost small" data-act="remove-result-row" data-index="${rowIndex}">移除</button></td></tr>`).join("");
+  return `<table><thead><tr>${head}<th></th></tr></thead><tbody>${body}</tbody></table>`;
+}
+function recordReagentHtml() {
+  const rows = state.recordDraft?.reagents || [];
+  if (!rows.length) return `<p class="help">还没有试剂。</p>`;
+  return rows.map((item, index) => {
+    const reagent = state.reagents.find((entry) => entry.id === item.reagent_id);
+    return `<div class="added-row"><strong>${esc(reagent?.name || "试剂")}</strong><span class="qty-pair"><input data-reagent-amount="${index}" type="number" min="0" step="any" value="${esc(item.amount || "")}" placeholder="用量"><select data-reagent-unit="${index}">${unitOptions(item.unit || "μL")}</select></span><button type="button" class="btn-ghost small" data-act="remove-record-reagent" data-index="${index}">移除</button></div>`;
+  }).join("");
+}
+function syncRecord() {
+  const draft = state.recordDraft;
+  if (!draft || !$("#record-title")) return;
+  draft.steps = [...document.querySelectorAll("[data-step-row]")].map((row) => ({
+    text: row.querySelector("[data-step-text]").value.trim(),
+    done: row.querySelector("[data-step-done]").checked,
+  })).filter((item) => item.text);
+  draft.columns = [...document.querySelectorAll("[data-column-index]")].map((input) => input.value.trim() || "列");
+  draft.rows = [...document.querySelectorAll("#record-table tbody tr")].map((row) => [...row.querySelectorAll("[data-cell]")].map((input) => input.value));
+  draft.reagents = (draft.reagents || []).map((item, index) => ({
+    reagent_id: item.reagent_id,
+    amount: document.querySelector(`[data-reagent-amount="${index}"]`)?.value || item.amount,
+    unit: document.querySelector(`[data-reagent-unit="${index}"]`)?.value || item.unit,
+  }));
+}
+function renderRecord() {
+  const record = (state.project.records || []).find((item) => item.id === state.recordId);
+  if (!record) {
+    state.recordId = null;
+    renderProject();
+    return;
+  }
+  ensureRecordDraft(record);
+  const moduleNote = record.kind === "qpcr" ? "" : "结构化模块将在后续版本提供，这一页先记通用记录。";
+  main().innerHTML = `
+    <div class="detail-head">
+      <div>
+        <button type="button" class="btn-ghost small" data-act="back-project">返回 ${esc(state.project.project.title)}</button>
+        <h1 style="margin-top:8px">${esc(record.title)}</h1>
+        <p class="help">${esc(workflowLabel(record.kind))} · ${moduleNote}</p>
+      </div>
+      <button type="button" class="btn-danger" data-act="delete-record">删除记录</button>
+    </div>
+    <form class="card stack" id="record-form">
+      <div class="grid-3">
+        <label>标题<input id="record-title" name="title" value="${esc(record.title)}"></label>
+        <label>日期<input id="record-date" name="record_date" type="date" value="${esc(record.record_date || today())}"></label>
+        <label>状态<select id="record-status" name="status">${options(["计划中", "进行中", "已完成", "失败需重做"].map((item) => ({ value: item, label: item })), record.status || "计划中")}</select></label>
+      </div>
+      <label>目的<textarea id="record-objective" name="objective">${esc(record.objective || "")}</textarea></label>
+      <label>方案<textarea id="record-protocol" name="protocol">${esc(record.protocol || "")}</textarea></label>
+      <div><strong>步骤</strong><div id="record-steps">${recordStepsHtml()}</div><button type="button" class="btn-ghost small" data-act="add-step">添加步骤</button></div>
+      <div><strong>样本</strong>${pickerHtml("record")}<div id="picked-record">${addedRows("record")}</div></div>
+      <div><strong>试剂</strong><label>从台账搜索<input id="reagent-query" placeholder="名称、货号、CAS" autocomplete="off"></label><div id="reagent-hits"></div><div id="record-reagents">${recordReagentHtml()}</div></div>
+      <label>结果<textarea id="record-results" name="results">${esc(record.results || "")}</textarea></label>
+      <div><strong>结果表</strong><div id="record-table">${recordTableHtml()}</div><div class="row"><button type="button" class="btn-ghost small" data-act="add-result-column">加一列</button><button type="button" class="btn-ghost small" data-act="add-result-row">加一行</button></div></div>
+      <label>结论<textarea id="record-conclusion" name="conclusion">${esc(record.conclusion || "")}</textarea></label>
+      <label>附件路径，每行一个<textarea id="record-attachments">${esc((record.attachments || []).join("\n"))}</textarea></label>
+      <div class="row"><button type="button" class="btn" data-act="save-record">保存</button><button type="button" class="btn-ghost" data-act="export-record">导出 PDF</button><button type="button" class="btn-ghost" data-act="open-attachment">打开第一条附件</button></div>
+    </form>`;
+}
 function renderWorkflow() {
   const workflow = currentWorkflow();
   main().innerHTML = `
@@ -939,11 +1042,14 @@ function candidateLots(kind) {
     if (kind === "rna" && !["stock", "aliquot", "derived"].includes(lot.level)) return false;
     if (kind === "rt" && (lot.level !== "rna" || lot.workflow_id !== state.workflowId)) return false;
     if (kind === "qpcr" && (lot.level !== "cdna" || lot.workflow_id !== state.workflowId)) return false;
+    if (kind === "record" && !["stock", "aliquot", "derived"].includes(lot.level)) return false;
     return (lot.remaining_ul || 0) + reservedAmount(lot.id) > 0;
   }).slice().sort((a, b) => (sampleOf(a.sample_id)?.code || "").localeCompare(sampleOf(b.sample_id)?.code || "", "zh", { numeric: true }) || a.lot_code.localeCompare(b.lot_code, "zh", { numeric: true }));
 }
 function selectedItems(kind) {
-  return kind === "qpcr" ? (state.qpcrDraft?.lines || []) : state.added[kind];
+  if (kind === "qpcr") return state.qpcrDraft?.lines || [];
+  if (kind === "record") return state.recordDraft?.inputs || [];
+  return state.added[kind] || [];
 }
 function refreshPicked(kind) {
   const box = $(`#picked-${kind}`);
@@ -969,8 +1075,8 @@ function addedRows(kind) {
     const lot = state.project.lots.find((entry) => entry.id === item.lot_id);
     const extra = kind === "rna"
       ? `<input data-added-field="conc" type="number" min="0" step="any" value="${esc(item.conc || "")}" placeholder="浓度 ng/μL">`
-      : kind === "qpcr"
-        ? `<input data-use="${index}" type="number" min="0" step="any" value="${esc(item.use || "")}" placeholder="取用 μL，可空">`
+      : kind === "record"
+        ? `<span class="qty-pair"><input data-added-field="amount" type="number" min="0" step="any" value="${esc(item.amount || "")}" placeholder="用量"><select data-added-field="unit">${unitOptions(item.unit || lot?.unit || "μL")}</select></span>`
         : "";
     return `<div class="added-row" data-added-kind="${kind}" data-added-index="${index}">
       <strong>${esc(sampleOf(item.sample_id)?.code || "")}</strong>
@@ -1705,6 +1811,7 @@ function closeSheet() {
 function show() {
   syncNav();
   if (state.workflowId && state.project) renderWorkflow();
+  else if (state.recordId && state.project) renderRecord();
   else if (state.project) renderProject();
   else if (state.view === "settings") renderSettings();
   else if (state.view === "projects") renderProjects();
@@ -2002,11 +2109,38 @@ const actions = {
     toast("已入库");
   },
   async "add-workflow"() {
-    await api("POST", `/api/projects/${state.project.project.id}/workflows`, { name: $("#workflow-name").value, kind: $("#workflow-kind").value });
+    const created = await api("POST", `/api/projects/${state.project.project.id}/workflows`, { name: $("#workflow-name").value, kind: $("#workflow-kind").value });
     await reloadProject();
+    if (created.entity === "record") {
+      state.workflowId = null;
+      state.recordId = created.id;
+      state.recordDraft = null;
+    } else {
+      state.recordId = null;
+      state.recordDraft = null;
+      state.workflowId = created.id;
+      state.step = "rna";
+    }
+    show();
+  },
+  "open-study"(node) {
+    if (node.dataset.entity === "record") {
+      state.workflowId = null;
+      state.recordId = Number(node.dataset.id);
+      state.recordDraft = null;
+    } else {
+      state.recordId = null;
+      state.recordDraft = null;
+      state.workflowId = Number(node.dataset.id);
+      state.step = "rna";
+      state.qpcrDraft = null;
+      state.editRun = null;
+      state.added = { rna: [], rt: [] };
+    }
     show();
   },
   "open-workflow"(node) {
+    state.recordId = null;
     state.workflowId = Number(node.dataset.id);
     state.step = "rna";
     state.qpcrDraft = null;
@@ -2014,7 +2148,103 @@ const actions = {
     state.added = { rna: [], rt: [] };
     show();
   },
-  "back-project"() { state.workflowId = null; state.section = "studies"; state.qpcrDraft = null; show(); },
+  "back-project"() {
+    state.workflowId = null;
+    state.recordId = null;
+    state.recordDraft = null;
+    state.section = "studies";
+    state.qpcrDraft = null;
+    show();
+  },
+  "add-step"() {
+    syncRecord();
+    state.recordDraft.steps.push({ text: "", done: false });
+    $("#record-steps").innerHTML = recordStepsHtml();
+  },
+  "remove-step"(node) {
+    syncRecord();
+    state.recordDraft.steps.splice(Number(node.dataset.index), 1);
+    $("#record-steps").innerHTML = recordStepsHtml();
+  },
+  "add-result-column"() {
+    syncRecord();
+    state.recordDraft.columns.push("新列");
+    state.recordDraft.rows = state.recordDraft.rows.map((row) => [...row, ""]);
+    $("#record-table").innerHTML = recordTableHtml();
+  },
+  "add-result-row"() {
+    syncRecord();
+    state.recordDraft.rows.push(state.recordDraft.columns.map(() => ""));
+    $("#record-table").innerHTML = recordTableHtml();
+  },
+  "remove-result-row"(node) {
+    syncRecord();
+    state.recordDraft.rows.splice(Number(node.dataset.index), 1);
+    $("#record-table").innerHTML = recordTableHtml();
+  },
+  "add-record-reagent"(node) {
+    syncRecord();
+    const reagentId = Number(node.dataset.id);
+    if (!state.recordDraft.reagents.some((item) => item.reagent_id === reagentId)) {
+      state.recordDraft.reagents.push({ reagent_id: reagentId, amount: "", unit: "μL" });
+    }
+    $("#record-reagents").innerHTML = recordReagentHtml();
+    $("#reagent-hits").innerHTML = "";
+    $("#reagent-query").value = "";
+  },
+  "remove-record-reagent"(node) {
+    syncRecord();
+    state.recordDraft.reagents.splice(Number(node.dataset.index), 1);
+    $("#record-reagents").innerHTML = recordReagentHtml();
+  },
+  async "save-record"() {
+    syncAdded("record");
+    syncRecord();
+    const draft = state.recordDraft;
+    const record = state.project.records.find((item) => item.id === state.recordId);
+    const payload = {
+      kind: record.kind,
+      title: $("#record-title").value,
+      record_date: $("#record-date").value,
+      status: $("#record-status").value,
+      objective: $("#record-objective").value,
+      protocol: $("#record-protocol").value,
+      results: $("#record-results").value,
+      conclusion: $("#record-conclusion").value,
+      steps: draft.steps,
+      results_table: { columns: draft.columns, rows: draft.rows },
+      attachments: $("#record-attachments").value.split(/\n/).map((item) => item.trim()).filter(Boolean),
+      inputs: draft.inputs.filter((item) => item.amount !== "" && item.amount !== null).map((item) => ({
+        lot_id: item.lot_id, amount: item.amount, unit: item.unit,
+      })),
+      reagents: draft.reagents.filter((item) => item.amount !== "" && item.amount !== null).map((item) => ({
+        reagent_id: item.reagent_id, amount: item.amount, unit: item.unit,
+      })),
+    };
+    await api("PUT", `/api/records/${state.recordId}`, payload);
+    state.recordDraft = null;
+    await reloadProject();
+    show();
+    toast("实验记录已保存");
+  },
+  async "delete-record"() {
+    if (!confirm("删除这条记录，并退回扣掉的样本和试剂？")) return;
+    await api("DELETE", `/api/records/${state.recordId}`);
+    state.recordId = null;
+    state.recordDraft = null;
+    await reloadProject();
+    state.section = "studies";
+    show();
+  },
+  async "export-record"() {
+    const result = await api("POST", `/api/records/${state.recordId}/export`, {});
+    toast(`PDF 已保存：${result.folder}\\${result.name}`);
+  },
+  async "open-attachment"() {
+    const path = $("#record-attachments").value.split(/\n/).map((item) => item.trim()).find(Boolean);
+    if (!path) throw new Error("先填写附件路径");
+    await api("POST", "/api/open-path", { path });
+  },
   async "delete-workflow"() {
     if (!confirm("删除这个流程及其提取、反转录和孔板，并退回已扣体积？")) return;
     await api("DELETE", `/api/workflows/${state.workflowId}`);
@@ -2040,6 +2270,10 @@ const actions = {
   "open-picker"(node) {
     const kind = node.dataset.picker;
     if (kind === "qpcr") ensureDraft();
+    if (kind === "record") {
+      syncAdded("record");
+      syncRecord();
+    }
     state.pickKind = kind;
     state.pickIds = new Set(selectedItems(kind).map((item) => item.lot_id));
     openSheet(pickerSheet(kind));
@@ -2063,9 +2297,11 @@ const actions = {
         const mates = state.project.lots.filter((entry) => entry.sample_id === lot.sample_id && entry.level === "cdna" && entry.workflow_id === state.workflowId);
         return { lot_id: id, sample_id: lot.sample_id, label: plateLabel(lot, mates), group_name: sampleOf(lot.sample_id)?.group_code || "", use: "" };
       }
+      if (kind === "record") return { lot_id: id, sample_id: lot.sample_id, amount: "", unit: lot.unit || "μL" };
       return { lot_id: id, sample_id: lot.sample_id, conc: "" };
     });
     if (kind === "qpcr") state.qpcrDraft.lines = next;
+    else if (kind === "record") state.recordDraft.inputs = next;
     else state.added[kind] = next;
     closeSheet();
     refreshPicked(kind);
@@ -2169,6 +2405,7 @@ const actions = {
     const kind = node.dataset.picker;
     const index = Number(node.dataset.index);
     if (kind === "qpcr") state.qpcrDraft.lines.splice(index, 1);
+    else if (kind === "record") state.recordDraft.inputs.splice(index, 1);
     else state.added[kind].splice(index, 1);
     refreshPicked(kind);
   },
@@ -2400,6 +2637,8 @@ document.body.addEventListener("click", async (event) => {
     state.view = nav.dataset.nav;
     state.project = null;
     state.workflowId = null;
+    state.recordId = null;
+    state.recordDraft = null;
     show();
     return;
   }
@@ -2425,7 +2664,7 @@ document.body.addEventListener("change", (event) => {
   if (event.target.dataset.addedField) {
     const row = event.target.closest("[data-added-index]");
     const kind = row.dataset.addedKind;
-    const item = (kind === "qpcr" ? state.qpcrDraft.lines : state.added[kind])[Number(row.dataset.addedIndex)];
+    const item = (kind === "qpcr" ? state.qpcrDraft.lines : kind === "record" ? state.recordDraft.inputs : state.added[kind])[Number(row.dataset.addedIndex)];
     if (item) item[event.target.dataset.addedField] = event.target.dataset.addedField === "lot_id" ? Number(event.target.value) : event.target.value;
   }
   if (event.target.id === "batch-codes") {
@@ -2476,6 +2715,14 @@ document.body.addEventListener("change", (event) => {
   }
 });
 document.body.addEventListener("input", (event) => {
+  if (event.target.id === "reagent-query") {
+    if (event.isComposing) return;
+    const query = event.target.value.trim().toLowerCase();
+    const hits = !query ? [] : visibleReagents().filter((item) => reagentMatches(item, query)).slice(0, 8);
+    const box = $("#reagent-hits");
+    if (box) box.innerHTML = hits.map((item) => `<button type="button" class="btn-ghost small" data-act="add-record-reagent" data-id="${item.id}">${esc(item.name)}</button>`).join(" ");
+    return;
+  }
   if (event.target.id === "ledger-search") {
     if (event.isComposing) return;
     renderLedgerRows();
