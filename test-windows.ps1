@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$Zip)
+﻿param([Parameter(Mandatory=$true)][string]$Zip)
 $ErrorActionPreference = 'Stop'
 $zipPath = (Resolve-Path -LiteralPath $Zip).Path
 $test = Join-Path ([IO.Path]::GetTempPath()) ('实验登记本 验收 ' + [guid]::NewGuid().ToString('N'))
@@ -74,6 +74,14 @@ function Close-TestApp {
                 throw 'The tested app did not close normally.'
             }
         }
+    }
+}
+function HttpStatus($uri, $method, $body) {
+    try {
+        return [int](Invoke-WebRequest -Uri $uri -Method $method -ContentType 'application/json' -Body $body -UseBasicParsing).StatusCode
+    } catch {
+        if ($_.Exception.Response) { return [int]$_.Exception.Response.StatusCode }
+        throw
     }
 }
 function Rest($path, $body, $method = "Post") {
@@ -166,8 +174,8 @@ try {
     $changed = Rest 'export-settings' @{ export_directory = $custom } 'Put'
     if ($changed.is_default -or $changed.directory -ne $custom) { throw 'Custom folder did not save.' }
     if ((Get-FileHash -LiteralPath $opts).Hash -ne $optionsHash) { throw 'Shared options changed.' }
-    $invalid = Invoke-WebRequest -Uri "$script:url/api/export-settings" -Method Put -ContentType 'application/json' -Body '{"export_directory":"relative\\no"}' -SkipHttpErrorCheck
-    if ($invalid.StatusCode -ne 400) { throw 'Invalid path was accepted.' }
+    $invalidCode = HttpStatus "$script:url/api/export-settings" 'Put' '{"export_directory":"relative\\no"}'
+    if ($invalidCode -ne 400) { throw 'Invalid path was accepted.' }
     $export = Rest "runs/$($saved.id)/export-analysis" @{}
     if ($export.folder -ne $custom) { throw 'The PNG/CSV pair did not use the custom folder.' }
     $before = (Get-FileHash -LiteralPath (Join-Path $custom $export.png)).Hash
@@ -209,8 +217,8 @@ try {
     New-Item -ItemType Directory -Path $missingLater | Out-Null
     [void](Rest 'export-settings' @{ export_directory = $missingLater } 'Put')
     Rename-Item -LiteralPath $missingLater -NewName '已经移走'
-    $missing = Invoke-WebRequest -Uri "$script:url/api/runs/$($saved.id)/export-analysis" -Method Post -ContentType 'application/json' -Body '{}' -SkipHttpErrorCheck
-    if ($missing.StatusCode -ne 400 -or (Test-Path -LiteralPath $missingLater)) { throw 'Missing custom folder failed silently or got recreated.' }
+    $missingCode = HttpStatus "$script:url/api/runs/$($saved.id)/export-analysis" 'Post' '{}'
+    if ($missingCode -ne 400 -or (Test-Path -LiteralPath $missingLater)) { throw 'Missing custom folder failed silently or got recreated.' }
     $reset = Rest 'export-settings' @{ export_directory = $null } 'Put'
     if (!$reset.is_default -or $reset.directory -ne $expectedDefault) {throw 'Reset to default failed.'}
     $afterReset = Rest "runs/$($saved.id)/export-analysis" @{}
