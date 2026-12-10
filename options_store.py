@@ -15,13 +15,31 @@ DEFAULTS = {
         {"id": "primer", "label": "引物"},
         {"id": "general", "label": "一般试剂"},
         {"id": "antibody", "label": "抗体"},
+        {"id": "consumable", "label": "耗材"},
+        {"id": "cell_line", "label": "细胞系/菌株"},
+        {"id": "enzyme", "label": "酶/蛋白"},
+        {"id": "plasmid", "label": "质粒/载体"},
+        {"id": "chemical", "label": "化学品/危化品"},
+        {"id": "standard", "label": "标准品/对照品"},
+        {"id": "medium", "label": "培养基/血清"},
+        {"id": "diet", "label": "动物饲料"},
+        {"id": "exposure", "label": "受试物/暴露物"},
     ],
-    "storage_conditions": ["常温", "4℃", "-20℃", "-80℃"],
+    "storage_conditions": ["常温", "4℃", "-20℃", "-80℃", "液氮", "干燥", "危化品柜"],
     "kit_uses": [
         {"id": "rna_extract", "label": "RNA提取"},
         {"id": "rt", "label": "逆转录"},
         {"id": "qpcr", "label": "qPCR"},
         {"id": "other", "label": "其他"},
+        {"id": "wb", "label": "WB"},
+        {"id": "elisa", "label": "ELISA"},
+        {"id": "ihc_if", "label": "IHC/IF"},
+        {"id": "cell_culture", "label": "细胞培养"},
+        {"id": "biochem", "label": "生化检测"},
+        {"id": "dna_extract", "label": "DNA提取"},
+        {"id": "pcr", "label": "PCR"},
+        {"id": "flow", "label": "流式"},
+        {"id": "stain", "label": "染色"},
     ],
     "project_types": ["人群", "动物", "细胞"],
     "workflow_types": [{"id": "qpcr", "label": "qPCR"}],
@@ -40,6 +58,15 @@ KNOWN_USE_IDS = {
     "逆转录": "rt",
     "qPCR": "qpcr",
     "其他": "other",
+    "WB": "wb",
+    "ELISA": "elisa",
+    "IHC/IF": "ihc_if",
+    "细胞培养": "cell_culture",
+    "生化检测": "biochem",
+    "DNA提取": "dna_extract",
+    "PCR": "pcr",
+    "流式": "flow",
+    "染色": "stain",
 }
 
 
@@ -202,6 +229,35 @@ def _sync_use_labels(connection, old_uses, new_uses):
         used = _reagents_using(connection, item_id, label)
         if used:
             raise ValueError(f"还有 {used} 条试剂使用「{label}」，不能删除")
+
+
+def _append_missing_pairs(current, defaults):
+    rows = [dict(item) for item in current]
+    known_ids = {item["id"] for item in rows}
+    known_labels = {item["label"] for item in rows}
+    for item in defaults:
+        if item["id"] in known_ids or item["label"] in known_labels:
+            continue
+        rows.append({"id": item["id"], "label": item["label"]})
+        known_ids.add(item["id"])
+        known_labels.add(item["label"])
+    return rows
+
+
+def fill_defaults():
+    """只追加缺失的默认项，不改用户已经写过的名称。"""
+    current = load_options()
+    current["reagent_categories"] = _append_missing_pairs(
+        current["reagent_categories"], DEFAULTS["reagent_categories"]
+    )
+    storage = list(current["storage_conditions"])
+    for label in DEFAULTS["storage_conditions"]:
+        if label not in storage:
+            storage.append(label)
+    current["storage_conditions"] = storage
+    current["kit_uses"] = _append_missing_pairs(current["kit_uses"], DEFAULTS["kit_uses"])
+    OPTIONS_PATH.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
+    return current
 
 
 def apply_options(connection, payload):

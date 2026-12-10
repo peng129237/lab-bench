@@ -142,6 +142,8 @@ button.sample-tile:active { transform: scale(0.96); }
 .analysis-plates .choice { grid-template-columns: 18px 1fr; }
 .check { display: inline-flex; align-items: center; gap: 6px; margin-right: 12px; }
 .analysis-plot { width: min(100%, 980px); height: auto; background: white; border: 1px solid var(--line); border-radius: 10px; }
+.checks { display: flex; flex-wrap: wrap; gap: 8px 14px; margin-top: 4px; }
+.checks label, label.check { flex-direction: row; align-items: center; gap: 6px; color: var(--ink); font-size: 14px; }
 .choice { display: grid; grid-template-columns: 18px 1fr 88px; gap: 6px; align-items: center; color: var(--ink); font-size: 14px; }
 .choice input[type="text"], .choice input[type="number"] { min-height: 32px; }
 .plate-tray { background: var(--tray); border-radius: 18px; padding: 14px; }

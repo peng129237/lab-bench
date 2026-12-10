@@ -1,0 +1,103 @@
+"""试剂分类的专属字段。旧四类仍写入原列，新分类写入 extra_json。"""
+
+from __future__ import annotations
+
+
+def _column(name, label, kind="text", placeholder="", options=None):
+    field = {"name": name, "label": label, "type": kind, "store": "column"}
+    if placeholder:
+        field["placeholder"] = placeholder
+    if options:
+        field["options"] = list(options)
+    return field
+
+
+def _extra(name, label, kind="text", placeholder="", options=None):
+    field = {"name": name, "label": label, "type": kind, "store": "extra"}
+    if placeholder:
+        field["placeholder"] = placeholder
+    if options:
+        field["options"] = list(options)
+    return field
+
+
+CATEGORY_FIELDS = {
+    "kit": [],
+    "primer": [
+        _column("gene", "基因"),
+        _column("product_bp", "产物 bp"),
+        _column("seq_f", "正向序列"),
+        _column("seq_r", "反向序列"),
+        _column("primer_source", "来源"),
+        _column("purification", "纯化", placeholder="HAP"),
+        _column("conc_note", "浓度备注", placeholder="100 μM 母液"),
+    ],
+    "general": [
+        _column("spec_note", "规格", placeholder="500 mL"),
+    ],
+    "antibody": [
+        _column("target", "靶标"),
+        _column("clone_id", "克隆号"),
+        _column("host", "宿主", placeholder="兔"),
+    ],
+    "consumable": [
+        _extra("spec", "规格", placeholder="96 孔板"),
+        _extra("material", "材质"),
+        _extra("sterile", "无菌", "select", options=["是", "否", "未知"]),
+    ],
+    "cell_line": [
+        _extra("organism", "物种"),
+        _extra("tissue", "组织来源"),
+        _extra("passage", "代次"),
+        _extra("culture_note", "培养备注", "textarea"),
+    ],
+    "enzyme": [
+        _extra("activity", "活性/比活"),
+        _extra("source_org", "来源"),
+        _extra("mw", "分子量"),
+    ],
+    "plasmid": [
+        _extra("backbone", "骨架"),
+        _extra("resistance", "抗性"),
+        _extra("insert_name", "插入片段"),
+        _extra("size_bp", "大小 bp", "number"),
+    ],
+    "chemical": [
+        _extra("purity", "纯度"),
+        _extra("formula", "分子式"),
+        _extra("concentration", "浓度"),
+    ],
+    "standard": [
+        _extra("purity", "纯度"),
+        _extra("certified_value", "标示值"),
+        _extra("solvent", "溶剂"),
+    ],
+    "medium": [
+        _extra("serum", "血清/添加"),
+        _extra("volume_spec", "规格", placeholder="500 mL"),
+        _extra("additive", "添加物"),
+    ],
+    "diet": [
+        _extra("formula_code", "配方编号"),
+        _extra("energy", "能量"),
+        _extra("treatment", "处理", placeholder="辐照"),
+    ],
+    "exposure": [
+        _extra("particle_size", "粒径", placeholder="25 nm"),
+        _extra("crystal", "晶型", placeholder="锐钛矿"),
+        _extra("disperse_medium", "分散介质"),
+        _extra("disperse_method", "分散方法", placeholder="超声"),
+        _extra("surface", "表面修饰"),
+    ],
+}
+
+SPECIFIC_COLUMNS = [
+    "gene", "seq_f", "seq_r", "product_bp", "primer_source", "purification", "conc_note",
+    "spec_note", "target", "clone_id", "host",
+]
+
+
+def fields_for(category_id):
+    if category_id in CATEGORY_FIELDS:
+        return CATEGORY_FIELDS[category_id]
+    return CATEGORY_FIELDS["general"]

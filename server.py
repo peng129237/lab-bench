@@ -22,6 +22,7 @@ import calc
 import export_settings
 import options_store
 import pdf_export
+import reagent_schema
 import release_update
 
 ROOT = Path(__file__).resolve().parent
@@ -31,7 +32,7 @@ DB_PATH = DATA / "lab.sqlite"
 LOCK = threading.Lock()
 
 EFFECTS = ("尚未使用", "能用", "不好用", "不能用")
-REAGENT_STATUS = ("未开封", "使用中", "用完")
+REAGENT_STATUS = ("未开封", "使用中", "快用完", "用完", "已过期", "报废", "借出")
 CODE_RE = re.compile(r"^[A-Za-z0-9]{1,6}$")
 
 
@@ -90,6 +91,21 @@ def schema(connection):
             effect_note TEXT DEFAULT '',
             kit_for TEXT DEFAULT '',
             uses TEXT DEFAULT '',
+            extra_json TEXT DEFAULT '{}',
+            expiry_date TEXT DEFAULT '',
+            open_shelf_days INTEGER,
+            supplier TEXT DEFAULT '',
+            price TEXT DEFAULT '',
+            purchaser TEXT DEFAULT '',
+            owner TEXT DEFAULT '',
+            stock_qty REAL,
+            stock_unit TEXT DEFAULT '',
+            min_qty REAL,
+            cas_no TEXT DEFAULT '',
+            hazard TEXT DEFAULT '',
+            attachments TEXT DEFAULT '[]',
+            light_protect INTEGER DEFAULT 0,
+            deleted_at TEXT DEFAULT '',
             gene TEXT DEFAULT '',
             seq_f TEXT DEFAULT '',
             seq_r TEXT DEFAULT '',
@@ -249,12 +265,14 @@ def init_db():
                     "spec_note": "",
                     "extra_info": item.get("extra_info") or "",
                 })
+            ensure_reagent_columns(connection)
             migrate_reagent_uses(connection)
         else:
             schema(connection)
             ensure_lot_unit(connection)
             ensure_block_order(connection)
             ensure_well_role(connection)
+            ensure_reagent_columns(connection)
             migrate_reagent_uses(connection)
         connection.commit()
 
@@ -281,6 +299,31 @@ def ensure_column(connection, table, column, definition):
     return True
 
 
+REAGENT_EXTRA_COLUMNS = (
+    ("uses", "TEXT DEFAULT ''"),
+    ("extra_json", "TEXT DEFAULT '{}'"),
+    ("expiry_date", "TEXT DEFAULT ''"),
+    ("open_shelf_days", "INTEGER"),
+    ("supplier", "TEXT DEFAULT ''"),
+    ("price", "TEXT DEFAULT ''"),
+    ("purchaser", "TEXT DEFAULT ''"),
+    ("owner", "TEXT DEFAULT ''"),
+    ("stock_qty", "REAL"),
+    ("stock_unit", "TEXT DEFAULT ''"),
+    ("min_qty", "REAL"),
+    ("cas_no", "TEXT DEFAULT ''"),
+    ("hazard", "TEXT DEFAULT ''"),
+    ("attachments", "TEXT DEFAULT '[]'"),
+    ("light_protect", "INTEGER DEFAULT 0"),
+    ("deleted_at", "TEXT DEFAULT ''"),
+)
+
+
+def ensure_reagent_columns(connection):
+    for column, definition in REAGENT_EXTRA_COLUMNS:
+        ensure_column(connection, "reagents", column, definition)
+
+
 def migrate_reagent_uses(connection):
     ensure_column(connection, "reagents", "uses", "TEXT DEFAULT ''")
     options = options_store.load_options()
@@ -296,10 +339,47 @@ def migrate_reagent_uses(connection):
         connection.execute("UPDATE reagents SET uses=? WHERE id=?", (payload, item["id"]))
 
 
+def _json_object(value):
+    if isinstance(value, dict):
+        return value
+    if not value:
+        return {}
+    try:
+        parsed = json.loads(value)
+    except (TypeError, json.JSONDecodeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 def public_reagent(item):
     row = dict(item)
     row["uses"] = options_store.parse_uses_value(row.get("uses"))
+    row["extra"] = _json_object(row.get("extra_json"))
+    row["attachments"] = options_store.parse_uses_value(row.get("attachments"))
+    row["light_protect"] = 1 if row.get("light_protect") else 0
     return row
+
+
+def reagent_is_expired(item, on_date=None):
+    expiry = str(item.get("expiry_date") or "")[:10]
+    if len(expiry) < 10:
+        return False
+    day = (on_date or datetime.now().strftime("%Y-%m-%d"))[:10]
+    return expiry < day
+
+
+def optional_number(value, label, integer=False):
+    if value in (None, ""):
+        return None
+    try:
+        number = int(value) if integer else float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label}要是数字") from exc
+    if isinstance(number, float) and not math.isfinite(number):
+        raise ValueError(f"{label}要是数字")
+    if number < 0:
+        raise ValueError(f"{label}不能为负")
+    return number
 
 
 def _use_ids_from_body(body, options):
@@ -344,11 +424,28 @@ def reagent_fields(body):
         raise ValueError("状态或使用效果无效")
     kind = options_store.category_id(options, category)
     use_ids, catalog = _use_ids_from_body(body, options)
-    if kind == "kit" and not use_ids:
-        raise ValueError("选择试剂盒用途")
-    if kind != "kit":
-        use_ids = []
     kit_for = catalog[use_ids[0]] if use_ids else ""
+    stock_unit = text(body.get("stock_unit"))
+    if stock_unit and stock_unit not in options_store.labels(options, "quantity_units"):
+        raise ValueError("选择库存单位")
+    specific = {column: "" for column in reagent_schema.SPECIFIC_COLUMNS}
+    extra = {}
+    for field in reagent_schema.fields_for(kind):
+        value = text(body.get(field["name"]))
+        if field["name"] in {"seq_f", "seq_r"}:
+            value = value.upper()
+        if field.get("store") == "extra":
+            extra[field["name"]] = value
+        else:
+            specific[field["name"]] = value
+    attachments = body.get("attachments") if isinstance(body.get("attachments"), list) else []
+    attachment_paths = []
+    for item in attachments:
+        path = text(item)
+        if path and path not in attachment_paths:
+            attachment_paths.append(path)
+        if len(attachment_paths) > 40:
+            raise ValueError("附件路径太多")
     return {
         "category": category,
         "name": name,
@@ -358,24 +455,28 @@ def reagent_fields(body):
         "storage": storage,
         "arrival_date": text(body.get("arrival_date")),
         "open_date": text(body.get("open_date")),
+        "expiry_date": text(body.get("expiry_date")),
+        "open_shelf_days": optional_number(body.get("open_shelf_days"), "开封后有效天数", integer=True),
         "location": text(body.get("location")),
+        "supplier": text(body.get("supplier")),
+        "price": text(body.get("price")),
+        "purchaser": text(body.get("purchaser")),
+        "owner": text(body.get("owner")),
+        "stock_qty": optional_number(body.get("stock_qty"), "库存"),
+        "stock_unit": stock_unit,
+        "min_qty": optional_number(body.get("min_qty"), "最低库存"),
+        "cas_no": text(body.get("cas_no")),
+        "hazard": text(body.get("hazard")),
+        "attachments": json.dumps(attachment_paths, ensure_ascii=False),
+        "light_protect": 1 if body.get("light_protect") in (1, True, "1", "true", "on") else 0,
         "status": status,
         "quantity_note": text(body.get("quantity_note")),
         "effect": effect,
         "effect_note": text(body.get("effect_note")),
         "kit_for": kit_for,
         "uses": json.dumps(use_ids, ensure_ascii=False),
-        "gene": text(body.get("gene")),
-        "seq_f": text(body.get("seq_f")).upper(),
-        "seq_r": text(body.get("seq_r")).upper(),
-        "product_bp": text(body.get("product_bp")),
-        "primer_source": text(body.get("primer_source")),
-        "purification": text(body.get("purification")),
-        "conc_note": text(body.get("conc_note")),
-        "target": text(body.get("target")),
-        "clone_id": text(body.get("clone_id")),
-        "host": text(body.get("host")),
-        "spec_note": text(body.get("spec_note")),
+        "extra_json": json.dumps(extra, ensure_ascii=False),
+        **specific,
         "extra_info": text(body.get("extra_info")),
     }
 
@@ -1472,6 +1573,8 @@ def dispatch(method, path, body):
                 "reagents": [public_reagent(item) for item in rows(connection, "SELECT * FROM reagents ORDER BY id DESC")],
                 "projects": project_list(connection),
                 "options": options_store.load_options(),
+                "reagent_schema": reagent_schema.CATEGORY_FIELDS,
+                "reagent_status": list(REAGENT_STATUS),
                 "export_settings": export_settings.status(),
                 "release_update": release_update.status(DATA),
             }
@@ -1494,6 +1597,8 @@ def dispatch(method, path, body):
             saved = options_store.apply_options(connection, body)
             connection.commit()
             return saved
+    if parts == ["api", "options", "fill-defaults"] and method == "POST":
+        return options_store.fill_defaults()
     if parts == ["api", "demo"] and method == "POST":
         with LOCK, connect() as connection:
             project_id = load_demo(connection)

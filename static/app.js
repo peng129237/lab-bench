@@ -17,7 +17,7 @@ const COLUMNS = [
 ];
 const CATEGORIES = ["试剂盒", "引物", "一般试剂", "抗体"];
 const STORAGES = ["常温", "4℃", "-20℃", "-80℃"];
-const STATUSES = ["未开封", "使用中", "用完"];
+const STATUSES = ["未开封", "使用中", "快用完", "用完", "已过期", "报废", "借出"];
 const EFFECTS = ["尚未使用", "能用", "不好用", "不能用"];
 const KIT_USES = [
   { id: "rna_extract", label: "RNA提取" },
@@ -39,6 +39,8 @@ const state = {
   added: { rna: [], rt: [] },
   editRun: null,
   options: null,
+  reagentSchema: null,
+  reagentStatus: null,
   exportSettings: null,
   releaseUpdate: null,
 };
@@ -48,10 +50,6 @@ function optList(key, fallback) {
 }
 function optLabels(key, fallback) {
   return optList(key, fallback).map((item) => (typeof item === "string" ? item : item.label));
-}
-function categoryKind(label) {
-  const item = (state.options?.reagent_categories || []).find((entry) => entry.label === label);
-  return { kit: "试剂盒", primer: "引物", general: "一般试剂", antibody: "抗体" }[item?.id] || "一般试剂";
 }
 function categoryId(label) {
   return (state.options?.reagent_categories || []).find((entry) => entry.label === label)?.id || "";
@@ -133,10 +131,18 @@ function colorFor(key) {
   return COLORS[hash % COLORS.length];
 }
 function pill(value) {
-  const tone = value === "能用" || value === "在库" || value === "未开封" ? "ok"
-    : value === "不好用" || value === "使用中" ? "warn"
-      : value === "不能用" || value === "已用完" || value === "用完" ? "bad" : "";
+  const ok = ["能用", "在库", "未开封", "已完成"];
+  const warn = ["不好用", "使用中", "快用完", "借出", "进行中", "计划中"];
+  const bad = ["不能用", "已用完", "用完", "已过期", "报废", "销毁", "丢失", "失败需重做"];
+  const tone = ok.includes(value) ? "ok" : warn.includes(value) ? "warn" : bad.includes(value) ? "bad" : "";
   return `<span class="pill ${tone}">${esc(value || "—")}</span>`;
+}
+function reagentExpired(item) {
+  const expiry = String(item?.expiry_date || "").slice(0, 10);
+  return expiry.length === 10 && expiry < today();
+}
+function statusChoices() {
+  return state.reagentStatus?.length ? state.reagentStatus : STATUSES;
 }
 function options(items, selected, placeholder) {
   const head = placeholder ? `<option value="">${esc(placeholder)}</option>` : "";
@@ -202,6 +208,8 @@ async function refreshLists() {
   state.reagents = data.reagents;
   state.projects = data.projects;
   state.options = data.options || state.options;
+  state.reagentSchema = data.reagent_schema || state.reagentSchema;
+  state.reagentStatus = data.reagent_status || state.reagentStatus;
   state.exportSettings = data.export_settings || state.exportSettings;
   state.releaseUpdate = data.release_update || state.releaseUpdate;
 }
@@ -241,14 +249,37 @@ function renderLedger() {
         </details>
         <label>分类<select id="filter-category">${options([{ value: "", label: "全部" }, ...optLabels("reagent_categories", CATEGORIES).map((item) => ({ value: item, label: item }))], "")}</select></label>
         <label>保存条件<select id="filter-storage">${options([{ value: "", label: "全部" }, ...optLabels("storage_conditions", STORAGES).map((item) => ({ value: item, label: item }))], "")}</select></label>
-        <label>状态<select id="filter-status">${options([{ value: "", label: "全部" }, ...STATUSES.map((item) => ({ value: item, label: item }))], "")}</select></label>
+        <label>状态<select id="filter-status">${options([{ value: "", label: "全部" }, ...statusChoices().map((item) => ({ value: item, label: item }))], "")}</select></label>
         <button type="button" class="btn right" data-act="new-reagent">新试剂</button>
       </div>
       <table><thead id="ledger-head"></thead><tbody id="ledger-body"></tbody></table>
     </section>`;
   renderLedgerRows();
 }
+function fieldsForCategory(label) {
+  const schema = state.reagentSchema || {};
+  const id = categoryId(label);
+  if (Object.prototype.hasOwnProperty.call(schema, id)) return schema[id];
+  return schema.general || [];
+}
+function kindFieldHtml(def) {
+  const placeholder = def.placeholder ? ` placeholder="${esc(def.placeholder)}"` : "";
+  if (def.type === "textarea") return `<label>${esc(def.label)}<textarea name="${esc(def.name)}"${placeholder}></textarea></label>`;
+  if (def.type === "select") {
+    const items = (def.options || []).map((item) => ({ value: item, label: item }));
+    return `<label>${esc(def.label)}<select name="${esc(def.name)}">${options(items, "", "选择")}</select></label>`;
+  }
+  const type = def.type === "number" || def.type === "date" ? def.type : "text";
+  return `<label>${esc(def.label)}<input name="${esc(def.name)}" type="${type}"${placeholder}></label>`;
+}
+function kindFieldsHtml(category) {
+  const fields = fieldsForCategory(category);
+  if (!fields.length) return "";
+  return `<div class="stack">${fields.map(kindFieldHtml).join("")}</div>`;
+}
 function reagentFormHtml() {
+  const storageLabels = optLabels("storage_conditions", STORAGES);
+  const units = optLabels("quantity_units", UNITS);
   return `<form class="stack" id="reagent-form">
         <div class="row">
           <h2 id="reagent-title" style="margin:0">新试剂</h2>
@@ -257,43 +288,53 @@ function reagentFormHtml() {
         <label>名称<input name="name" required></label>
         <div class="grid-2">
           <label>分类<select name="category" id="reagent-category">${options(optLabels("reagent_categories", CATEGORIES).map((item) => ({ value: item, label: item })), optLabels("reagent_categories", CATEGORIES)[0])}</select></label>
-          <label>保存条件<select name="storage">${options(optLabels("storage_conditions", STORAGES).map((item) => ({ value: item, label: item })), optLabels("storage_conditions", STORAGES).includes("-20℃") ? "-20℃" : optLabels("storage_conditions", STORAGES)[0])}</select></label>
+          <label>保存条件<select name="storage">${options(storageLabels.map((item) => ({ value: item, label: item })), storageLabels.includes("-20℃") ? "-20℃" : storageLabels[0])}</select></label>
         </div>
-        <div data-kind="试剂盒" class="stack">
-          <label>用途<select name="kit_for">${options(useChoices(), useChoices().some((item) => item.value === "qpcr") ? "qpcr" : useChoices()[0]?.value)}</select></label>
-          <div class="grid-2"><label>品牌<input name="brand"></label><label>货号<input name="catalog_no"></label></div>
+        <div id="reagent-kind-fields"></div>
+        <div>
+          <span class="help">实验用途，可多选</span>
+          <div class="checks">${useChoices().map((item) => `<label class="check"><input type="checkbox" name="uses" value="${esc(item.value)}">${esc(item.label)}</label>`).join("")}</div>
+        </div>
+        <div class="grid-2">
+          <label>品牌<input name="brand"></label>
+          <label>货号<input name="catalog_no"></label>
+        </div>
+        <div class="grid-2">
           <label>批号<input name="lot"></label>
+          <label>CAS<input name="cas_no"></label>
         </div>
-        <div data-kind="引物" class="stack" hidden>
-          <div class="grid-2"><label>基因<input name="gene"></label><label>产物 bp<input name="product_bp"></label></div>
-          <label>正向序列<input name="seq_f"></label>
-          <label>反向序列<input name="seq_r"></label>
-          <div class="grid-2"><label>来源<input name="primer_source"></label><label>纯化<input name="purification" placeholder="HAP"></label></div>
-          <label>浓度备注<input name="conc_note" placeholder="100 μM 母液"></label>
+        <div class="grid-2">
+          <label>供应商<input name="supplier"></label>
+          <label>价格<input name="price" placeholder="120 元"></label>
         </div>
-        <div data-kind="一般试剂" class="stack" hidden>
-          <div class="grid-2"><label>品牌<input name="brand_general"></label><label>货号<input name="catalog_general"></label></div>
-          <label>批号<input name="lot_general"></label>
-          <label>规格<input name="spec_note" placeholder="500 mL"></label>
+        <div class="grid-2">
+          <label>采购人<input name="purchaser"></label>
+          <label>保管人<input name="owner"></label>
         </div>
-        <div data-kind="抗体" class="stack" hidden>
-          <div class="grid-2"><label>靶标<input name="target"></label><label>克隆号<input name="clone_id"></label></div>
-          <div class="grid-2"><label>宿主<input name="host" placeholder="兔"></label><label>品牌<input name="brand_ab"></label></div>
-          <div class="grid-2"><label>货号<input name="catalog_ab"></label><label>批号<input name="lot_ab"></label></div>
+        <div class="grid-3">
+          <label>库存<span class="qty-pair"><input name="stock_qty" type="number" min="0" step="any"><select name="stock_unit">${unitOptions(units.includes("μL") ? "μL" : units[0], units)}</select></span></label>
+          <label>最低库存<input name="min_qty" type="number" min="0" step="any"></label>
+          <label>有效期<input name="expiry_date" type="date"></label>
         </div>
         <div class="grid-2">
           <label>到货<input type="date" name="arrival_date"></label>
           <label>开封<input type="date" name="open_date"></label>
         </div>
         <div class="grid-2">
+          <label>开封后有效天数<input name="open_shelf_days" type="number" min="0" step="1"></label>
           <label>位置<input name="location"></label>
+        </div>
+        <label class="check"><input type="checkbox" name="light_protect" value="1">避光</label>
+        <label>危险性<input name="hazard" placeholder="易燃、腐蚀"></label>
+        <div class="grid-2">
           <label>数量备注<input name="quantity_note" placeholder="1 盒"></label>
+          <label>状态<select name="status">${options(statusChoices().map((item) => ({ value: item, label: item })), "未开封")}</select></label>
         </div>
         <div class="grid-2">
-          <label>状态<select name="status">${options(STATUSES.map((item) => ({ value: item, label: item })), "未开封")}</select></label>
           <label>使用效果<select name="effect">${options(EFFECTS.map((item) => ({ value: item, label: item })), "尚未使用")}</select></label>
+          <label>效果备注<input name="effect_note"></label>
         </div>
-        <label>效果备注<input name="effect_note"></label>
+        <label>附件路径，每行一个<textarea name="attachments_text" placeholder="D:\\lab\\coa.pdf"></textarea></label>
         <label>其他信息<textarea name="extra_info"></textarea></label>
         <div class="row">
           <button type="button" class="btn-ghost" data-act="new-reagent">清空</button>
@@ -302,11 +343,17 @@ function reagentFormHtml() {
       </form>`;
 }
 function showReagentKind(category) {
-  const kind = categoryKind(category);
-  document.querySelectorAll("#reagent-form [data-kind]").forEach((node) => { node.hidden = node.dataset.kind !== kind; });
+  const box = $("#reagent-kind-fields");
+  if (box) box.innerHTML = kindFieldsHtml(category);
 }
 function field(name) {
   return $("#reagent-form").elements.namedItem(name);
+}
+function namedFields(name) {
+  const node = field(name);
+  if (!node) return [];
+  if (typeof node.length === "number" && !node.tagName) return [...node];
+  return [node];
 }
 function reagentPayload() {
   const category = field("category").value;
@@ -314,41 +361,35 @@ function reagentPayload() {
     name: field("name").value,
     category,
     storage: field("storage").value,
+    uses: namedFields("uses").filter((item) => item.checked).map((item) => item.value),
+    brand: field("brand").value,
+    catalog_no: field("catalog_no").value,
+    lot: field("lot").value,
+    cas_no: field("cas_no").value,
+    supplier: field("supplier").value,
+    price: field("price").value,
+    purchaser: field("purchaser").value,
+    owner: field("owner").value,
+    stock_qty: field("stock_qty").value,
+    stock_unit: field("stock_unit").value,
+    min_qty: field("min_qty").value,
+    expiry_date: field("expiry_date").value,
     arrival_date: field("arrival_date").value,
     open_date: field("open_date").value,
+    open_shelf_days: field("open_shelf_days").value,
     location: field("location").value,
-    status: field("status").value,
+    light_protect: field("light_protect").checked ? 1 : 0,
+    hazard: field("hazard").value,
     quantity_note: field("quantity_note").value,
+    status: field("status").value,
     effect: field("effect").value,
     effect_note: field("effect_note").value,
+    attachments: field("attachments_text").value.split(/\n/).map((item) => item.trim()).filter(Boolean),
     extra_info: field("extra_info").value,
   };
-  const kind = categoryKind(category);
-  if (kind === "试剂盒") {
-    payload.uses = field("kit_for").value ? [field("kit_for").value] : [];
-    payload.brand = field("brand").value;
-    payload.catalog_no = field("catalog_no").value;
-    payload.lot = field("lot").value;
-  } else if (kind === "引物") {
-    payload.gene = field("gene").value;
-    payload.seq_f = field("seq_f").value;
-    payload.seq_r = field("seq_r").value;
-    payload.product_bp = field("product_bp").value;
-    payload.primer_source = field("primer_source").value;
-    payload.purification = field("purification").value;
-    payload.conc_note = field("conc_note").value;
-  } else if (kind === "一般试剂") {
-    payload.brand = field("brand_general").value;
-    payload.catalog_no = field("catalog_general").value;
-    payload.lot = field("lot_general").value;
-    payload.spec_note = field("spec_note").value;
-  } else if (kind === "抗体") {
-    payload.target = field("target").value;
-    payload.clone_id = field("clone_id").value;
-    payload.host = field("host").value;
-    payload.brand = field("brand_ab").value;
-    payload.catalog_no = field("catalog_ab").value;
-    payload.lot = field("lot_ab").value;
+  for (const def of fieldsForCategory(category)) {
+    const input = field(def.name);
+    if (input) payload[def.name] = input.value;
   }
   return payload;
 }
@@ -361,36 +402,28 @@ function fillReagent(item) {
   $("#reagent-title").textContent = item ? "编辑试剂" : "新试剂";
   $("#delete-reagent").hidden = !item;
   $("#reagent-form").querySelector("[data-act=save-reagent]").textContent = item ? "保存修改" : "登记";
-  if (!item) {
-    const first = optLabels("reagent_categories", CATEGORIES)[0];
-    const storage = optLabels("storage_conditions", STORAGES);
-    assignField("category", first);
-    assignField("storage", storage.includes("-20℃") ? "-20℃" : storage[0]);
-    showReagentKind(first);
-    return;
-  }
-  ["name", "category", "storage", "arrival_date", "open_date", "location", "status", "quantity_note", "effect", "effect_note", "extra_info", "gene", "seq_f", "seq_r", "product_bp", "primer_source", "purification", "conc_note", "target", "clone_id", "host", "spec_note"].forEach((name) => assignField(name, item[name]));
-  const kind = categoryKind(item.category);
-  if (kind === "试剂盒") assignField("kit_for", usesOf(item)[0] || "");
-  if (kind === "一般试剂") {
-    assignField("brand_general", item.brand);
-    assignField("catalog_general", item.catalog_no);
-    assignField("lot_general", item.lot);
-  } else if (kind === "抗体") {
-    assignField("brand_ab", item.brand);
-    assignField("catalog_ab", item.catalog_no);
-    assignField("lot_ab", item.lot);
-  } else {
-    assignField("brand", item.brand);
-    assignField("catalog_no", item.catalog_no);
-    assignField("lot", item.lot);
-  }
-  showReagentKind(item.category);
+  const category = item?.category || optLabels("reagent_categories", CATEGORIES)[0];
+  const storageLabels = optLabels("storage_conditions", STORAGES);
+  assignField("category", category);
+  if (!item) assignField("storage", storageLabels.includes("-20℃") ? "-20℃" : storageLabels[0]);
+  showReagentKind(category);
+  if (!item) return;
+  ["name", "category", "storage", "brand", "catalog_no", "lot", "cas_no", "supplier", "price", "purchaser", "owner", "stock_qty", "stock_unit", "min_qty", "expiry_date", "arrival_date", "open_date", "open_shelf_days", "location", "hazard", "quantity_note", "status", "effect", "effect_note", "extra_info"].forEach((name) => assignField(name, item[name]));
+  const selected = new Set(usesOf(item));
+  namedFields("uses").forEach((input) => { input.checked = selected.has(input.value); });
+  field("light_protect").checked = Boolean(item.light_protect);
+  assignField("attachments_text", (item.attachments || []).join("\n"));
+  const extra = item.extra || {};
+  for (const def of fieldsForCategory(item.category)) assignField(def.name, item[def.name] ?? extra[def.name]);
 }
 function cellOf(item, id) {
   if (id === "name") return esc(item.name);
   if (id === "marker") return esc(item.gene || item.target || "—");
-  if (id === "status" || id === "effect") return pill(item[id]);
+  if (id === "status") {
+    const marker = reagentExpired(item) && item.status !== "已过期" ? pill("已过期") : "";
+    return pill(item.status) + marker;
+  }
+  if (id === "effect") return pill(item[id]);
   return esc(item[id] || "—");
 }
 function renderLedgerRows() {
@@ -1443,13 +1476,15 @@ function renderSettings() {
     <div class="stack">
       <section class="card stack" id="export-settings-card">${exportSettingsCard()}</section>
       <section class="card stack" id="release-settings-card">${releaseSettingsCard()}</section>
-      ${optionEditor("试剂分类", "试剂盒、引物、抗体会带上各自的填写项。新加的分类先按一般试剂来记。", "reagent_categories", true)}
-      ${optionEditor("保存条件", "试剂台账的筛选项。", "storage_conditions")}
-      ${optionEditor("试剂盒用途", "改显示名不会影响步骤里按用途挑选试剂盒。", "kit_uses", true)}
+      ${optionEditor("试剂分类", "内置分类有各自的填写项。自己新加的分类先按一般试剂来记。", "reagent_categories", true)}
+      ${optionEditor("保存条件", "试剂台账的筛选项。避光是试剂上的单独勾选，不写在这里。", "storage_conditions")}
+      ${optionEditor("实验用途", "所有分类都可以多选。改显示名不会影响步骤里按用途挑选试剂盒。", "kit_uses", true)}
       ${optionEditor("项目类型", "新建项目时选择。", "project_types")}
       ${optionEditor("实验流程类型", "qPCR 已有标准流程。其它名称可以先加上。", "workflow_types", true)}
       ${optionEditor("数量单位", "μL、mL、g、份要保留。可以再加单位。", "quantity_units")}
-      <div class="row"><button type="button" class="btn" data-act="save-options">保存选项</button></div>
+      <div class="row"><button type="button" class="btn" data-act="save-options">保存选项</button>
+        <button type="button" class="btn-ghost" data-act="fill-defaults">补全默认项</button></div>
+      <p class="help">补全默认项只追加当前没有的分类、保存条件和实验用途，不会改你已经写过的名称。</p>
     </div>`;
 }
 function reveal(node) {
@@ -1562,6 +1597,11 @@ const actions = {
   },
   async "reset-export-directory"() {
     await updateExportDirectory(null);
+  },
+  async "fill-defaults"() {
+    state.options = await api("POST", "/api/options/fill-defaults", {});
+    show();
+    toast("已补上缺少的默认项");
   },
   async "save-options"() {
     const payload = {};
