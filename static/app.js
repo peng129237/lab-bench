@@ -212,14 +212,46 @@ function formData(form) {
   return Object.fromEntries(new FormData(form).entries());
 }
 let toastTimer;
+let toastHideTimer;
 function toast(message, bad = false) {
   const node = $("#toast");
   node.hidden = false;
   node.textContent = message;
-  node.className = bad ? "bad" : "";
+  node.classList.toggle("bad", bad);
+  requestAnimationFrame(() => node.classList.add("show"));
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { node.hidden = true; }, 3600);
+  clearTimeout(toastHideTimer);
+  toastTimer = setTimeout(() => {
+    node.classList.remove("show");
+    toastHideTimer = setTimeout(() => { if (!node.classList.contains("show")) node.hidden = true; }, 200);
+  }, 3600);
 }
+const BUSY_ACTS = new Set([
+  "preview-analysis", "save-analysis", "save-and-export-analysis", "save-record", "export-record",
+  "save-rna", "save-rt", "save-plate", "save-reagent", "backup-now", "restore-backup",
+  "export-analysis", "pdf-draft", "pdf-run", "pdf-rt-draft",
+]);
+async function withBusy(node, work) {
+  if (!node || node.dataset.busy === "1") return;
+  node.dataset.busy = "1";
+  node.disabled = true;
+  const spinner = document.createElement("span");
+  spinner.className = "spinner";
+  spinner.setAttribute("aria-hidden", "true");
+  node.prepend(spinner);
+  try { return await work(); }
+  finally {
+    if (node.isConnected) {
+      spinner.remove();
+      node.disabled = false;
+      delete node.dataset.busy;
+    }
+  }
+}
+const ENTITY_LABELS = { reagent: "试剂", project: "项目", record: "通用记录", run: "实验步骤", workflow: "流程", sample: "样本", lot: "批次" };
+const ACTION_LABELS = { create: "新增", update: "修改", delete: "删除", restore: "恢复", aliquot: "分装", derive: "派生" };
+function entityLabel(value) { return ENTITY_LABELS[value] || value || ""; }
+function actionLabel(value) { return ACTION_LABELS[value] || value || ""; }
 async function api(method, url, body) {
   const response = await fetch(url, {
     method,
@@ -315,7 +347,7 @@ function renderLedger() {
           `<button type="button" class="btn-ghost small ${state.ledgerAlert === id ? "active" : ""}" data-act="ledger-alert" data-alert="${id}">${label} <span data-alert-count="${id}">0</span></button>`).join("")}
         <button type="button" class="btn right" data-act="new-reagent">新试剂</button>
       </div>
-      <table><thead id="ledger-head"></thead><tbody id="ledger-body"></tbody></table>
+      <div class="table-wrap"><table><thead id="ledger-head"></thead><tbody id="ledger-body"></tbody></table></div>
     </section>`;
   renderLedgerHead();
   renderLedgerRows();
@@ -387,7 +419,7 @@ function reagentFormHtml() {
         <div id="reagent-kind-fields"></div>
         <div>
           <span class="help">实验用途，可多选</span>
-          <div class="checks">${useChoices().map((item) => `<label class="check"><input type="checkbox" name="uses" value="${esc(item.value)}">${esc(item.label)}</label>`).join("")}</div>
+          <div class="use-chips">${useChoices().map((item) => `<button type="button" class="use-chip" data-act="toggle-use" data-use="${esc(item.value)}" aria-pressed="false">${esc(item.label)}</button><input type="checkbox" name="uses" value="${esc(item.value)}" hidden>`).join("")}</div>
         </div>
         <div class="grid-2">
           <label>品牌<input name="brand"></label>
@@ -513,6 +545,7 @@ function fillReagent(item) {
   ["name", "category", "storage", "brand", "catalog_no", "lot", "cas_no", "supplier", "price", "purchaser", "owner", "stock_qty", "stock_unit", "min_qty", "expiry_date", "arrival_date", "open_date", "open_shelf_days", "location", "hazard", "quantity_note", "status", "effect", "effect_note", "extra_info"].forEach((name) => assignField(name, item[name]));
   const selected = new Set(usesOf(item));
   namedFields("uses").forEach((input) => { input.checked = selected.has(input.value); });
+  syncUseChips();
   field("light_protect").checked = Boolean(item.light_protect);
   assignField("attachments_text", (item.attachments || []).join("\n"));
   const more = $("#reagent-form")?.querySelector(".form-more");
@@ -529,6 +562,14 @@ async function loadReagentUsage(id) {
   }
   const rows = await api("GET", `/api/reagents/${id}/usage`);
   box.innerHTML = `<h3>使用记录</h3>${rows.length ? `<table><thead><tr><th>日期</th><th>实验</th><th>用量</th></tr></thead><tbody>${rows.map((row) => `<tr><td>${esc(row.used_at || "—")}</td><td>${esc(row.experiment || row.note || "—")}</td><td>${esc(num(row.amount))} ${esc(row.unit || "")}${row.deducted ? "" : " · 未扣库存"}</td></tr>`).join("")}</tbody></table>` : `<p class="help">还没有使用记录。</p>`}`;
+}
+function syncUseChips() {
+  document.querySelectorAll("#reagent-form .use-chip").forEach((chip) => {
+    const box = [...namedFields("uses")].find((input) => input.value === chip.dataset.use);
+    const on = Boolean(box?.checked);
+    chip.classList.toggle("on", on);
+    chip.setAttribute("aria-pressed", on ? "true" : "false");
+  });
 }
 function reagentUseOf(run) {
   return (run?.reagent_uses || [])[0] || null;
@@ -1987,8 +2028,8 @@ async function loadDataTools() {
   if (!trashBox || !auditBox) return;
   const trash = await api("GET", "/api/trash");
   const audit = await api("GET", "/api/audit");
-  trashBox.innerHTML = trash.length ? `<table><thead><tr><th>时间</th><th>类型</th><th>内容</th><th></th></tr></thead><tbody>${trash.map((item) => `<tr><td>${esc(item.deleted_at)}</td><td>${esc(item.entity)}</td><td>${esc(item.summary)}</td><td>${item.restorable ? `<button type="button" class="btn-ghost small" data-act="restore-trash" data-id="${item.id}">恢复</button>` : "仅查看"}</td></tr>`).join("")}</tbody></table>` : `<p class="help">回收站是空的。</p>`;
-  auditBox.innerHTML = audit.length ? `<table><thead><tr><th>时间</th><th>对象</th><th>动作</th></tr></thead><tbody>${audit.slice(0, 200).map((item) => `<tr><td>${esc(item.at)}</td><td>${esc(item.entity)} ${esc(item.entity_id ?? "")}</td><td>${esc(item.action)}</td></tr>`).join("")}</tbody></table>` : `<p class="help">还没有修改日志。</p>`;
+  trashBox.innerHTML = trash.length ? `<div class="scroll-pane"><table><thead><tr><th>时间</th><th>类型</th><th>内容</th><th></th></tr></thead><tbody>${trash.map((item) => `<tr><td>${esc(item.deleted_at)}</td><td>${esc(entityLabel(item.entity))}</td><td>${esc(item.summary)}</td><td>${item.restorable ? `<button type="button" class="btn-ghost small" data-act="restore-trash" data-id="${item.id}">恢复</button>` : "仅查看"}</td></tr>`).join("")}</tbody></table></div>` : `<p class="help">回收站是空的。</p>`;
+  auditBox.innerHTML = audit.length ? `<div class="scroll-pane"><table><thead><tr><th>时间</th><th>对象</th><th>动作</th></tr></thead><tbody>${audit.slice(0, 200).map((item) => `<tr><td>${esc(item.at)}</td><td>${esc(entityLabel(item.entity))} ${esc(item.entity_id ?? "")}</td><td>${esc(actionLabel(item.action))}</td></tr>`).join("")}</tbody></table></div>` : `<p class="help">还没有修改日志。</p>`;
 }
 function templateEditor() {
   const items = state.options.material_templates || [];
@@ -2044,6 +2085,9 @@ function show() {
   else if (state.view === "settings") renderSettings();
   else if (state.view === "projects") renderProjects();
   else renderLedger();
+  const view = main();
+  view.classList.remove("view-in");
+  requestAnimationFrame(() => view.classList.add("view-in"));
 }
 
 function openLotForm(node, mode) {
@@ -2073,6 +2117,11 @@ const actions = {
     fillReagent(state.reagents.find((item) => item.id === state.reagentId));
     renderLedgerRows();
     await loadReagentUsage(state.reagentId);
+  },
+  "toggle-use"(node) {
+    const box = [...namedFields("uses")].find((input) => input.value === node.dataset.use);
+    if (box) box.checked = !box.checked;
+    syncUseChips();
   },
   "new-reagent"() {
     state.reagentId = null;
@@ -3018,7 +3067,10 @@ document.body.addEventListener("click", async (event) => {
   }
   const node = event.target.closest("[data-act]");
   if (!node || !actions[node.dataset.act]) return;
-  try { await actions[node.dataset.act](node); }
+  try {
+    if (BUSY_ACTS.has(node.dataset.act)) await withBusy(node, () => actions[node.dataset.act](node));
+    else await actions[node.dataset.act](node);
+  }
   catch (error) { toast(error.message, true); }
 });
 document.body.addEventListener("change", (event) => {
