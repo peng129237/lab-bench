@@ -364,8 +364,57 @@ def reagent_is_expired(item, on_date=None):
     expiry = str(item.get("expiry_date") or "")[:10]
     if len(expiry) < 10:
         return False
-    day = (on_date or datetime.now().strftime("%Y-%m-%d"))[:10]
-    return expiry < day
+    day = on_date.strftime("%Y-%m-%d") if hasattr(on_date, "strftime") else (on_date or datetime.now().strftime("%Y-%m-%d"))
+    return expiry < str(day)[:10]
+
+
+def _as_date(value):
+    token = str(value or "")[:10]
+    if len(token) < 10:
+        return None
+    try:
+        return datetime.strptime(token, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def reagent_alerts(item, on_date=None):
+    """与前端 reagentAlerts 同一套规则。返回 expiring/expired/low/opened。"""
+    day = on_date if hasattr(on_date, "year") else datetime.now().date()
+    flags = []
+    expiry = _as_date(item.get("expiry_date"))
+    if expiry is not None:
+        if expiry < day:
+            flags.append("expired")
+        elif expiry <= day.fromordinal(day.toordinal() + 30):
+            flags.append("expiring")
+    stock = item.get("stock_qty")
+    minimum = item.get("min_qty")
+    if stock not in (None, "") and minimum not in (None, ""):
+        try:
+            if float(stock) < float(minimum):
+                flags.append("low")
+        except (TypeError, ValueError):
+            pass
+    opened = _as_date(item.get("open_date"))
+    shelf = item.get("open_shelf_days")
+    if opened is not None and shelf not in (None, ""):
+        try:
+            if opened.toordinal() + int(shelf) < day.toordinal():
+                flags.append("opened")
+        except (TypeError, ValueError):
+            pass
+    return flags
+
+
+def reagent_matches_query(item, query):
+    needle = str(query or "").strip().lower()
+    if not needle:
+        return True
+    haystack = " ".join(str(item.get(key) or "") for key in (
+        "name", "catalog_no", "lot", "gene", "target", "cas_no", "location",
+    )).lower()
+    return needle in haystack
 
 
 def optional_number(value, label, integer=False):

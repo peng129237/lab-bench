@@ -14,6 +14,10 @@ const COLUMNS = [
   ["arrival_date", "到货", false],
   ["open_date", "开封", false],
   ["quantity_note", "数量", false],
+  ["expiry_date", "有效期", false],
+  ["stock", "库存", false],
+  ["supplier", "供应商", false],
+  ["cas_no", "CAS", false],
 ];
 const CATEGORIES = ["试剂盒", "引物", "一般试剂", "抗体"];
 const STORAGES = ["常温", "4℃", "-20℃", "-80℃"];
@@ -35,6 +39,8 @@ const state = {
   workflowId: null,
   step: "rna",
   reagentId: null,
+  ledgerQuery: "",
+  ledgerAlert: "",
   qpcrDraft: null,
   added: { rna: [], rt: [] },
   editRun: null,
@@ -144,6 +150,48 @@ function reagentExpired(item) {
 function statusChoices() {
   return state.reagentStatus?.length ? state.reagentStatus : STATUSES;
 }
+function parseDay(value) {
+  const text = String(value || "").slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) return null;
+  const [year, month, day] = text.split("-").map(Number);
+  const date = new Date(year, month - 1, day);
+  if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) return null;
+  return date;
+}
+function reagentAlerts(item, today = new Date()) {
+  const day = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+  const flags = [];
+  const expiry = parseDay(item?.expiry_date);
+  if (expiry) {
+    const limit = new Date(day);
+    limit.setDate(limit.getDate() + 30);
+    if (expiry < day) flags.push("expired");
+    else if (expiry <= limit) flags.push("expiring");
+  }
+  const stock = item?.stock_qty;
+  const minimum = item?.min_qty;
+  if (stock !== null && stock !== undefined && stock !== "" && minimum !== null && minimum !== undefined && minimum !== "" && Number(stock) < Number(minimum)) {
+    flags.push("low");
+  }
+  const opened = parseDay(item?.open_date);
+  const shelf = item?.open_shelf_days;
+  if (opened && shelf !== null && shelf !== undefined && shelf !== "") {
+    const due = new Date(opened);
+    due.setDate(due.getDate() + Number(shelf));
+    if (due < day) flags.push("opened");
+  }
+  return flags;
+}
+function reagentMatches(item, query) {
+  const needle = String(query || "").trim().toLowerCase();
+  if (!needle) return true;
+  const haystack = ["name", "catalog_no", "lot", "gene", "target", "cas_no", "location"]
+    .map((key) => item?.[key] || "").join(" ").toLowerCase();
+  return haystack.includes(needle);
+}
+function visibleReagents() {
+  return state.reagents.filter((item) => !item.deleted_at);
+}
 function options(items, selected, placeholder) {
   const head = placeholder ? `<option value="">${esc(placeholder)}</option>` : "";
   return head + items.map((item) => {
@@ -189,7 +237,7 @@ function syncNav() {
   const projectId = state.project?.project.id;
   const onList = state.view !== "ledger" && !projectId;
   $("#side-nav").innerHTML = `
-    <button type="button" data-nav="ledger" class="${state.view === "ledger" ? "active" : ""}">试剂台账</button>
+    <button type="button" data-nav="ledger" class="${state.view === "ledger" ? "active" : ""}">试剂台账${attentionCount() ? `<span class="nav-badge">${attentionCount()}</span>` : ""}</button>
     <button type="button" data-nav="settings" class="${state.view === "settings" ? "active" : ""}">选项</button>
     <a id="release-update-hint" href="${RELEASES_PAGE}" target="_blank" rel="noopener noreferrer" hidden></a>
     <div>
@@ -250,11 +298,45 @@ function renderLedger() {
         <label>分类<select id="filter-category">${options([{ value: "", label: "全部" }, ...optLabels("reagent_categories", CATEGORIES).map((item) => ({ value: item, label: item }))], "")}</select></label>
         <label>保存条件<select id="filter-storage">${options([{ value: "", label: "全部" }, ...optLabels("storage_conditions", STORAGES).map((item) => ({ value: item, label: item }))], "")}</select></label>
         <label>状态<select id="filter-status">${options([{ value: "", label: "全部" }, ...statusChoices().map((item) => ({ value: item, label: item }))], "")}</select></label>
+        <label class="search-label">搜索<input id="ledger-search" value="${esc(state.ledgerQuery)}" placeholder="名称、货号、批号、基因、CAS、位置" autocomplete="off"></label>
+        ${[["expiring", "30 天内过期"], ["expired", "已过期"], ["low", "低于最低库存"], ["opened", "开封超期"]].map(([id, label]) =>
+          `<button type="button" class="btn-ghost small ${state.ledgerAlert === id ? "active" : ""}" data-act="ledger-alert" data-alert="${id}">${label} <span data-alert-count="${id}">0</span></button>`).join("")}
         <button type="button" class="btn right" data-act="new-reagent">新试剂</button>
       </div>
       <table><thead id="ledger-head"></thead><tbody id="ledger-body"></tbody></table>
     </section>`;
+  renderLedgerHead();
   renderLedgerRows();
+}
+function attentionCount() {
+  return visibleReagents().filter((item) => reagentAlerts(item).length).length;
+}
+function updateNavBadge() {
+  const button = document.querySelector("[data-nav=ledger]");
+  if (!button) return;
+  const count = attentionCount();
+  let badge = button.querySelector(".nav-badge");
+  if (!count) {
+    if (badge) badge.remove();
+    return;
+  }
+  if (!badge) {
+    badge = document.createElement("span");
+    badge.className = "nav-badge";
+    button.append(badge);
+  }
+  badge.textContent = String(count);
+}
+function refreshAlertCounts() {
+  const counts = { expiring: 0, expired: 0, low: 0, opened: 0 };
+  for (const item of visibleReagents()) {
+    for (const flag of reagentAlerts(item)) counts[flag] += 1;
+  }
+  for (const [key, count] of Object.entries(counts)) {
+    const node = document.querySelector(`[data-alert-count="${key}"]`);
+    if (node) node.textContent = String(count);
+  }
+  updateNavBadge();
 }
 function fieldsForCategory(label) {
   const schema = state.reagentSchema || {};
@@ -419,6 +501,14 @@ function fillReagent(item) {
 function cellOf(item, id) {
   if (id === "name") return esc(item.name);
   if (id === "marker") return esc(item.gene || item.target || "—");
+  if (id === "stock") {
+    if (item.stock_qty === null || item.stock_qty === undefined || item.stock_qty === "") return "—";
+    return esc(`${num(item.stock_qty)} ${item.stock_unit || ""}`.trim());
+  }
+  if (id === "expiry_date") {
+    if (!item.expiry_date) return "—";
+    return `${esc(item.expiry_date)}${reagentExpired(item) ? ` ${pill("已过期")}` : ""}`;
+  }
   if (id === "status") {
     const marker = reagentExpired(item) && item.status !== "已过期" ? pill("已过期") : "";
     return pill(item.status) + marker;
@@ -426,17 +516,30 @@ function cellOf(item, id) {
   if (id === "effect") return pill(item[id]);
   return esc(item[id] || "—");
 }
-function renderLedgerRows() {
+function renderLedgerHead() {
   const columns = visibleColumns();
-  const category = $("#filter-category").value;
-  const storage = $("#filter-storage").value;
-  const status = $("#filter-status").value;
-  const list = state.reagents.filter((item) =>
-    (!category || item.category === category) && (!storage || item.storage === storage) && (!status || item.status === status));
-  $("#ledger-head").innerHTML = `<tr>${columns.map(([, label]) => `<th>${label}</th>`).join("")}</tr>`;
-  $("#ledger-body").innerHTML = list.map((item) => `<tr class="clickable ${item.id === state.reagentId ? "active" : ""}" data-act="edit-reagent" data-id="${item.id}">
+  const head = $("#ledger-head");
+  if (head) head.innerHTML = `<tr>${columns.map(([, label]) => `<th>${label}</th>`).join("")}</tr>`;
+}
+function renderLedgerRows() {
+  const body = $("#ledger-body");
+  if (!body) return;
+  const columns = visibleColumns();
+  const category = $("#filter-category")?.value || "";
+  const storage = $("#filter-storage")?.value || "";
+  const status = $("#filter-status")?.value || "";
+  const query = $("#ledger-search")?.value ?? state.ledgerQuery;
+  state.ledgerQuery = query;
+  const list = visibleReagents().filter((item) =>
+    (!category || item.category === category)
+    && (!storage || item.storage === storage)
+    && (!status || item.status === status)
+    && reagentMatches(item, query)
+    && (!state.ledgerAlert || reagentAlerts(item).includes(state.ledgerAlert)));
+  body.innerHTML = list.map((item) => `<tr class="clickable ${reagentAlerts(item).length ? "attention" : ""} ${item.id === state.reagentId ? "active" : ""}" data-act="edit-reagent" data-id="${item.id}">
     ${columns.map(([id]) => `<td>${cellOf(item, id)}</td>`).join("")}
   </tr>`).join("") || `<tr><td colspan="${columns.length}">没有符合筛选的试剂。</td></tr>`;
+  refreshAlertCounts();
 }
 
 function renderProjects() {
@@ -1598,6 +1701,14 @@ const actions = {
   async "reset-export-directory"() {
     await updateExportDirectory(null);
   },
+  "ledger-alert"(node) {
+    const key = node.dataset.alert;
+    state.ledgerAlert = state.ledgerAlert === key ? "" : key;
+    document.querySelectorAll("[data-alert]").forEach((button) => {
+      button.classList.toggle("active", button.dataset.alert === state.ledgerAlert);
+    });
+    renderLedgerRows();
+  },
   async "fill-defaults"() {
     state.options = await api("POST", "/api/options/fill-defaults", {});
     show();
@@ -2142,6 +2253,7 @@ document.body.addEventListener("change", (event) => {
     const saved = columnState();
     saved[event.target.dataset.col] = event.target.checked;
     localStorage.setItem("lab-bench-columns", JSON.stringify(saved));
+    renderLedgerHead();
     renderLedgerRows();
   }
   if (event.target.dataset.pickerGroup !== undefined) {
@@ -2202,9 +2314,17 @@ document.body.addEventListener("change", (event) => {
   }
 });
 document.body.addEventListener("input", (event) => {
+  if (event.target.id === "ledger-search") {
+    if (event.isComposing) return;
+    renderLedgerRows();
+    return;
+  }
   if (event.target.id !== "batch-codes" || !$("#batch-count")) return;
   try { $("#batch-count").textContent = `将处理 ${expandCodes(event.target.value).length} 个编号`; }
   catch (error) { $("#batch-count").textContent = error.message; }
+});
+document.body.addEventListener("compositionend", (event) => {
+  if (event.target.id === "ledger-search") renderLedgerRows();
 });
 document.body.addEventListener("submit", (event) => event.preventDefault());
 document.body.addEventListener("keydown", (event) => {

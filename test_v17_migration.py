@@ -1,6 +1,7 @@
 """v1.7 试剂列迁移与分类字段。只用临时库。"""
 
 from contextlib import closing, contextmanager
+from datetime import date
 import json
 import sqlite3
 import tempfile
@@ -205,6 +206,26 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(general["spec_note"], "500 mL")
             self.assertEqual(general["uses"], ["wb"])
             self.assertEqual(general["kit_for"], "WB")
+
+    def test_alert_flags_and_search(self):
+        day = date(2026, 6, 15)
+        self.assertEqual(server.reagent_alerts({"expiry_date": "2026-06-01"}, day), ["expired"])
+        self.assertEqual(server.reagent_alerts({"expiry_date": "2026-07-01"}, day), ["expiring"])
+        self.assertEqual(server.reagent_alerts({"expiry_date": "2026-08-01"}, day), [])
+        self.assertIn("low", server.reagent_alerts({"stock_qty": 1, "min_qty": 2}, day))
+        self.assertNotIn("low", server.reagent_alerts({"stock_qty": 2, "min_qty": 2}, day))
+        self.assertNotIn("low", server.reagent_alerts({"stock_qty": 0}, day))
+        self.assertIn("opened", server.reagent_alerts({"open_date": "2026-05-01", "open_shelf_days": 30}, day))
+        self.assertNotIn("opened", server.reagent_alerts({"open_date": "2026-06-01", "open_shelf_days": 30}, day))
+        combined = set(server.reagent_alerts({
+            "expiry_date": "2026-06-01", "stock_qty": 0, "min_qty": 1,
+            "open_date": "2026-01-01", "open_shelf_days": 10,
+        }, day))
+        self.assertEqual(combined, {"expired", "low", "opened"})
+        item = {"name": "SYBR", "catalog_no": "A1", "lot": "B2", "gene": "GAPDH", "target": "", "cas_no": "50-00-0", "location": "冰箱"}
+        self.assertTrue(server.reagent_matches_query(item, "gap"))
+        self.assertTrue(server.reagent_matches_query(item, "50-00"))
+        self.assertFalse(server.reagent_matches_query(item, "不存在"))
 
 
 if __name__ == "__main__":
