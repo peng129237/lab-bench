@@ -19,7 +19,12 @@ const CATEGORIES = ["试剂盒", "引物", "一般试剂", "抗体"];
 const STORAGES = ["常温", "4℃", "-20℃", "-80℃"];
 const STATUSES = ["未开封", "使用中", "用完"];
 const EFFECTS = ["尚未使用", "能用", "不好用", "不能用"];
-const KIT_USES = ["RNA提取", "逆转录", "qPCR", "其他"];
+const KIT_USES = [
+  { id: "rna_extract", label: "RNA提取" },
+  { id: "rt", label: "逆转录" },
+  { id: "qpcr", label: "qPCR" },
+  { id: "other", label: "其他" },
+];
 
 const state = {
   view: "ledger",
@@ -47,6 +52,37 @@ function optLabels(key, fallback) {
 function categoryKind(label) {
   const item = (state.options?.reagent_categories || []).find((entry) => entry.label === label);
   return { kit: "试剂盒", primer: "引物", general: "一般试剂", antibody: "抗体" }[item?.id] || "一般试剂";
+}
+function categoryId(label) {
+  return (state.options?.reagent_categories || []).find((entry) => entry.label === label)?.id || "";
+}
+function usesOf(item) {
+  const raw = item?.uses;
+  if (Array.isArray(raw)) return raw.map(String).filter(Boolean);
+  if (typeof raw === "string" && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed.map(String).filter(Boolean);
+    } catch (error) { /* 按用途名称回退 */ }
+  }
+  const label = item?.kit_for || "";
+  if (!label) return [];
+  const found = (state.options?.kit_uses || KIT_USES).find((entry) => (entry.label || entry) === label);
+  if (!found) return [];
+  return [typeof found === "string" ? found : found.id];
+}
+function reagentsFor(category, useIds) {
+  return state.reagents.filter((item) => {
+    if (categoryId(item.category) !== category) return false;
+    if (!useIds) return true;
+    const uses = usesOf(item);
+    return useIds.some((id) => uses.includes(id));
+  });
+}
+function useChoices() {
+  return optList("kit_uses", KIT_USES).map((item) => (
+    typeof item === "string" ? { value: item, label: item } : { value: item.id, label: item.label }
+  ));
 }
 function workflowLabel(id) {
   return (state.options?.workflow_types || []).find((item) => item.id === id)?.label || id;
@@ -224,7 +260,7 @@ function reagentFormHtml() {
           <label>保存条件<select name="storage">${options(optLabels("storage_conditions", STORAGES).map((item) => ({ value: item, label: item })), optLabels("storage_conditions", STORAGES).includes("-20℃") ? "-20℃" : optLabels("storage_conditions", STORAGES)[0])}</select></label>
         </div>
         <div data-kind="试剂盒" class="stack">
-          <label>用途<select name="kit_for">${options(optLabels("kit_uses", KIT_USES).map((item) => ({ value: item, label: item })), optLabels("kit_uses", KIT_USES).includes("qPCR") ? "qPCR" : optLabels("kit_uses", KIT_USES)[0])}</select></label>
+          <label>用途<select name="kit_for">${options(useChoices(), useChoices().some((item) => item.value === "qpcr") ? "qpcr" : useChoices()[0]?.value)}</select></label>
           <div class="grid-2"><label>品牌<input name="brand"></label><label>货号<input name="catalog_no"></label></div>
           <label>批号<input name="lot"></label>
         </div>
@@ -289,7 +325,7 @@ function reagentPayload() {
   };
   const kind = categoryKind(category);
   if (kind === "试剂盒") {
-    payload.kit_for = field("kit_for").value;
+    payload.uses = field("kit_for").value ? [field("kit_for").value] : [];
     payload.brand = field("brand").value;
     payload.catalog_no = field("catalog_no").value;
     payload.lot = field("lot").value;
@@ -333,8 +369,9 @@ function fillReagent(item) {
     showReagentKind(first);
     return;
   }
-  ["name", "category", "storage", "arrival_date", "open_date", "location", "status", "quantity_note", "effect", "effect_note", "extra_info", "kit_for", "gene", "seq_f", "seq_r", "product_bp", "primer_source", "purification", "conc_note", "target", "clone_id", "host", "spec_note"].forEach((name) => assignField(name, item[name]));
+  ["name", "category", "storage", "arrival_date", "open_date", "location", "status", "quantity_note", "effect", "effect_note", "extra_info", "gene", "seq_f", "seq_r", "product_bp", "primer_source", "purification", "conc_note", "target", "clone_id", "host", "spec_note"].forEach((name) => assignField(name, item[name]));
   const kind = categoryKind(item.category);
+  if (kind === "试剂盒") assignField("kit_for", usesOf(item)[0] || "");
   if (kind === "一般试剂") {
     assignField("brand_general", item.brand);
     assignField("catalog_general", item.catalog_no);
@@ -755,7 +792,7 @@ function pickerSheet(kind) {
     <div class="row" style="margin-top:14px"><button type="button" class="btn" data-act="apply-picker" data-picker="${kind}">用这些样本</button></div>`;
 }
 function rnaStep() {
-  const kits = state.reagents.filter((item) => item.category === "试剂盒");
+  const kits = reagentsFor("kit");
   const run = editing("rna");
   const used = run?.inputs?.[0]?.volume_used_ul ?? "";
   const out = run?.outputs?.[0]?.volume_ul ?? "";
@@ -779,7 +816,7 @@ function rnaStep() {
     ${completedBoard("rna")}</div>`;
 }
 function rtStep() {
-  const kits = state.reagents.filter((item) => item.category === "试剂盒" && (item.kit_for === "逆转录" || item.kit_for === "其他"));
+  const kits = reagentsFor("kit", ["rt", "other"]);
   const run = editing("rt");
   return `<div class="stack">
     <form class="card stack" id="rt-form">
@@ -1058,7 +1095,7 @@ function dilutionRows() {
 function qpcrStep() {
   ensureDraft();
   const draft = state.qpcrDraft;
-  const sybr = state.reagents.filter((item) => item.category === "试剂盒" && item.kit_for === "qPCR");
+  const sybr = reagentsFor("kit", ["qpcr"]);
   const run = editing("qpcr");
   return `<div class="stack">
     <div class="split">
@@ -1408,7 +1445,7 @@ function renderSettings() {
       <section class="card stack" id="release-settings-card">${releaseSettingsCard()}</section>
       ${optionEditor("试剂分类", "试剂盒、引物、抗体会带上各自的填写项。新加的分类先按一般试剂来记。", "reagent_categories", true)}
       ${optionEditor("保存条件", "试剂台账的筛选项。", "storage_conditions")}
-      ${optionEditor("试剂盒用途", "只出现在试剂盒上。", "kit_uses")}
+      ${optionEditor("试剂盒用途", "改显示名不会影响步骤里按用途挑选试剂盒。", "kit_uses", true)}
       ${optionEditor("项目类型", "新建项目时选择。", "project_types")}
       ${optionEditor("实验流程类型", "qPCR 已有标准流程。其它名称可以先加上。", "workflow_types", true)}
       ${optionEditor("数量单位", "μL、mL、g、份要保留。可以再加单位。", "quantity_units")}
@@ -1877,7 +1914,7 @@ const actions = {
     syncDraft();
     const names = state.qpcrDraft.geneText.split(/[\s,，;；]+/).map((item) => item.trim()).filter(Boolean);
     state.qpcrDraft.genes = names.map((gene) => {
-      const found = state.reagents.find((item) => item.category === "引物" && item.gene.toLowerCase() === gene.toLowerCase() && item.status !== "用完");
+      const found = state.reagents.find((item) => categoryId(item.category) === "primer" && (item.gene || "").toLowerCase() === gene.toLowerCase() && item.status !== "用完");
       return { gene, primer_id: found?.id || null, primer_name: found?.name || "", ok: Boolean(found) };
     });
     $("#gene-check").innerHTML = geneCheckHtml();

@@ -89,6 +89,7 @@ def schema(connection):
             effect TEXT DEFAULT '尚未使用',
             effect_note TEXT DEFAULT '',
             kit_for TEXT DEFAULT '',
+            uses TEXT DEFAULT '',
             gene TEXT DEFAULT '',
             seq_f TEXT DEFAULT '',
             seq_r TEXT DEFAULT '',
@@ -248,11 +249,13 @@ def init_db():
                     "spec_note": "",
                     "extra_info": item.get("extra_info") or "",
                 })
+            migrate_reagent_uses(connection)
         else:
             schema(connection)
             ensure_lot_unit(connection)
             ensure_block_order(connection)
             ensure_well_role(connection)
+            migrate_reagent_uses(connection)
         connection.commit()
 
 
@@ -266,6 +269,62 @@ def migrate_category(old):
 
 def text(value):
     return str(value or "").strip()
+
+
+def ensure_column(connection, table, column, definition):
+    if table not in table_names(connection):
+        return False
+    columns = {row["name"] for row in rows(connection, f"PRAGMA table_info({table})")}
+    if column in columns:
+        return False
+    connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    return True
+
+
+def migrate_reagent_uses(connection):
+    ensure_column(connection, "reagents", "uses", "TEXT DEFAULT ''")
+    options = options_store.load_options()
+    label_to_id = {item["label"]: item["id"] for item in options.get("kit_uses") or []}
+    pending = rows(connection, "SELECT id, kit_for, uses FROM reagents WHERE uses IS NULL OR uses=''")
+    for item in pending:
+        kit_for = item.get("kit_for") or ""
+        if not kit_for:
+            payload = "[]"
+        else:
+            use_id = label_to_id.get(kit_for) or options_store.stable_custom_id(kit_for)
+            payload = json.dumps([use_id], ensure_ascii=False)
+        connection.execute("UPDATE reagents SET uses=? WHERE id=?", (payload, item["id"]))
+
+
+def public_reagent(item):
+    row = dict(item)
+    row["uses"] = options_store.parse_uses_value(row.get("uses"))
+    return row
+
+
+def _use_ids_from_body(body, options):
+    catalog = {item["id"]: item["label"] for item in options.get("kit_uses") or []}
+    label_to_id = {item["label"]: item["id"] for item in options.get("kit_uses") or []}
+    raw = body.get("uses")
+    tokens = []
+    if isinstance(raw, list):
+        tokens = [text(item) for item in raw if text(item)]
+    elif isinstance(raw, str) and raw.strip():
+        parsed = options_store.parse_uses_value(raw)
+        tokens = parsed or [raw.strip()]
+    if not tokens and text(body.get("kit_for")):
+        tokens = [text(body.get("kit_for"))]
+    cleaned = []
+    for token in tokens:
+        if token in catalog:
+            item_id = token
+        elif token in label_to_id:
+            item_id = label_to_id[token]
+        else:
+            raise ValueError("选择实验用途")
+        if item_id not in cleaned:
+            cleaned.append(item_id)
+    return cleaned, catalog
 
 
 def reagent_fields(body):
@@ -283,12 +342,13 @@ def reagent_fields(body):
     effect = body.get("effect") or "尚未使用"
     if status not in REAGENT_STATUS or effect not in EFFECTS:
         raise ValueError("状态或使用效果无效")
-    kit_for = text(body.get("kit_for"))
-    kit_label = next((item["label"] for item in options["reagent_categories"] if item["id"] == "kit"), "试剂盒")
-    if category == kit_label and kit_for not in options_store.labels(options, "kit_uses"):
+    kind = options_store.category_id(options, category)
+    use_ids, catalog = _use_ids_from_body(body, options)
+    if kind == "kit" and not use_ids:
         raise ValueError("选择试剂盒用途")
-    if category != kit_label:
-        kit_for = ""
+    if kind != "kit":
+        use_ids = []
+    kit_for = catalog[use_ids[0]] if use_ids else ""
     return {
         "category": category,
         "name": name,
@@ -304,6 +364,7 @@ def reagent_fields(body):
         "effect": effect,
         "effect_note": text(body.get("effect_note")),
         "kit_for": kit_for,
+        "uses": json.dumps(use_ids, ensure_ascii=False),
         "gene": text(body.get("gene")),
         "seq_f": text(body.get("seq_f")).upper(),
         "seq_r": text(body.get("seq_r")).upper(),
@@ -1408,7 +1469,7 @@ def dispatch(method, path, body):
     if parts == ["api", "bootstrap"] and method == "GET":
         with LOCK, connect() as connection:
             return {
-                "reagents": rows(connection, "SELECT * FROM reagents ORDER BY id DESC"),
+                "reagents": [public_reagent(item) for item in rows(connection, "SELECT * FROM reagents ORDER BY id DESC")],
                 "projects": project_list(connection),
                 "options": options_store.load_options(),
                 "export_settings": export_settings.status(),
@@ -1443,7 +1504,7 @@ def dispatch(method, path, body):
         with LOCK, connect() as connection:
             reagent_id = write_reagent(connection, fields)
             connection.commit()
-            return one(connection, "SELECT * FROM reagents WHERE id=?", (reagent_id,))
+            return public_reagent(one(connection, "SELECT * FROM reagents WHERE id=?", (reagent_id,)))
     if len(parts) == 3 and parts[:2] == ["api", "reagents"] and method in {"PUT", "DELETE"}:
         reagent_id = int(parts[2])
         with LOCK, connect() as connection:

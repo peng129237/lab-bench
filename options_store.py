@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -16,7 +17,12 @@ DEFAULTS = {
         {"id": "antibody", "label": "抗体"},
     ],
     "storage_conditions": ["常温", "4℃", "-20℃", "-80℃"],
-    "kit_uses": ["RNA提取", "逆转录", "qPCR", "其他"],
+    "kit_uses": [
+        {"id": "rna_extract", "label": "RNA提取"},
+        {"id": "rt", "label": "逆转录"},
+        {"id": "qpcr", "label": "qPCR"},
+        {"id": "other", "label": "其他"},
+    ],
     "project_types": ["人群", "动物", "细胞"],
     "workflow_types": [{"id": "qpcr", "label": "qPCR"}],
     "quantity_units": ["μL", "mL", "g", "份"],
@@ -26,9 +32,14 @@ PROTECTED_UNITS = {"μL", "mL", "g", "份"}
 IMPLEMENTED_WORKFLOWS = {"qpcr"}
 STRING_LISTS = {
     "storage_conditions": ("reagents", "storage"),
-    "kit_uses": ("reagents", "kit_for"),
     "project_types": ("projects", "project_type"),
     "quantity_units": ("lots", "unit"),
+}
+KNOWN_USE_IDS = {
+    "RNA提取": "rna_extract",
+    "逆转录": "rt",
+    "qPCR": "qpcr",
+    "其他": "other",
 }
 
 
@@ -44,7 +55,86 @@ def load_options():
     for key, value in stored.items():
         if key in merged and value:
             merged[key] = value
+    merged["kit_uses"] = normalize_uses(merged.get("kit_uses"))
     return merged
+
+
+def stable_custom_id(label):
+    digest = hashlib.sha1(str(label).encode("utf-8")).hexdigest()[:10]
+    return f"custom-{digest}"
+
+
+def normalize_uses(items):
+    """把旧的纯字符串用途换成稳定 id。未知名称得到可重复的 custom-* id。"""
+    cleaned = []
+    seen_ids = set()
+    seen_labels = set()
+    for item in items or []:
+        if isinstance(item, dict):
+            label = str(item.get("label") or "").strip()
+            item_id = str(item.get("id") or "").strip()
+        else:
+            label = str(item or "").strip()
+            item_id = ""
+        if not label:
+            continue
+        if not item_id:
+            item_id = KNOWN_USE_IDS.get(label) or stable_custom_id(label)
+        if item_id in seen_ids or label in seen_labels:
+            continue
+        seen_ids.add(item_id)
+        seen_labels.add(label)
+        cleaned.append({"id": item_id, "label": label})
+    return cleaned
+
+
+def parse_uses_value(value):
+    if isinstance(value, list):
+        return [str(item).strip() for item in value if str(item).strip()]
+    if value in (None, ""):
+        return []
+    try:
+        parsed = json.loads(value)
+    except (TypeError, json.JSONDecodeError):
+        return []
+    if isinstance(parsed, list):
+        return [str(item).strip() for item in parsed if str(item).strip()]
+    return []
+
+
+def category_id(options, label):
+    for item in options.get("reagent_categories") or []:
+        if isinstance(item, dict) and item.get("label") == label:
+            return item.get("id") or ""
+    return ""
+
+
+def uses_of(reagent, options):
+    found = parse_uses_value(reagent.get("uses"))
+    if found:
+        return found
+    label = str(reagent.get("kit_for") or "").strip()
+    if not label:
+        return []
+    for item in options.get("kit_uses") or []:
+        if isinstance(item, dict) and item.get("label") == label:
+            return [item["id"]]
+        if item == label:
+            return [KNOWN_USE_IDS.get(label) or stable_custom_id(label)]
+    return [KNOWN_USE_IDS.get(label) or stable_custom_id(label)]
+
+
+def reagents_for(reagents, options, category, use_ids=None):
+    """与前端 categoryId / usesOf / reagentsFor 同一套规则。"""
+    matched = []
+    wanted = set(use_ids or [])
+    for item in reagents:
+        if category_id(options, item.get("category")) != category:
+            continue
+        if use_ids is not None and not wanted.intersection(uses_of(item, options)):
+            continue
+        matched.append(item)
+    return matched
 
 
 def labels(options, key):
@@ -88,12 +178,38 @@ def _clean_pairs(items, title):
     return cleaned
 
 
+def _reagents_using(connection, use_id, label):
+    columns = {row["name"] for row in connection.execute("PRAGMA table_info(reagents)")}
+    has_uses = "uses" in columns
+    sql = "SELECT kit_for, uses FROM reagents" if has_uses else "SELECT kit_for, '' AS uses FROM reagents"
+    count = 0
+    for row in connection.execute(sql):
+        if use_id in parse_uses_value(row["uses"]) or (label and row["kit_for"] == label):
+            count += 1
+    return count
+
+
+def _sync_use_labels(connection, old_uses, new_uses):
+    old_map = {item["id"]: item["label"] for item in old_uses or []}
+    new_map = {item["id"]: item["label"] for item in new_uses or []}
+    for item_id, label in new_map.items():
+        previous = old_map.get(item_id)
+        if previous and previous != label:
+            connection.execute("UPDATE reagents SET kit_for=? WHERE kit_for=?", (label, previous))
+    for item_id, label in old_map.items():
+        if item_id in new_map:
+            continue
+        used = _reagents_using(connection, item_id, label)
+        if used:
+            raise ValueError(f"还有 {used} 条试剂使用「{label}」，不能删除")
+
+
 def apply_options(connection, payload):
     old = load_options()
     new = {
         "reagent_categories": _clean_pairs(payload.get("reagent_categories"), "试剂分类"),
         "storage_conditions": _clean_strings(payload.get("storage_conditions"), "保存条件"),
-        "kit_uses": _clean_strings(payload.get("kit_uses"), "试剂盒用途"),
+        "kit_uses": _clean_pairs(normalize_uses(payload.get("kit_uses")), "实验用途"),
         "project_types": _clean_strings(payload.get("project_types"), "项目类型"),
         "workflow_types": _clean_pairs(payload.get("workflow_types"), "实验流程类型"),
         "quantity_units": _clean_strings(payload.get("quantity_units"), "数量单位"),
@@ -122,6 +238,8 @@ def apply_options(connection, payload):
         used = connection.execute("SELECT COUNT(*) AS n FROM reagents WHERE category=?", (label,)).fetchone()["n"]
         if used:
             raise ValueError(f"还有 {used} 条试剂属于「{label}」，不能删除这个分类")
+
+    _sync_use_labels(connection, old["kit_uses"], new["kit_uses"])
 
     for key, (table, column) in STRING_LISTS.items():
         previous_values = old[key] if key != "quantity_units" else old[key]
