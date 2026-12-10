@@ -357,11 +357,25 @@ def apply_options(connection, payload):
         raise ValueError("qPCR 这项流程类型需要保留")
     old_flows = {item["id"] for item in old["workflow_types"]}
     new_flows = {item["id"] for item in new["workflow_types"]}
+    record_table = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='records'"
+    ).fetchone()
     for item_id in old_flows - new_flows:
         used = connection.execute("SELECT COUNT(*) AS n FROM workflows WHERE kind=?", (item_id,)).fetchone()["n"]
-        if used:
+        used_records = 0
+        if record_table:
+            used_records = connection.execute(
+                "SELECT COUNT(*) AS n FROM records WHERE kind=? AND COALESCE(deleted_at, '')=''",
+                (item_id,),
+            ).fetchone()["n"]
+        if used or used_records:
             label = next(item["label"] for item in old["workflow_types"] if item["id"] == item_id)
-            raise ValueError(f"还有 {used} 个实验使用「{label}」，不能删除这个流程类型")
+            detail = []
+            if used:
+                detail.append(f"{used} 个流程")
+            if used_records:
+                detail.append(f"{used_records} 条通用记录")
+            raise ValueError(f"还有{'、'.join(detail)}使用「{label}」，不能删除这个流程类型")
     missing_units = PROTECTED_UNITS - set(new["quantity_units"])
     if missing_units:
         raise ValueError("μL、mL、g、份 这几个单位需要保留")

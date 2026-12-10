@@ -759,6 +759,7 @@ def restore_backup(raw):
             options_store.OPTIONS_PATH.write_bytes(options_bytes)
     if extracted and extracted.exists():
         extracted.unlink()
+    init_db()
     return {"ok": True}
 
 
@@ -1049,7 +1050,7 @@ def reagent_usage_rows(connection, reagent_id):
         return []
     usages = rows(
         connection,
-        "SELECT * FROM reagent_usage WHERE reagent_id=? ORDER BY used_at DESC, id DESC",
+        "SELECT * FROM reagent_usage WHERE reagent_id=? AND COALESCE(applied, 1)=1 ORDER BY used_at DESC, id DESC",
         (reagent_id,),
     )
     titles = {"rna": "RNA提取", "rt": "反转录", "qpcr": "qPCR", "analysis": "分析"}
@@ -1161,6 +1162,11 @@ def project_list(connection):
             "groups": one(connection, "SELECT COUNT(*) AS n FROM groups WHERE project_id=?", (item["id"],))["n"],
             "samples": one(connection, "SELECT COUNT(*) AS n FROM samples WHERE project_id=?", (item["id"],))["n"],
             "workflows": one(connection, "SELECT COUNT(*) AS n FROM workflows WHERE project_id=?", (item["id"],))["n"],
+            "records": one(
+                connection,
+                "SELECT COUNT(*) AS n FROM records WHERE project_id=? AND COALESCE(deleted_at, '')=''",
+                (item["id"],),
+            )["n"] if "records" in table_names(connection) else 0,
         }
     return items
 
@@ -1378,6 +1384,7 @@ def aliquot_lot(connection, lot_id, body):
         created.append(_child_lot(
             connection, parent, "aliquot", lot_code, each, parent.get("unit") or "μL", parent.get("material_type_id"),
         ))
+    audit(connection, "lot", parent["id"], "aliquot", {"lot_code": parent.get("lot_code")}, {"count": count, "lot_ids": created})
     return {"lot_ids": created}
 
 
@@ -1401,6 +1408,7 @@ def derive_lot(connection, lot_id, body):
     existing = codes_in(connection, parent["project_id"])
     lot_code = unique_code(existing, f"{parent['lot_code']}{kind['code']}")
     created = _child_lot(connection, parent, "derived", lot_code, out_amount, out_unit, kind["id"], concentration)
+    audit(connection, "lot", parent["id"], "derive", {"lot_code": parent.get("lot_code")}, {"lot_id": created, "lot_code": lot_code, "material": kind.get("name")})
     return {"lot_id": created, "lot_code": lot_code}
 
 

@@ -258,6 +258,10 @@ function syncNav() {
     </div>`;
   refreshReleaseWidgets();
 }
+async function refreshStockViews() {
+  await refreshLists();
+  updateNavBadge();
+}
 async function refreshLists() {
   const data = await api("GET", "/api/bootstrap");
   state.reagents = data.reagents;
@@ -575,7 +579,7 @@ function renderProjects() {
       ${state.projects.map((item) => `<button type="button" class="card project-card" data-act="open-project" data-id="${item.id}">
         <strong>${esc(item.title)}</strong>
         <div class="row" style="margin-top:8px"><span class="pill teal">${esc(item.project_type)}</span>
-        <span class="help">分组 ${item.counts.groups} · 样本 ${item.counts.samples} · 流程 ${item.counts.workflows}</span></div>
+        <span class="help">分组 ${item.counts.groups} · 样本 ${item.counts.samples} · 流程 ${item.counts.workflows}${item.counts.records ? ` · 记录 ${item.counts.records}` : ""}</span></div>
       </button>`).join("") || `<div class="help">还没有项目。</div>`}
     </div>`;
 }
@@ -818,12 +822,13 @@ function studyCards() {
     ...(state.project.records || []).map((item) => ({
       entity: "record", id: item.id, title: item.title, kind: workflowLabel(item.kind),
       date: item.record_date || item.created_at || "", meta: item.objective || "", status: item.status,
+      tags: String(item.tags || "").split(/[\s,，;；]+/).map((tag) => tag.trim()).filter(Boolean),
     })),
   ].sort((a, b) => String(b.date).localeCompare(String(a.date)) || b.id - a.id);
   if (!items.length) return `<span class="help">还没有实验。</span>`;
   return items.map((item) => `<button type="button" class="card project-card" data-act="open-study" data-entity="${item.entity}" data-id="${item.id}">
     <em>${esc(item.date || "未填日期")}</em><strong>${esc(item.title)}</strong>
-    <div class="row" style="margin-top:6px">${pill(item.status)}<span class="pill teal">${esc(item.kind)}</span></div>
+    <div class="row" style="margin-top:6px">${pill(item.status)}<span class="pill teal">${esc(item.kind)}</span>${(item.tags || []).map((tag) => `<span class="pill">${esc(tag)}</span>`).join("")}</div>
     <span class="help">${esc(item.meta)}</span></button>`).join("");
 }
 function ensureRecordDraft(record) {
@@ -908,6 +913,7 @@ function renderRecord() {
       <label>结果<textarea id="record-results" name="results">${esc(record.results || "")}</textarea></label>
       <div><strong>结果表</strong><div id="record-table">${recordTableHtml()}</div><div class="row"><button type="button" class="btn-ghost small" data-act="add-result-column">加一列</button><button type="button" class="btn-ghost small" data-act="add-result-row">加一行</button></div></div>
       <label>结论<textarea id="record-conclusion" name="conclusion">${esc(record.conclusion || "")}</textarea></label>
+      <label>标签<input id="record-tags" value="${esc(record.tags || "")}" placeholder="用逗号或空格分开，例如 预实验 标准曲线"></label>
       <label>附件路径，每行一个<textarea id="record-attachments">${esc((record.attachments || []).join("\n"))}</textarea></label>
       <div class="row"><button type="button" class="btn" data-act="save-record">保存</button><button type="button" class="btn-ghost" data-act="export-record">导出 PDF</button><button type="button" class="btn-ghost" data-act="open-attachment">打开第一条附件</button></div>
     </form>`;
@@ -1033,9 +1039,17 @@ function runLocked(run) {
   )));
 }
 function reservedAmount(lotId) {
-  if (!state.editRun) return 0;
-  const input = (state.editRun.inputs || []).find((item) => item.lot_id === lotId);
-  return input?.volume_used_ul || 0;
+  let reserved = 0;
+  if (state.editRun) {
+    const input = (state.editRun.inputs || []).find((item) => item.lot_id === lotId);
+    reserved += Number(input?.volume_used_ul) || 0;
+  }
+  if (state.recordId) {
+    const record = (state.project?.records || []).find((item) => item.id === state.recordId);
+    const saved = (record?.inputs || []).find((item) => item.lot_id === lotId && item.applied !== 0);
+    reserved += Number(saved?.amount) || 0;
+  }
+  return reserved;
 }
 function candidateLots(kind) {
   return state.project.lots.filter((lot) => {
@@ -2257,6 +2271,7 @@ const actions = {
       protocol: $("#record-protocol").value,
       results: $("#record-results").value,
       conclusion: $("#record-conclusion").value,
+      tags: $("#record-tags").value.trim(),
       steps: draft.steps,
       results_table: { columns: draft.columns, rows: draft.rows },
       attachments: $("#record-attachments").value.split(/\n/).map((item) => item.trim()).filter(Boolean),
@@ -2270,6 +2285,7 @@ const actions = {
     await api("PUT", `/api/records/${state.recordId}`, payload);
     state.recordDraft = null;
     await reloadProject();
+    await refreshStockViews();
     show();
     toast("实验记录已保存");
   },
@@ -2279,6 +2295,7 @@ const actions = {
     state.recordId = null;
     state.recordDraft = null;
     await reloadProject();
+    await refreshStockViews();
     state.section = "studies";
     show();
   },
@@ -2296,6 +2313,7 @@ const actions = {
     await api("DELETE", `/api/workflows/${state.workflowId}`);
     state.workflowId = null;
     await reloadProject();
+    await refreshStockViews();
     state.section = "studies";
     show();
   },
@@ -2466,6 +2484,7 @@ const actions = {
     state.editRun = null;
     state.added.rna = [];
     await reloadProject();
+    await refreshStockViews();
     show();
     toast("RNA 提取已保存");
   },
@@ -2503,6 +2522,7 @@ const actions = {
     state.editRun = null;
     state.added.rt = [];
     await reloadProject();
+    await refreshStockViews();
     show();
     toast("反转录已保存");
   },
@@ -2604,6 +2624,7 @@ const actions = {
     state.editRun = null;
     state.qpcrDraft = null;
     await reloadProject();
+    await refreshStockViews();
     show();
     toast("孔板已保存");
   },
@@ -2673,6 +2694,7 @@ const actions = {
     closeSheet();
     await api("DELETE", `/api/runs/${node.dataset.id}`);
     await reloadProject();
+    await refreshStockViews();
     show();
   },
 };
@@ -2685,6 +2707,7 @@ document.body.addEventListener("click", async (event) => {
     state.workflowId = null;
     state.recordId = null;
     state.recordDraft = null;
+    if (nav.dataset.nav === "ledger") await refreshLists();
     show();
     return;
   }
@@ -2780,6 +2803,7 @@ document.body.addEventListener("input", (event) => {
 });
 document.body.addEventListener("compositionend", (event) => {
   if (event.target.id === "ledger-search") renderLedgerRows();
+  if (event.target.id === "reagent-query") event.target.dispatchEvent(new Event("input", { bubbles: true }));
 });
 document.body.addEventListener("submit", (event) => event.preventDefault());
 document.body.addEventListener("keydown", (event) => {

@@ -111,6 +111,39 @@ class TrashBackupTests(unittest.TestCase):
         self.assertTrue(any(item["name"] == "备份前" for item in visible["reagents"]))
         self.assertFalse(any(item["name"] == "备份后" for item in visible["reagents"]))
 
+    def test_restore_v16_backup_is_migrated_before_bootstrap(self):
+        server.init_db()
+        old = self.path / "v16.sqlite"
+        setup = sqlite3.connect(old)
+        try:
+            setup.execute(
+                "CREATE TABLE projects (id INTEGER PRIMARY KEY, title TEXT NOT NULL, project_type TEXT NOT NULL)"
+            )
+            setup.execute("INSERT INTO projects (title, project_type) VALUES ('旧项目', '人群')")
+            setup.execute(
+                """CREATE TABLE reagents (
+                    id INTEGER PRIMARY KEY,
+                    category TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    storage TEXT DEFAULT '常温',
+                    status TEXT DEFAULT '未开封',
+                    kit_for TEXT DEFAULT ''
+                )"""
+            )
+            setup.execute(
+                "INSERT INTO reagents (category, name, storage, kit_for) VALUES ('试剂盒', '旧盒', '-20℃', '逆转录')"
+            )
+            setup.commit()
+        finally:
+            setup.close()
+        server.restore_backup(old)
+        data = server.dispatch("GET", "/api/bootstrap", {})
+        reagent = next(item for item in data["reagents"] if item["name"] == "旧盒")
+        self.assertEqual(reagent["uses"], ["rt"])
+        project = next(item for item in data["projects"] if item["title"] == "旧项目")
+        self.assertIn("records", project["counts"])
+        self.assertEqual(project["counts"]["records"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

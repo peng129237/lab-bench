@@ -49,6 +49,7 @@ CATEGORY_FIELDS = {
         _extra("organism", "物种"),
         _extra("tissue", "组织来源"),
         _extra("passage", "代次"),
+        _extra("mycoplasma_date", "支原体检测日期", "date"),
         _extra("culture_note", "培养备注", "textarea"),
     ],
     "enzyme": [
@@ -61,11 +62,14 @@ CATEGORY_FIELDS = {
         _extra("resistance", "抗性"),
         _extra("insert_name", "插入片段"),
         _extra("size_bp", "大小 bp", "number"),
+        _extra("seq_verified", "测序验证", "select", options=["已验证", "未验证", "未知"]),
     ],
     "chemical": [
         _extra("purity", "纯度"),
         _extra("formula", "分子式"),
+        _extra("mw", "分子量"),
         _extra("concentration", "浓度"),
+        _extra("controlled", "是否管控", "select", options=["否", "易制毒", "易制爆", "剧毒", "其他"]),
     ],
     "standard": [
         _extra("purity", "纯度"),

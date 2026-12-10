@@ -123,6 +123,9 @@ class LotGenericTests(unittest.TestCase):
         detail = server.dispatch("GET", f"/api/projects/{project_id}", {})
         aliquot = next(item for item in detail["lots"] if item["id"] == aliquot["id"])
         self.assertAlmostEqual(aliquot["remaining_ul"], 70)
+        audit = server.dispatch("GET", "/api/audit", {})
+        actions = {item["action"] for item in audit if item["entity"] == "lot"}
+        self.assertTrue({"aliquot", "derive"} <= actions)
 
 
 if __name__ == "__main__":

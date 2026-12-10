@@ -86,6 +86,42 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(custom["entity"], "record")
         self.assertEqual(custom["kind"], "custom-assay")
 
+    def test_soft_deleted_usage_hides_until_restore_and_type_cannot_be_removed(self):
+        created = server.dispatch("POST", f"/api/projects/{self.project_id}/workflows", {"kind": "elisa", "name": "ELISA 用量"})
+        kit = server.dispatch("POST", "/api/reagents", {
+            "category": "试剂盒", "name": "隐藏用量", "storage": "4℃", "uses": ["elisa"],
+            "stock_qty": 3, "stock_unit": "mL",
+        })
+        server.dispatch("PUT", f"/api/records/{created['id']}", {
+            "title": "ELISA 用量",
+            "reagents": [{"reagent_id": kit["id"], "amount": 1, "unit": "mL"}],
+            "tags": "预实验 标准曲线",
+        })
+        visible = server.dispatch("GET", f"/api/reagents/{kit['id']}/usage", {})
+        self.assertEqual(len(visible), 1)
+        server.dispatch("DELETE", f"/api/records/{created['id']}", {})
+        self.assertEqual(server.dispatch("GET", f"/api/reagents/{kit['id']}/usage", {}), [])
+        trash = server.dispatch("GET", "/api/trash", {})
+        entry = next(item for item in trash if item["entity"] == "record" and item["entity_id"] == created["id"])
+        server.dispatch("POST", f"/api/trash/{entry['id']}/restore", {})
+        self.assertEqual(len(server.dispatch("GET", f"/api/reagents/{kit['id']}/usage", {})), 1)
+        listed = server.dispatch("GET", "/api/bootstrap", {})
+        project = next(item for item in listed["projects"] if item["id"] == self.project_id)
+        self.assertGreaterEqual(project["counts"]["records"], 1)
+        options = options_store.load_options()
+        options["workflow_types"] = [item for item in options["workflow_types"] if item["id"] != "elisa"]
+        with self.assertRaises(ValueError) as caught:
+            with server.connect() as connection:
+                options_store.apply_options(connection, options)
+        self.assertIn("通用记录", str(caught.exception))
+        import reagent_schema
+        cell_fields = {field["name"] for field in reagent_schema.CATEGORY_FIELDS["cell_line"]}
+        plasmid_fields = {field["name"]: field for field in reagent_schema.CATEGORY_FIELDS["plasmid"]}
+        chemical_fields = {field["name"] for field in reagent_schema.CATEGORY_FIELDS["chemical"]}
+        self.assertIn("mycoplasma_date", cell_fields)
+        self.assertEqual(plasmid_fields["seq_verified"]["options"], ["已验证", "未验证", "未知"])
+        self.assertTrue({"mw", "controlled"} <= chemical_fields)
+
 
 if __name__ == "__main__":
     unittest.main()
