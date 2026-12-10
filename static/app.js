@@ -418,6 +418,7 @@ function reagentFormHtml() {
         </div>
         <label>附件路径，每行一个<textarea name="attachments_text" placeholder="D:\\lab\\coa.pdf"></textarea></label>
         <label>其他信息<textarea name="extra_info"></textarea></label>
+        <div id="reagent-usage"></div>
         <div class="row">
           <button type="button" class="btn-ghost" data-act="new-reagent">清空</button>
           <button type="button" class="btn-danger" id="delete-reagent" data-act="delete-reagent" hidden>删除</button>
@@ -497,6 +498,19 @@ function fillReagent(item) {
   assignField("attachments_text", (item.attachments || []).join("\n"));
   const extra = item.extra || {};
   for (const def of fieldsForCategory(item.category)) assignField(def.name, item[def.name] ?? extra[def.name]);
+}
+async function loadReagentUsage(id) {
+  const box = $("#reagent-usage");
+  if (!box) return;
+  if (!id) {
+    box.innerHTML = `<h3>使用记录</h3><p class="help">保存之后，这里列出用到这支试剂的实验。</p>`;
+    return;
+  }
+  const rows = await api("GET", `/api/reagents/${id}/usage`);
+  box.innerHTML = `<h3>使用记录</h3>${rows.length ? `<table><thead><tr><th>日期</th><th>实验</th><th>用量</th></tr></thead><tbody>${rows.map((row) => `<tr><td>${esc(row.used_at || "—")}</td><td>${esc(row.experiment || row.note || "—")}</td><td>${esc(num(row.amount))} ${esc(row.unit || "")}${row.deducted ? "" : " · 未扣库存"}</td></tr>`).join("")}</tbody></table>` : `<p class="help">还没有使用记录。</p>`}`;
+}
+function reagentUseOf(run) {
+  return (run?.reagent_uses || [])[0] || null;
 }
 function cellOf(item, id) {
   if (id === "name") return esc(item.name);
@@ -932,12 +946,14 @@ function rnaStep() {
   const run = editing("rna");
   const used = run?.inputs?.[0]?.volume_used_ul ?? "";
   const out = run?.outputs?.[0]?.volume_ul ?? "";
+  const kitUse = reagentUseOf(run);
   return `<div class="stack">
     <form class="card stack" id="rna-form">
       <h2>${run ? "修改这次提取" : "今天的提取"}</h2>
       <div class="grid-3">
         <label>日期<input name="run_date" type="date" value="${esc(run?.run_date || today())}"></label>
         <label>试剂盒<select name="reagent_id">${options(kits.map((item) => ({ value: item.id, label: item.name })), run?.reagent_id || "", "不指定")}</select></label>
+        <label>试剂用量<span class="qty-pair"><input name="reagent_amount" type="number" min="0" step="any" value="${esc(kitUse?.amount ?? "")}" placeholder="可空"><select name="reagent_unit">${unitOptions(kitUse?.unit || "μL")}</select></span></label>
         <label>备注<input name="note" value="${esc(run?.note || "")}"></label>
         <label>每种材料取用<span class="qty-pair"><input name="used" type="number" min="0" step="any" value="${esc(used)}"><select name="used_unit">${unitOptions("μL")}</select></span></label>
         <label>每管得到 RNA μL<input name="out_volume" type="number" min="0" step="any" value="${esc(out)}"></label>
@@ -954,13 +970,15 @@ function rnaStep() {
 function rtStep() {
   const kits = reagentsFor("kit", ["rt", "other"]);
   const run = editing("rt");
+  const kitUse = reagentUseOf(run);
   return `<div class="stack">
     <form class="card stack" id="rt-form">
       <h2>${run ? "修改这次反转录" : "今天的反转录"}</h2>
-      <p class="help">选择已经提出的 RNA。取用体积仍按浓度和模板量计算。${run && runLocked(run) ? "产物已经用于后续实验，要改样本需要先改后面的记录。" : ""}</p>
+      <p class="help">选择已经提出的 RNA。取用体积仍按浓度和模板量计算。试剂用量留空则不记、不扣库存；单位能换算时才扣。${run && runLocked(run) ? "产物已经用于后续实验，要改样本需要先改后面的记录。" : ""}</p>
       <div class="grid-3">
         <label>日期<input name="run_date" type="date" value="${esc(run?.run_date || today())}"></label>
         <label>试剂盒<select name="reagent_id">${options(kits.map((item) => ({ value: item.id, label: item.name })), run?.reagent_id || "", "不指定")}</select></label>
+        <label>试剂用量<span class="qty-pair"><input name="reagent_amount" type="number" min="0" step="any" value="${esc(kitUse?.amount ?? "")}" placeholder="可空"><select name="reagent_unit">${unitOptions(kitUse?.unit || "μL")}</select></span></label>
         <label>反应体积 μL<input name="volume_ul" type="number" step="any" value="${esc(run?.volume_ul || 25)}"></label>
         <label>每管 RNA μg<input name="mass_ug" type="number" step="any" value="${esc(run?.mass_ug || 0.5)}"></label>
         <label>额外反应数<input name="extra_reactions" type="number" step="1" value="${esc(run?.extra_reactions ?? 1)}"></label>
@@ -1167,6 +1185,8 @@ function ensureDraft() {
     replicates: 2,
     extra: 0,
     sybr: "",
+    sybrAmount: "",
+    sybrUnit: "μL",
     note: "",
     geneText: "",
     genes: [],
@@ -1262,6 +1282,7 @@ function qpcrStep() {
         <div id="gene-check">${geneCheckHtml()}</div>
         <button type="button" class="btn" data-act="generate-plate">生成排布</button>
         <label>SYBR<select id="plate-sybr">${options(sybr.map((item) => ({ value: item.id, label: item.name })), draft.sybr, "不指定")}</select></label>
+        <label>SYBR 用量<span class="qty-pair"><input id="sybr-amount" type="number" min="0" step="any" value="${esc(draft.sybrAmount || "")}" placeholder="可空"><select id="sybr-unit">${unitOptions(draft.sybrUnit || "μL")}</select></span></label>
         <label>每种工作液额外孔数<input id="extra-wells" type="number" min="0" value="${esc(draft.extra)}"></label>
         <p class="help">自动排布会为样本和自动放置的 IRC 使用所选稀释与基因。手工填写以每孔所选为准。9 μL 是稀释后的加样量，不自动扣 cDNA 库存。</p>
         <div class="row"><button type="button" class="btn" data-act="save-plate">${run ? "保存修改" : "保存孔板"}</button>
@@ -1300,6 +1321,8 @@ function syncDraft() {
   draft.replicates = Number($("#plate-reps").value || 2);
   draft.extra = Number($("#extra-wells").value || 0);
   draft.sybr = $("#plate-sybr").value;
+  draft.sybrAmount = $("#sybr-amount")?.value || "";
+  draft.sybrUnit = $("#sybr-unit")?.value || "μL";
   draft.geneText = $("#gene-text").value;
   draft.dilutions = [...document.querySelectorAll("[data-dilution-index]")].map((input) => input.value);
 }
@@ -1625,16 +1648,18 @@ const actions = {
     finally { refreshReleaseWidgets(); }
   },
   async "check-release"() { await checkRelease(true); },
-  "edit-reagent"(node) {
+  async "edit-reagent"(node) {
     state.reagentId = Number(node.dataset.id);
     openSheet(reagentFormHtml());
     fillReagent(state.reagents.find((item) => item.id === state.reagentId));
     renderLedgerRows();
+    await loadReagentUsage(state.reagentId);
   },
   "new-reagent"() {
     state.reagentId = null;
     openSheet(reagentFormHtml());
     fillReagent(null);
+    loadReagentUsage(null);
   },
   async "save-reagent"() {
     const payload = reagentPayload();
@@ -1993,7 +2018,8 @@ const actions = {
         title: run.title || "孔板", date: run.run_date || today(), orientation: run.orientation || "sample_row",
         blockOrder: run.block_order || inferBlockOrder(run.wells || []),
         ircLotId, ircPoolName: poolName, ircPlacement: "manual",
-        replicates: run.replicates || 2, extra: run.extra_wells || 0, sybr: run.sybr_reagent_id || "", note: run.note || "",
+        replicates: run.replicates || 2, extra: run.extra_wells || 0, sybr: run.sybr_reagent_id || "",
+        sybrAmount: (run.reagent_uses || [])[0]?.amount ?? "", sybrUnit: (run.reagent_uses || [])[0]?.unit || "μL", note: run.note || "",
         geneText: genes.join("\n"), genes: genes.map((gene) => ({ gene, primer_id: null, primer_name: "", ok: false })),
         dilutions, lines,
         wells: (run.wells || []).map((well) => ({ ...well, row: well.row || well.row_letter, col: well.col || well.col_num })),
@@ -2151,7 +2177,7 @@ const actions = {
     if (!draft.wells.length) throw new Error("先生成或填写孔板");
     const payload = {
       run_date: draft.date, title: draft.title, orientation: draft.orientation, block_order: draft.blockOrder || "dilution", replicates: draft.replicates,
-      extra_wells: draft.extra, sybr_reagent_id: draft.sybr || null, note: draft.note, wells: draft.wells,
+      extra_wells: draft.extra, sybr_reagent_id: draft.sybr || null, sybr_amount: draft.sybrAmount, sybr_unit: draft.sybrUnit, note: draft.note, wells: draft.wells,
       uses: draft.lines.filter((line) => line.use !== "" && line.use !== null && line.use !== undefined).map((line) => ({ lot_id: line.lot_id, volume_used_ul: Number(line.use) })),
     };
     if (editing("qpcr")) await api("PUT", `/api/runs/${state.editRun.id}`, payload);

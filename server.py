@@ -215,6 +215,17 @@ def schema(connection):
             rep INTEGER,
             role TEXT DEFAULT ''
         );
+        CREATE TABLE IF NOT EXISTS reagent_usage (
+            id INTEGER PRIMARY KEY,
+            reagent_id INTEGER NOT NULL,
+            run_id INTEGER,
+            record_id INTEGER,
+            amount REAL,
+            unit TEXT DEFAULT '',
+            used_at TEXT DEFAULT '',
+            note TEXT DEFAULT '',
+            stock_delta REAL
+        );
         """
     )
 
@@ -648,6 +659,125 @@ def codes_in(connection, project_id):
     return {row["lot_code"] for row in rows(connection, "SELECT lot_code FROM lots WHERE project_id=?", (project_id,))}
 
 
+def convertible_stock_delta(amount, unit, stock_unit):
+    if amount in (None, "") or not stock_unit:
+        return None
+    try:
+        given = canonical_unit(unit or stock_unit)
+        stored = canonical_unit(stock_unit)
+        number = float(amount)
+    except (TypeError, ValueError):
+        return None
+    if number < 0:
+        return None
+    if given == stored:
+        return number
+    if given in VOLUME_TO_UL and stored in VOLUME_TO_UL:
+        return number * VOLUME_TO_UL[given] / VOLUME_TO_UL[stored]
+    return None
+
+
+def clear_reagent_uses(connection, run_id=None, record_id=None):
+    if "reagent_usage" not in table_names(connection):
+        return
+    if run_id is not None:
+        usages = rows(connection, "SELECT * FROM reagent_usage WHERE run_id=?", (run_id,))
+    elif record_id is not None:
+        usages = rows(connection, "SELECT * FROM reagent_usage WHERE record_id=?", (record_id,))
+    else:
+        return
+    for usage in usages:
+        delta = usage.get("stock_delta")
+        if delta:
+            connection.execute(
+                "UPDATE reagents SET stock_qty = COALESCE(stock_qty, 0) + ? WHERE id=?",
+                (delta, usage["reagent_id"]),
+            )
+        connection.execute("DELETE FROM reagent_usage WHERE id=?", (usage["id"],))
+
+
+def reagent_use_entries(body, id_key, amount_key, unit_key):
+    reagent_id = body.get(id_key) or None
+    amount = body.get(amount_key)
+    if not reagent_id or amount in (None, ""):
+        return []
+    try:
+        reagent_id = int(reagent_id)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("试剂无效") from exc
+    return [{"reagent_id": reagent_id, "amount": amount, "unit": body.get(unit_key) or "μL"}]
+
+
+def record_reagent_uses(connection, entries, used_at, note, run_id=None, record_id=None):
+    clear_reagent_uses(connection, run_id=run_id, record_id=record_id)
+    for entry in entries or []:
+        reagent_id = entry.get("reagent_id")
+        amount = entry.get("amount")
+        if not reagent_id or amount in (None, ""):
+            continue
+        try:
+            number = float(amount)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("用量要是数字") from exc
+        if number < 0:
+            raise ValueError("用量不能为负")
+        if number == 0:
+            continue
+        reagent = one(connection, "SELECT * FROM reagents WHERE id=?", (reagent_id,))
+        if not reagent:
+            raise ValueError("找不到这支试剂")
+        unit = text(entry.get("unit")) or reagent.get("stock_unit") or "μL"
+        delta = None
+        if reagent.get("stock_qty") is not None:
+            delta = convertible_stock_delta(number, unit, reagent.get("stock_unit"))
+            if delta is not None:
+                if (reagent["stock_qty"] or 0) - delta < -1e-9:
+                    raise ValueError(f"{reagent['name']} 库存只剩 {reagent['stock_qty']} {reagent.get('stock_unit') or ''}，不够扣")
+                connection.execute(
+                    "UPDATE reagents SET stock_qty=? WHERE id=?",
+                    (max(0, (reagent["stock_qty"] or 0) - delta), reagent_id),
+                )
+        connection.execute(
+            """INSERT INTO reagent_usage
+               (reagent_id, run_id, record_id, amount, unit, used_at, note, stock_delta)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (int(reagent_id), run_id, record_id, number, unit, text(used_at), text(note), delta),
+        )
+
+
+def reagent_usage_rows(connection, reagent_id):
+    if "reagent_usage" not in table_names(connection):
+        return []
+    usages = rows(
+        connection,
+        "SELECT * FROM reagent_usage WHERE reagent_id=? ORDER BY used_at DESC, id DESC",
+        (reagent_id,),
+    )
+    titles = {"rna": "RNA提取", "rt": "反转录", "qpcr": "qPCR", "analysis": "分析"}
+    has_records = "records" in table_names(connection)
+    for usage in usages:
+        usage["experiment"] = usage.get("note") or ""
+        usage["deducted"] = usage.get("stock_delta") not in (None, 0)
+        if usage.get("run_id"):
+            run = one(
+                connection,
+                """SELECT runs.step, runs.title, runs.run_date, workflows.name AS workflow_name
+                   FROM runs LEFT JOIN workflows ON workflows.id = runs.workflow_id
+                   WHERE runs.id=?""",
+                (usage["run_id"],),
+            )
+            if run:
+                label = run["title"] or titles.get(run["step"], run["step"])
+                usage["experiment"] = f"{run['workflow_name']} · {label}" if run.get("workflow_name") else label
+                usage["used_at"] = usage.get("used_at") or run.get("run_date") or ""
+        elif usage.get("record_id") and has_records:
+            record = one(connection, "SELECT title, kind, record_date FROM records WHERE id=?", (usage["record_id"],))
+            if record:
+                usage["experiment"] = record["title"] or record["kind"] or usage["experiment"]
+                usage["used_at"] = usage.get("used_at") or record.get("record_date") or ""
+    return usages
+
+
 def adjust_remaining(connection, lot_id, delta):
     lot = one(connection, "SELECT * FROM lots WHERE id=?", (lot_id,))
     if not lot:
@@ -705,6 +835,7 @@ def project_payload(connection, project_id):
                 ], run["extra_wells"] or 0)
             if run["calc_json"]:
                 run["calc"] = json.loads(run["calc_json"])
+            run["reagent_uses"] = rows(connection, "SELECT * FROM reagent_usage WHERE run_id=? ORDER BY id", (run["id"],))
     return {
         "project": project,
         "groups": groups,
@@ -750,6 +881,7 @@ def clear_run_effects(connection, run_id):
 
 
 def delete_run(connection, run_id):
+    clear_reagent_uses(connection, run_id=run_id)
     clear_run_effects(connection, run_id)
     connection.execute("DELETE FROM runs WHERE id=?", (run_id,))
 
@@ -892,6 +1024,10 @@ def save_rna(connection, workflow_id, body, run_id=None):
                     "UPDATE lots SET concentration=? WHERE source_run_id=? AND parent_lot_id=?",
                     (concentration, run_id, int(item.get("lot_id"))),
                 )
+            record_reagent_uses(
+                connection, reagent_use_entries(body, "reagent_id", "reagent_amount", "reagent_unit"),
+                body.get("run_date"), "RNA提取", run_id=run_id,
+            )
             return run_id
         clear_run_effects(connection, run_id)
         connection.execute(
@@ -905,6 +1041,10 @@ def save_rna(connection, workflow_id, body, run_id=None):
         )
         run_id = cursor.lastrowid
     write_rna_items(connection, workflow, run_id, body)
+    record_reagent_uses(
+        connection, reagent_use_entries(body, "reagent_id", "reagent_amount", "reagent_unit"),
+        body.get("run_date"), "RNA提取", run_id=run_id,
+    )
     return run_id
 
 
@@ -1020,6 +1160,10 @@ def save_rt(connection, workflow_id, body, run_id=None):
             ),
         )
     plan.pop("workflow", None)
+    record_reagent_uses(
+        connection, reagent_use_entries(body, "reagent_id", "reagent_amount", "reagent_unit"),
+        body.get("run_date"), "反转录", run_id=run_id,
+    )
     return {"id": run_id, "plan": plan}
 
 
@@ -1117,6 +1261,10 @@ def save_plate(connection, workflow_id, body, run_id=None):
                 well["gene"], well["primer_id"], well["dilution"], well["rep"], well["role"],
             ),
         )
+    record_reagent_uses(
+        connection, reagent_use_entries(body, "sybr_reagent_id", "sybr_amount", "sybr_unit"),
+        body.get("run_date"), "qPCR", run_id=run_id,
+    )
     return {"id": run_id, "solutions": calc.working_solutions(wells, extra)}
 
 
@@ -1659,6 +1807,9 @@ def dispatch(method, path, body):
             reagent_id = write_reagent(connection, fields)
             connection.commit()
             return public_reagent(one(connection, "SELECT * FROM reagents WHERE id=?", (reagent_id,)))
+    if len(parts) == 4 and parts[:2] == ["api", "reagents"] and parts[3] == "usage" and method == "GET":
+        with LOCK, connect() as connection:
+            return reagent_usage_rows(connection, int(parts[2]))
     if len(parts) == 3 and parts[:2] == ["api", "reagents"] and method in {"PUT", "DELETE"}:
         reagent_id = int(parts[2])
         with LOCK, connect() as connection:
