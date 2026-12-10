@@ -1764,6 +1764,28 @@ async function checkRelease(manual) {
   }
 }
 
+function dataToolsCard() {
+  return `<section class="card stack" id="data-tools"><h2>数据</h2>
+    <p class="help">立即备份会把数据库和选项写到导出文件夹里的「备份」目录。恢复前会先自动备份当前数据。</p>
+    <div class="row"><button type="button" class="btn" data-act="backup-now">立即备份</button></div>
+    <label>从备份恢复<input id="restore-path" placeholder="lab-日期.sqlite 或同名 zip 的完整路径"></label>
+    <div class="row"><button type="button" class="btn-ghost" data-act="restore-backup">从备份恢复</button></div>
+    <h3>回收站</h3>
+    <p class="help">试剂、项目和通用记录可以在 30 天内恢复。qPCR 的单次记录删除后只保留查看。</p>
+    <div id="trash-list"><p class="help">正在读取…</p></div>
+    <h3>修改日志</h3>
+    <div id="audit-list"><p class="help">正在读取…</p></div>
+  </section>`;
+}
+async function loadDataTools() {
+  const trashBox = $("#trash-list");
+  const auditBox = $("#audit-list");
+  if (!trashBox || !auditBox) return;
+  const trash = await api("GET", "/api/trash");
+  const audit = await api("GET", "/api/audit");
+  trashBox.innerHTML = trash.length ? `<table><thead><tr><th>时间</th><th>类型</th><th>内容</th><th></th></tr></thead><tbody>${trash.map((item) => `<tr><td>${esc(item.deleted_at)}</td><td>${esc(item.entity)}</td><td>${esc(item.summary)}</td><td>${item.restorable ? `<button type="button" class="btn-ghost small" data-act="restore-trash" data-id="${item.id}">恢复</button>` : "仅查看"}</td></tr>`).join("")}</tbody></table>` : `<p class="help">回收站是空的。</p>`;
+  auditBox.innerHTML = audit.length ? `<table><thead><tr><th>时间</th><th>对象</th><th>动作</th></tr></thead><tbody>${audit.slice(0, 200).map((item) => `<tr><td>${esc(item.at)}</td><td>${esc(item.entity)} ${esc(item.entity_id ?? "")}</td><td>${esc(item.action)}</td></tr>`).join("")}</tbody></table>` : `<p class="help">还没有修改日志。</p>`;
+}
 function templateEditor() {
   const items = state.options.material_templates || [];
   const rows = items.map((item) => `<div class="row option-row"><input data-template-name value="${esc(item.name)}"><input data-template-code value="${esc(item.code)}" maxlength="6"><button type="button" class="btn-ghost small" data-act="remove-option">移除</button></div>`).join("");
@@ -1784,10 +1806,12 @@ function renderSettings() {
       ${templateEditor()}
       ${optionEditor("实验流程类型", "qPCR 已有标准流程。其它名称可以先加上。", "workflow_types", true)}
       ${optionEditor("数量单位", "μL、mL、g、份要保留。可以再加单位。", "quantity_units")}
+      ${dataToolsCard()}
       <div class="row"><button type="button" class="btn" data-act="save-options">保存选项</button>
         <button type="button" class="btn-ghost" data-act="fill-defaults">补全默认项</button></div>
-      <p class="help">补全默认项只追加当前没有的分类、保存条件和实验用途，不会改你已经写过的名称。</p>
+      <p class="help">补全默认项只追加当前没有的分类、保存条件、实验用途和流程类型，不会改你已经写过的名称。</p>
     </div>`;
+  loadDataTools().catch((error) => toast(error.message, true));
 }
 function reveal(node) {
   node.hidden = false;
@@ -1959,6 +1983,28 @@ const actions = {
       button.classList.toggle("active", button.dataset.alert === state.ledgerAlert);
     });
     renderLedgerRows();
+  },
+  async "backup-now"() {
+    const result = await api("POST", "/api/backup", {});
+    toast(`已备份到 ${result.folder}`);
+  },
+  async "restore-backup"() {
+    const path = $("#restore-path").value.trim();
+    if (!path) throw new Error("填写备份文件的完整路径");
+    if (!confirm("恢复会覆盖当前台账。程序会先自动备份现在的数据。继续？")) return;
+    await api("POST", "/api/restore", { path });
+    await refreshLists();
+    state.project = null;
+    state.workflowId = null;
+    state.recordId = null;
+    show();
+    toast("已从备份恢复");
+  },
+  async "restore-trash"(node) {
+    await api("POST", `/api/trash/${node.dataset.id}/restore`, {});
+    await refreshLists();
+    await loadDataTools();
+    toast("已恢复");
   },
   async "fill-defaults"() {
     state.options = await api("POST", "/api/options/fill-defaults", {});

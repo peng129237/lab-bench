@@ -7,13 +7,14 @@ import csv
 import io
 import json
 import math
+import zipfile
 import mimetypes
 import os
 import re
 import sqlite3
 from contextlib import closing
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -132,7 +133,8 @@ def schema(connection):
             project_type TEXT NOT NULL,
             note TEXT DEFAULT '',
             is_demo INTEGER DEFAULT 0,
-            created_at TEXT DEFAULT ''
+            created_at TEXT DEFAULT '',
+            deleted_at TEXT DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS groups (
             id INTEGER PRIMARY KEY,
@@ -270,12 +272,30 @@ def schema(connection):
             unit TEXT DEFAULT '',
             applied INTEGER DEFAULT 1
         );
+        CREATE TABLE IF NOT EXISTS trash (
+            id INTEGER PRIMARY KEY,
+            entity TEXT NOT NULL,
+            entity_id INTEGER,
+            payload_json TEXT NOT NULL,
+            deleted_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS audit_log (
+            id INTEGER PRIMARY KEY,
+            at TEXT NOT NULL,
+            actor TEXT DEFAULT '',
+            entity TEXT NOT NULL,
+            entity_id INTEGER,
+            action TEXT NOT NULL,
+            diff_json TEXT DEFAULT ''
+        );
         """
     )
 
 
 def init_db():
     with LOCK, closing(connect()) as connection, connection:
+        if migration_pending(connection) and backup_allowed():
+            backup_into(connection, backup_folder())
         names = table_names(connection)
         if "projects" not in names:
             kept = []
@@ -324,7 +344,9 @@ def init_db():
             ensure_sample_columns(connection)
             ensure_lot_columns(connection)
             ensure_usage_columns(connection)
+            ensure_project_columns(connection)
             migrate_reagent_uses(connection)
+            purge_expired(connection)
         else:
             schema(connection)
             ensure_lot_unit(connection)
@@ -334,7 +356,9 @@ def init_db():
             ensure_sample_columns(connection)
             ensure_lot_columns(connection)
             ensure_usage_columns(connection)
+            ensure_project_columns(connection)
             migrate_reagent_uses(connection)
+            purge_expired(connection)
         connection.commit()
 
 
@@ -405,6 +429,10 @@ def ensure_lot_columns(connection):
 
 def ensure_usage_columns(connection):
     ensure_column(connection, "reagent_usage", "applied", "INTEGER DEFAULT 1")
+
+
+def ensure_project_columns(connection):
+    ensure_column(connection, "projects", "deleted_at", "TEXT DEFAULT ''")
 
 
 def ensure_reagent_columns(connection):
@@ -618,7 +646,198 @@ def reagent_fields(body):
     }
 
 
+def audit(connection, entity, entity_id, action, before=None, after=None):
+    if "audit_log" not in table_names(connection):
+        return
+    connection.execute(
+        "INSERT INTO audit_log (at, actor, entity, entity_id, action, diff_json) VALUES (?,?,?,?,?,?)",
+        (now(), "", entity, entity_id, action, json.dumps({"before": before, "after": after}, ensure_ascii=False, default=str)),
+    )
+
+
+def trash_put(connection, entity, entity_id, payload):
+    if "trash" not in table_names(connection):
+        return None
+    cursor = connection.execute(
+        "INSERT INTO trash (entity, entity_id, payload_json, deleted_at) VALUES (?,?,?,?)",
+        (entity, entity_id, json.dumps(payload, ensure_ascii=False, default=str), now()),
+    )
+    return cursor.lastrowid
+
+
+def migration_pending(connection):
+    names = table_names(connection)
+    if "projects" not in names:
+        return False
+    if any(table not in names for table in ("records", "record_inputs", "reagent_usage", "trash", "audit_log")):
+        return True
+    expected = {
+        "reagents": ("uses", "extra_json", "expiry_date", "deleted_at", "stock_qty"),
+        "samples": ("subject_id", "attrs_json", "status"),
+        "lots": ("status_note", "unit"),
+        "projects": ("deleted_at",),
+        "reagent_usage": ("applied", "stock_delta"),
+    }
+    for table, columns in expected.items():
+        if table not in names:
+            return True
+        have = {row["name"] for row in rows(connection, f"PRAGMA table_info({table})")}
+        if any(column not in have for column in columns):
+            return True
+    return False
+
+
+def backup_allowed():
+    try:
+        return DB_PATH.name == "lab.sqlite" and export_settings.DATA.resolve() == DATA.resolve()
+    except OSError:
+        return False
+
+
+def backup_folder():
+    directory = export_settings.status().get("directory") or str(DATA.parent / "导出")
+    folder = Path(directory) / "备份"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def backup_into(connection, folder):
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    sqlite_path = folder / f"lab-{stamp}.sqlite"
+    suffix = 2
+    while sqlite_path.exists():
+        sqlite_path = folder / f"lab-{stamp}-{suffix}.sqlite"
+        suffix += 1
+    target = sqlite3.connect(sqlite_path)
+    try:
+        connection.backup(target)
+    finally:
+        target.close()
+    zip_path = sqlite_path.with_suffix(".zip")
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.write(sqlite_path, sqlite_path.name)
+        if options_store.OPTIONS_PATH.is_file():
+            archive.write(options_store.OPTIONS_PATH, "options.json")
+    return {"sqlite": str(sqlite_path), "zip": str(zip_path), "folder": str(folder)}
+
+
+def backup_now():
+    with LOCK, closing(connect()) as connection:
+        return backup_into(connection, backup_folder())
+
+
+def restore_backup(raw):
+    source = Path(text(raw))
+    if not source.is_file():
+        raise ValueError("找不到备份文件")
+    backup_now()
+    sqlite_path = source
+    options_bytes = None
+    extracted = None
+    if source.suffix.lower() == ".zip":
+        with zipfile.ZipFile(source) as archive:
+            sqlite_name = next((name for name in archive.namelist() if name.endswith(".sqlite")), None)
+            if not sqlite_name:
+                raise ValueError("压缩包里没有数据库文件")
+            extracted = DATA / "_restore_incoming.sqlite"
+            extracted.write_bytes(archive.read(sqlite_name))
+            sqlite_path = extracted
+            if "options.json" in archive.namelist():
+                options_bytes = archive.read("options.json")
+    with LOCK:
+        incoming = sqlite3.connect(sqlite_path)
+        dest = connect()
+        try:
+            incoming.backup(dest)
+            dest.commit()
+        finally:
+            dest.close()
+            incoming.close()
+        if options_bytes is not None:
+            options_store.OPTIONS_PATH.write_bytes(options_bytes)
+    if extracted and extracted.exists():
+        extracted.unlink()
+    return {"ok": True}
+
+
+def purge_expired(connection):
+    if "trash" not in table_names(connection):
+        return
+    cutoff = (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d %H:%M")
+    connection.execute("DELETE FROM trash WHERE deleted_at < ?", (cutoff,))
+    reagent_columns = {row["name"] for row in rows(connection, "PRAGMA table_info(reagents)")}
+    if "deleted_at" in reagent_columns:
+        connection.execute("DELETE FROM reagents WHERE COALESCE(deleted_at, '') != '' AND deleted_at < ?", (cutoff,))
+    project_columns = {row["name"] for row in rows(connection, "PRAGMA table_info(projects)")} if "projects" in table_names(connection) else set()
+    if "deleted_at" in project_columns:
+        for project in rows(connection, "SELECT id FROM projects WHERE COALESCE(deleted_at, '') != '' AND deleted_at < ?", (cutoff,)):
+            delete_project(connection, project["id"], keep_trash=False)
+    if "records" in table_names(connection):
+        for record in rows(connection, "SELECT id FROM records WHERE COALESCE(deleted_at, '') != '' AND deleted_at < ?", (cutoff,)):
+            connection.execute("DELETE FROM record_inputs WHERE record_id=?", (record["id"],))
+            connection.execute("DELETE FROM reagent_usage WHERE record_id=?", (record["id"],))
+            connection.execute("DELETE FROM records WHERE id=?", (record["id"],))
+
+
+def list_trash(connection):
+    items = rows(connection, "SELECT * FROM trash ORDER BY id DESC LIMIT 200")
+    for item in items:
+        try:
+            payload = json.loads(item.get("payload_json") or "{}")
+        except json.JSONDecodeError:
+            payload = {}
+        if isinstance(payload, dict):
+            summary = payload.get("name") or payload.get("title") or (payload.get("project") or {}).get("title") or (payload.get("run") or {}).get("title") or item["entity"]
+        else:
+            summary = item["entity"]
+        item["summary"] = summary
+        item["restorable"] = item["entity"] in {"reagent", "project", "record"}
+        item.pop("payload_json", None)
+    return items
+
+
+def restore_trash(connection, trash_id):
+    item = one(connection, "SELECT * FROM trash WHERE id=?", (trash_id,))
+    if not item:
+        raise ValueError("回收站里没有这一条")
+    entity_id = item["entity_id"]
+    if item["entity"] == "reagent":
+        connection.execute("UPDATE reagents SET deleted_at='' WHERE id=?", (entity_id,))
+    elif item["entity"] == "project":
+        connection.execute("UPDATE projects SET deleted_at='' WHERE id=?", (entity_id,))
+    elif item["entity"] == "record":
+        connection.execute("UPDATE records SET deleted_at='', updated_at=? WHERE id=?", (now(), entity_id))
+        restore_record_effects(connection, entity_id)
+    else:
+        raise ValueError("这种删除只能查看，不能恢复")
+    connection.execute("DELETE FROM trash WHERE id=?", (trash_id,))
+    audit(connection, item["entity"], entity_id, "restore", None, {"trash_id": trash_id})
+    return {"ok": True}
+
+
+def soft_delete_reagent(connection, reagent_id):
+    item = one(connection, "SELECT * FROM reagents WHERE id=?", (reagent_id,))
+    if not item or item.get("deleted_at"):
+        raise ValueError("找不到这支试剂")
+    public = public_reagent(item)
+    trash_put(connection, "reagent", reagent_id, {"name": public.get("name"), "category": public.get("category")})
+    connection.execute("UPDATE reagents SET deleted_at=? WHERE id=?", (now(), reagent_id))
+    audit(connection, "reagent", reagent_id, "delete", public, None)
+
+
+def soft_delete_project(connection, project_id):
+    project = one(connection, "SELECT * FROM projects WHERE id=?", (project_id,))
+    if not project or project.get("deleted_at"):
+        raise ValueError("找不到这个实验项目")
+    trash_put(connection, "project", project_id, {"title": project.get("title"), "project_type": project.get("project_type")})
+    connection.execute("UPDATE projects SET deleted_at=? WHERE id=?", (now(), project_id))
+    audit(connection, "project", project_id, "delete", {"title": project.get("title")}, None)
+
+
 def write_reagent(connection, fields, reagent_id=None, is_demo=0):
+    before = one(connection, "SELECT * FROM reagents WHERE id=?", (reagent_id,)) if reagent_id else None
     if reagent_id is None:
         columns = list(fields) + ["is_demo", "created_at"]
         values = list(fields.values()) + [is_demo, now()]
@@ -627,12 +846,15 @@ def write_reagent(connection, fields, reagent_id=None, is_demo=0):
             f"INSERT INTO reagents ({','.join(columns)}) VALUES ({marks})",
             values,
         )
-        return cursor.lastrowid
+        created = cursor.lastrowid
+        audit(connection, "reagent", created, "create", None, fields)
+        return created
     assignments = ",".join(f"{key}=?" for key in fields)
     connection.execute(
         f"UPDATE reagents SET {assignments} WHERE id=?",
         [*fields.values(), reagent_id],
     )
+    audit(connection, "reagent", reagent_id, "update", dict(before) if before else None, fields)
     return reagent_id
 
 
@@ -875,7 +1097,7 @@ def adjust_remaining(connection, lot_id, delta):
 
 def project_payload(connection, project_id):
     project = one(connection, "SELECT * FROM projects WHERE id=?", (project_id,))
-    if not project:
+    if not project or project.get("deleted_at"):
         raise ValueError("找不到这个实验项目")
     groups = rows(connection, "SELECT * FROM groups WHERE project_id=? ORDER BY sort_order, id", (project_id,))
     material_types = rows(connection, "SELECT * FROM material_types WHERE project_id=? ORDER BY id", (project_id,))
@@ -933,7 +1155,7 @@ def project_payload(connection, project_id):
 
 
 def project_list(connection):
-    items = rows(connection, "SELECT * FROM projects ORDER BY id DESC")
+    items = rows(connection, "SELECT * FROM projects WHERE COALESCE(deleted_at, '')='' ORDER BY id DESC")
     for item in items:
         item["counts"] = {
             "groups": one(connection, "SELECT COUNT(*) AS n FROM groups WHERE project_id=?", (item["id"],))["n"],
@@ -966,22 +1188,32 @@ def clear_run_effects(connection, run_id):
     return run
 
 
-def delete_run(connection, run_id):
+def delete_run(connection, run_id, keep_trash=True):
+    run = one(connection, "SELECT * FROM runs WHERE id=?", (run_id,))
+    if keep_trash and run:
+        trash_put(connection, "run", run_id, {
+            "run": dict(run),
+            "inputs": rows(connection, "SELECT * FROM run_inputs WHERE run_id=?", (run_id,)),
+            "wells": rows(connection, "SELECT * FROM plate_wells WHERE run_id=?", (run_id,)),
+        })
     clear_reagent_uses(connection, run_id=run_id)
     clear_run_effects(connection, run_id)
     connection.execute("DELETE FROM runs WHERE id=?", (run_id,))
 
 
-def delete_workflow(connection, workflow_id):
+def delete_workflow(connection, workflow_id, keep_trash=True):
+    workflow = one(connection, "SELECT * FROM workflows WHERE id=?", (workflow_id,))
+    if keep_trash and workflow:
+        trash_put(connection, "workflow", workflow_id, {"name": workflow.get("name"), "kind": workflow.get("kind")})
     run_ids = [row["id"] for row in rows(connection, "SELECT id FROM runs WHERE workflow_id=? ORDER BY id DESC", (workflow_id,))]
     for run_id in run_ids:
-        delete_run(connection, run_id)
+        delete_run(connection, run_id, keep_trash=keep_trash)
     connection.execute("DELETE FROM workflows WHERE id=?", (workflow_id,))
 
 
-def delete_project(connection, project_id):
+def delete_project(connection, project_id, keep_trash=True):
     for workflow in rows(connection, "SELECT id FROM workflows WHERE project_id=?", (project_id,)):
-        delete_workflow(connection, workflow["id"])
+        delete_workflow(connection, workflow["id"], keep_trash=keep_trash)
     connection.execute("DELETE FROM lots WHERE project_id=?", (project_id,))
     connection.execute("DELETE FROM samples WHERE project_id=?", (project_id,))
     connection.execute("DELETE FROM material_types WHERE project_id=?", (project_id,))
@@ -1090,7 +1322,9 @@ def update_sample(connection, sample_id, body):
     received = text(body.get("received_date")) if "received_date" in body else sample.get("received_date") or ""
     connection.execute("UPDATE samples SET note=?, received_date=? WHERE id=?", (note, received, sample_id))
     write_sample_profile(connection, sample_id, {**dict(sample), **body, "attrs": body.get("attrs", public_sample(sample)["attrs"])})
-    return public_sample(one(connection, "SELECT * FROM samples WHERE id=?", (sample_id,)))
+    saved = public_sample(one(connection, "SELECT * FROM samples WHERE id=?", (sample_id,)))
+    audit(connection, "sample", sample_id, "update", {"code": sample.get("code")}, {"code": saved.get("code"), "status": saved.get("status")})
+    return saved
 
 
 def update_lot_status(connection, lot_id, body):
@@ -1102,7 +1336,9 @@ def update_lot_status(connection, lot_id, body):
         raise ValueError("批次状态无效")
     note = text(body.get("status_note"))
     connection.execute("UPDATE lots SET status=?, status_note=? WHERE id=?", (status, note, lot_id))
-    return one(connection, "SELECT * FROM lots WHERE id=?", (lot_id,))
+    saved = one(connection, "SELECT * FROM lots WHERE id=?", (lot_id,))
+    audit(connection, "lot", lot_id, "update", {"status": lot.get("status")}, {"status": status, "status_note": note})
+    return saved
 
 
 def _child_lot(connection, parent, level, lot_code, amount, unit, material_type_id, concentration=None):
@@ -2138,6 +2374,7 @@ def save_record(connection, project_id, body, record_id=None):
         replace_record_inputs(connection, record, body.get("inputs") or [])
     if "reagents" in body:
         record_reagent_uses(connection, body.get("reagents") or [], body.get("record_date"), fields["title"], record_id=record_id)
+    audit(connection, "record", record_id, "update" if existing else "create", None, {"title": fields["title"], "kind": fields["kind"]})
     return public_record(one(connection, "SELECT * FROM records WHERE id=?", (record_id,)), connection)
 
 
@@ -2176,7 +2413,9 @@ def delete_record(connection, record_id):
     record = one(connection, "SELECT * FROM records WHERE id=?", (record_id,))
     if not record or record.get("deleted_at"):
         raise ValueError("找不到这条实验记录")
+    trash_put(connection, "record", record_id, {"title": record.get("title"), "kind": record.get("kind")})
     release_record_effects(connection, record_id)
+    audit(connection, "record", record_id, "delete", {"title": record.get("title")}, None)
     connection.execute("UPDATE records SET deleted_at=?, updated_at=? WHERE id=?", (now(), now(), record_id))
     return {"ok": True}
 
@@ -2259,7 +2498,7 @@ def dispatch(method, path, body):
     if parts == ["api", "bootstrap"] and method == "GET":
         with LOCK, connect() as connection:
             return {
-                "reagents": [public_reagent(item) for item in rows(connection, "SELECT * FROM reagents ORDER BY id DESC")],
+                "reagents": [public_reagent(item) for item in rows(connection, "SELECT * FROM reagents WHERE COALESCE(deleted_at, '')='' ORDER BY id DESC")],
                 "projects": project_list(connection),
                 "options": options_store.load_options(),
                 "reagent_schema": reagent_schema.CATEGORY_FIELDS,
@@ -2288,6 +2527,21 @@ def dispatch(method, path, body):
             return saved
     if parts == ["api", "options", "fill-defaults"] and method == "POST":
         return options_store.fill_defaults()
+    if parts == ["api", "trash"] and method == "GET":
+        with LOCK, connect() as connection:
+            return list_trash(connection)
+    if len(parts) == 4 and parts[:2] == ["api", "trash"] and parts[3] == "restore" and method == "POST":
+        with LOCK, connect() as connection:
+            result = restore_trash(connection, int(parts[2]))
+            connection.commit()
+            return result
+    if parts == ["api", "audit"] and method == "GET":
+        with LOCK, connect() as connection:
+            return rows(connection, "SELECT * FROM audit_log ORDER BY id DESC LIMIT 200")
+    if parts == ["api", "backup"] and method == "POST":
+        return backup_now()
+    if parts == ["api", "restore"] and method == "POST":
+        return restore_backup((body or {}).get("path"))
     if parts == ["api", "demo"] and method == "POST":
         with LOCK, connect() as connection:
             project_id = load_demo(connection)
@@ -2306,7 +2560,7 @@ def dispatch(method, path, body):
         reagent_id = int(parts[2])
         with LOCK, connect() as connection:
             if method == "DELETE":
-                connection.execute("DELETE FROM reagents WHERE id=?", (reagent_id,))
+                soft_delete_reagent(connection, reagent_id)
             else:
                 write_reagent(connection, reagent_fields(body), reagent_id)
             connection.commit()
@@ -2338,7 +2592,7 @@ def dispatch(method, path, body):
             return {"ok": True}
     if len(parts) == 3 and parts[:2] == ["api", "projects"] and method == "DELETE":
         with LOCK, connect() as connection:
-            delete_project(connection, int(parts[2]))
+            soft_delete_project(connection, int(parts[2]))
             connection.commit()
             return {"ok": True}
     if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "groups" and method == "POST":
@@ -2734,11 +2988,26 @@ def self_check():
             options_store.apply_options(connection, options)
             connection.commit()
         created = dispatch("POST", f"/api/projects/{project_id}/workflows", {"kind": "elisa", "name": "ELISA"})
+        with connect() as connection:
+            names = table_names(connection)
+        assert {"records", "record_inputs", "reagent_usage", "trash", "audit_log"} <= names
         assert created["entity"] == "record" and created["kind"] == "elisa"
         detail = dispatch("GET", f"/api/projects/{project_id}", {})
         assert any(item["title"] == "ELISA" and item["kind"] == "elisa" for item in detail["records"])
         qpcr = dispatch("POST", f"/api/projects/{project_id}/workflows", {"kind": "qpcr", "name": "另一块 qPCR"})
         assert qpcr["entity"] == "workflow" and qpcr["kind"] == "qpcr"
+        boot = dispatch("GET", "/api/bootstrap", {})
+        reagent_id = boot["reagents"][0]["id"]
+        dispatch("DELETE", f"/api/reagents/{reagent_id}", {})
+        hidden = dispatch("GET", "/api/bootstrap", {})
+        assert all(item["id"] != reagent_id for item in hidden["reagents"])
+        trash = dispatch("GET", "/api/trash", {})
+        entry = next(item for item in trash if item["entity"] == "reagent" and item["entity_id"] == reagent_id)
+        assert entry["restorable"]
+        dispatch("POST", f"/api/trash/{entry['id']}/restore", {})
+        restored = dispatch("GET", "/api/bootstrap", {})
+        assert any(item["id"] == reagent_id for item in restored["reagents"])
+        assert dispatch("GET", "/api/audit", {})
         print("server self-check ok")
     finally:
         DB_PATH = original
