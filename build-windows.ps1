@@ -1,4 +1,4 @@
-param(
+﻿param(
  [string]$Python = 'python',
  [string]$WebViewInstaller,
  [ValidatePattern('^[a-fA-F0-9]{40}$')][string]$SigningThumbprint,
@@ -6,6 +6,7 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 Push-Location $PSScriptRoot
 try {
     & $Python -c "import struct, sys; assert sys.platform == 'win32' and struct.calcsize('P') == 8; assert sys.prefix != sys.base_prefix, 'Use an isolated virtual environment'"
@@ -57,16 +58,16 @@ try {
         if ($files.Count -eq 0) { continue }
         $target = Join-Path $license $pkg.Name
         foreach ($file in $files) {
-            $rel = [IO.Path]::GetRelativePath($pkg.FullName, $file.FullName)
+            $rel = $file.FullName.Substring($pkg.FullName.Length).TrimStart('\', '/')
             $dest = Join-Path $target $rel
             New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
             Copy-Item -LiteralPath $file.FullName -Destination $dest
         }
     }
-    Set-Content -LiteralPath (Join-Path $license 'Microsoft-WebView2.txt') -Encoding utf8NoBOM -Value @(
+    [IO.File]::WriteAllText((Join-Path $license 'Microsoft-WebView2.txt'), @(
         'Microsoft Edge WebView2 Evergreen Runtime x64 installer is distributed unmodified.',
         'https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution'
-    )
+    ) -join "`r`n", [Text.UTF8Encoding]::new($false))
     & $Python uninstall_windows.py --make-manifest $out
     if ($LASTEXITCODE -ne 0) { throw 'Could not create the uninstall manifest.' }
     $archive = Join-Path $PWD 'dist\LabBench-Windows-x64.zip'

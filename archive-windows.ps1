@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)][ValidatePattern('^v[0-9]+\.[0-9]+\.[0-9]+$')][string]$Version,
     [string]$ArchiveDir = (Join-Path $HOME 'Downloads\LabBench-版本包'),
@@ -9,6 +9,7 @@ param(
     [string]$SignTool = 'signtool.exe'
 )
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archiveRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ArchiveDir)
 if ($TestedZip) { $package = (Resolve-Path -LiteralPath $TestedZip).Path }
 $module = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'release_update.py') -Raw
@@ -54,7 +55,7 @@ try {
     if (Test-Path -LiteralPath $sum) {
         if ((Get-Content -LiteralPath $sum -Raw).TrimEnd() -cne $expected) { throw "Existing SHA-256 record for $Version differs." }
     } else {
-        $expected | Set-Content -LiteralPath $sum -Encoding utf8NoBOM
+        [IO.File]::WriteAllText($sum, "$expected`r`n", [Text.UTF8Encoding]::new($false))
     }
     [pscustomobject]@{ Version=$Version; Zip=$out; SHA256=$hash; Checksum=$sum }
 } finally {
