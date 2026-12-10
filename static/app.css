@@ -142,6 +142,9 @@ button.sample-tile:active { transform: scale(0.96); }
 .split { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 16px; align-items: start; }
 .choices { display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow: auto; }
 .analysis-plates { display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow: auto; }
+.dropzone { border: 1px dashed var(--line); border-radius: 14px; padding: 16px; text-align: center; color: var(--muted); background: var(--soft); cursor: pointer; }
+.dropzone.dragover { border-color: var(--accent); color: var(--ink); background: color-mix(in srgb, var(--accent) 12%, var(--card)); }
+.common-ref { outline: 1px dashed color-mix(in srgb, var(--accent) 45%, var(--line)); border-radius: 999px; padding: 2px 8px; }
 .analysis-plates .choice { grid-template-columns: 18px 1fr; }
 .check { display: inline-flex; align-items: center; gap: 6px; margin-right: 12px; }
 .analysis-plot { width: min(100%, 980px); height: auto; background: white; border: 1px solid var(--line); border-radius: 10px; }
