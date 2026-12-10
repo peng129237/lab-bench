@@ -110,14 +110,37 @@ class DesktopDialogs:
         self._url = url
         self._window = None
 
+    def _same_window(self):
+        return bool(self._window) and self._window.get_current_url().rstrip("/") == self._url
+
     def pick_export_directory(self):
-        if self._window.get_current_url().rstrip("/") != self._url:
+        if not self._same_window():
             return None
         initial = Path(server.export_settings.status()["directory"])
         chosen = self._window.create_file_dialog(
             webview.FileDialog.FOLDER, directory=str(initial if initial.is_dir() else FOLDER)
         )
         return str(chosen[0]) if chosen else None
+
+    def pick_backup_file(self):
+        if not self._same_window():
+            return None
+        chosen = self._window.create_file_dialog(
+            webview.FileDialog.OPEN,
+            allow_multiple=False,
+            file_types=("备份文件 (*.sqlite;*.zip)",),
+        )
+        return str(chosen[0]) if chosen else None
+
+    def pick_attachment_files(self):
+        if not self._same_window():
+            return None
+        chosen = self._window.create_file_dialog(
+            webview.FileDialog.OPEN,
+            allow_multiple=True,
+            file_types=("所有文件 (*.*)",),
+        )
+        return [str(path) for path in chosen] if chosen else []
 
 
 def configure_data(data_dir):

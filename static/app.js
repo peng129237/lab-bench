@@ -43,6 +43,7 @@ const state = {
   reagentId: null,
   ledgerQuery: "",
   ledgerAlert: "",
+  ledgerSort: null,
   qpcrDraft: null,
   added: { rna: [], rt: [] },
   editRun: null,
@@ -394,15 +395,7 @@ function reagentFormHtml() {
         </div>
         <div class="grid-2">
           <label>批号<input name="lot"></label>
-          <label>CAS<input name="cas_no"></label>
-        </div>
-        <div class="grid-2">
-          <label>供应商<input name="supplier"></label>
-          <label>价格<input name="price" placeholder="120 元"></label>
-        </div>
-        <div class="grid-2">
-          <label>采购人<input name="purchaser"></label>
-          <label>保管人<input name="owner"></label>
+          <label>位置<input name="location"></label>
         </div>
         <div class="grid-3">
           <label>库存<span class="qty-pair"><input name="stock_qty" type="number" min="0" step="any"><select name="stock_unit">${unitOptions(units.includes("μL") ? "μL" : units[0], units)}</select></span></label>
@@ -413,12 +406,26 @@ function reagentFormHtml() {
           <label>到货<input type="date" name="arrival_date"></label>
           <label>开封<input type="date" name="open_date"></label>
         </div>
-        <div class="grid-2">
-          <label>开封后有效天数<input name="open_shelf_days" type="number" min="0" step="1"></label>
-          <label>位置<input name="location"></label>
-        </div>
         <label class="check"><input type="checkbox" name="light_protect" value="1">避光</label>
-        <label>危险性<input name="hazard" placeholder="易燃、腐蚀"></label>
+        <details class="form-more">
+          <summary>更多信息（采购 / 安全 / 附件）</summary>
+          <div class="stack">
+            <div class="grid-2">
+              <label>供应商<input name="supplier"></label>
+              <label>价格<input name="price" placeholder="120 元"></label>
+            </div>
+            <div class="grid-2">
+              <label>采购人<input name="purchaser"></label>
+              <label>保管人<input name="owner"></label>
+            </div>
+            <div class="grid-2">
+              <label>CAS<input name="cas_no"></label>
+              <label>开封后有效天数<input name="open_shelf_days" type="number" min="0" step="1"></label>
+            </div>
+            <label>危险性<input name="hazard" placeholder="易燃、腐蚀"></label>
+            <label>附件路径，每行一个<textarea name="attachments_text" placeholder="D:\\lab\\coa.pdf"></textarea></label>
+          </div>
+        </details>
         <div class="grid-2">
           <label>数量备注<input name="quantity_note" placeholder="1 盒"></label>
           <label>状态<select name="status">${options(statusChoices().map((item) => ({ value: item, label: item })), "未开封")}</select></label>
@@ -427,11 +434,11 @@ function reagentFormHtml() {
           <label>使用效果<select name="effect">${options(EFFECTS.map((item) => ({ value: item, label: item })), "尚未使用")}</select></label>
           <label>效果备注<input name="effect_note"></label>
         </div>
-        <label>附件路径，每行一个<textarea name="attachments_text" placeholder="D:\\lab\\coa.pdf"></textarea></label>
         <label>其他信息<textarea name="extra_info"></textarea></label>
         <div id="reagent-usage"></div>
         <div class="row">
           <button type="button" class="btn-ghost" data-act="new-reagent">清空</button>
+          <button type="button" class="btn-ghost" id="copy-reagent" data-act="copy-reagent" hidden>复制为新试剂</button>
           <button type="button" class="btn-danger" id="delete-reagent" data-act="delete-reagent" hidden>删除</button>
         </div>
       </form>`;
@@ -495,6 +502,7 @@ function fillReagent(item) {
   $("#reagent-form").reset();
   $("#reagent-title").textContent = item ? "编辑试剂" : "新试剂";
   $("#delete-reagent").hidden = !item;
+  $("#copy-reagent").hidden = !item;
   $("#reagent-form").querySelector("[data-act=save-reagent]").textContent = item ? "保存修改" : "登记";
   const category = item?.category || optLabels("reagent_categories", CATEGORIES)[0];
   const storageLabels = optLabels("storage_conditions", STORAGES);
@@ -507,6 +515,8 @@ function fillReagent(item) {
   namedFields("uses").forEach((input) => { input.checked = selected.has(input.value); });
   field("light_protect").checked = Boolean(item.light_protect);
   assignField("attachments_text", (item.attachments || []).join("\n"));
+  const more = $("#reagent-form")?.querySelector(".form-more");
+  if (more) more.open = ["supplier", "price", "purchaser", "owner", "cas_no", "hazard", "open_shelf_days"].some((name) => item[name]) || (item.attachments || []).length > 0;
   const extra = item.extra || {};
   for (const def of fieldsForCategory(item.category)) assignField(def.name, item[def.name] ?? extra[def.name]);
 }
@@ -541,10 +551,25 @@ function cellOf(item, id) {
   if (id === "effect") return pill(item[id]);
   return esc(item[id] || "—");
 }
+const SORTABLE_COLUMNS = new Set(["name", "category", "storage", "expiry_date", "stock", "arrival_date"]);
+function ledgerSortValue(item, key) {
+  if (key === "stock") {
+    if (item.stock_qty === null || item.stock_qty === undefined || item.stock_qty === "") return null;
+    const number = Number(item.stock_qty);
+    return Number.isFinite(number) ? number : null;
+  }
+  return String(item[key] || "");
+}
 function renderLedgerHead() {
   const columns = visibleColumns();
   const head = $("#ledger-head");
-  if (head) head.innerHTML = `<tr>${columns.map(([, label]) => `<th>${label}</th>`).join("")}</tr>`;
+  if (!head) return;
+  head.innerHTML = `<tr>${columns.map(([id, label]) => {
+    if (!SORTABLE_COLUMNS.has(id)) return `<th>${label}</th>`;
+    const active = state.ledgerSort?.key === id;
+    const mark = active ? (state.ledgerSort.dir === "asc" ? " ↑" : " ↓") : "";
+    return `<th><button type="button" class="th-sort" data-act="sort-ledger" data-sort="${id}">${label}${mark}</button></th>`;
+  }).join("")}</tr>`;
 }
 function renderLedgerRows() {
   const body = $("#ledger-body");
@@ -561,6 +586,18 @@ function renderLedgerRows() {
     && (!status || item.status === status)
     && reagentMatches(item, query)
     && (!state.ledgerAlert || reagentAlerts(item).includes(state.ledgerAlert)));
+  if (state.ledgerSort) {
+    const { key, dir } = state.ledgerSort;
+    list.sort((a, b) => {
+      const left = ledgerSortValue(a, key);
+      const right = ledgerSortValue(b, key);
+      if (left === right) return 0;
+      if (left === null) return 1;
+      if (right === null) return -1;
+      const order = typeof left === "number" && typeof right === "number" ? left - right : String(left).localeCompare(String(right), "zh");
+      return dir === "asc" ? order : -order;
+    });
+  }
   body.innerHTML = list.map((item) => `<tr class="clickable ${reagentAlerts(item).length ? "attention" : ""} ${item.id === state.reagentId ? "active" : ""}" data-act="edit-reagent" data-id="${item.id}">
     ${columns.map(([id]) => `<td>${cellOf(item, id)}</td>`).join("")}
   </tr>`).join("") || `<tr><td colspan="${columns.length}">没有符合筛选的试剂。</td></tr>`;
@@ -858,6 +895,11 @@ function recordTableHtml() {
   const body = draft.rows.map((row, rowIndex) => `<tr>${draft.columns.map((_, colIndex) => `<td><input data-cell="${rowIndex}:${colIndex}" value="${esc(row[colIndex] || "")}"></td>`).join("")}<td><button type="button" class="btn-ghost small" data-act="remove-result-row" data-index="${rowIndex}">移除</button></td></tr>`).join("");
   return `<table><thead><tr>${head}<th></th></tr></thead><tbody>${body}</tbody></table>`;
 }
+function attachmentListHtml(value) {
+  const paths = String(value || "").split(/\n/).map((item) => item.trim()).filter(Boolean);
+  if (!paths.length) return `<p class="help">还没有附件。桌面版可以选择文件，预览时也可以逐行粘贴路径。</p>`;
+  return paths.map((path) => `<div class="row attachment-row"><span>${esc(path)}</span><button type="button" class="btn-ghost small" data-act="open-path" data-path="${esc(path)}">打开</button></div>`).join("");
+}
 function recordReagentHtml() {
   const rows = state.recordDraft?.reagents || [];
   if (!rows.length) return `<p class="help">还没有试剂。</p>`;
@@ -915,7 +957,9 @@ function renderRecord() {
       <label>结论<textarea id="record-conclusion" name="conclusion">${esc(record.conclusion || "")}</textarea></label>
       <label>标签<input id="record-tags" value="${esc(record.tags || "")}" placeholder="用逗号或空格分开，例如 预实验 标准曲线"></label>
       <label>附件路径，每行一个<textarea id="record-attachments">${esc((record.attachments || []).join("\n"))}</textarea></label>
-      <div class="row"><button type="button" class="btn" data-act="save-record">保存</button><button type="button" class="btn-ghost" data-act="export-record">导出 PDF</button><button type="button" class="btn-ghost" data-act="open-attachment">打开第一条附件</button></div>
+      <div class="row"><button type="button" class="btn-ghost" data-act="pick-attachment-files" data-desktop-pick hidden>选择文件</button></div>
+      <div id="record-attachment-list">${attachmentListHtml((record.attachments || []).join("\n"))}</div>
+      <div class="row"><button type="button" class="btn" data-act="save-record">保存</button><button type="button" class="btn-ghost" data-act="export-record">导出 PDF</button></div>
     </form>`;
 }
 function renderWorkflow() {
@@ -1164,8 +1208,13 @@ function addedRows(kind) {
     </div>`;
   }).join("");
 }
-function pickerSheet(kind) {
-  const lots = candidateLots(kind);
+function pickerGroups(kind, query = "") {
+  const needle = String(query || "").trim().toLowerCase();
+  const lots = candidateLots(kind).filter((lot) => {
+    if (!needle) return true;
+    const sample = sampleOf(lot.sample_id);
+    return `${sample?.code || ""} ${lot.lot_code} ${lotKindName(lot)}`.toLowerCase().includes(needle);
+  });
   const groups = [];
   for (const group of state.project.groups) {
     const rows = lots.filter((lot) => sampleOf(lot.sample_id)?.group_id === group.id);
@@ -1173,19 +1222,37 @@ function pickerSheet(kind) {
   }
   const loose = lots.filter((lot) => !state.project.groups.some((group) => group.id === sampleOf(lot.sample_id)?.group_id));
   if (loose.length) groups.push({ title: "未分组", rows: loose });
-  const body = groups.map((group) => `<div><h3>${esc(group.title)}</h3><div class="pick-grid">${group.rows.map((lot) => {
-    const sample = sampleOf(lot.sample_id);
-    const selected = state.pickIds?.has(lot.id) ? " selected" : "";
-    const kindName = lotKindName(lot);
-    return `<button type="button" class="pick-lot${selected}" data-act="toggle-lot" data-id="${lot.id}">
-      <strong>${esc(sample?.code || lot.lot_code)}</strong>
-      <span>${esc(lot.lot_code)} · ${esc(kindName)}</span>
-      <span>可用 ${esc(qty((lot.remaining_ul || 0) + reservedAmount(lot.id), lot.unit))}${lot.concentration ? ` · ${num(lot.concentration)} ng/μL` : ""}</span>
-    </button>`;
-  }).join("")}</div></div>`).join("") || `<p class="help">这一步还没有可做的材料。</p>`;
+  return groups;
+}
+function pickerBoardHtml(kind, query = "") {
+  const groups = pickerGroups(kind, query);
+  return groups.map((group) => {
+    const ids = group.rows.map((lot) => lot.id).join(",");
+    return `<div class="pick-group"><div class="row"><h3>${esc(group.title)}</h3><button type="button" class="btn-ghost small" data-act="pick-group" data-mode="all" data-ids="${ids}">全选本组</button><button type="button" class="btn-ghost small" data-act="pick-group" data-mode="none" data-ids="${ids}">取消本组</button></div><div class="pick-grid">${group.rows.map((lot) => {
+      const sample = sampleOf(lot.sample_id);
+      const selected = state.pickIds?.has(lot.id) ? " selected" : "";
+      return `<button type="button" class="pick-lot${selected}" data-act="toggle-lot" data-id="${lot.id}">
+        <strong>${esc(sample?.code || lot.lot_code)}</strong>
+        <span>${esc(lot.lot_code)} · ${esc(lotKindName(lot))}</span>
+        <span>可用 ${esc(qty((lot.remaining_ul || 0) + reservedAmount(lot.id), lot.unit))}${lot.concentration ? ` · ${num(lot.concentration)} ng/μL` : ""}</span>
+      </button>`;
+    }).join("")}</div></div>`;
+  }).join("") || `<p class="help">没有符合的材料。</p>`;
+}
+function refreshPickBoard() {
+  const board = $("#pick-board");
+  if (!board || !state.pickKind) return;
+  const query = $("#picker-search")?.value || "";
+  board.innerHTML = pickerBoardHtml(state.pickKind, query);
+  const count = $("#pick-count");
+  if (count) count.textContent = `已选 ${state.pickIds?.size || 0} 个`;
+}
+function pickerSheet(kind) {
   return `<div class="sheet-head"><div><h2>选择样本</h2><p class="help" id="pick-count">已选 ${state.pickIds?.size || 0} 个</p></div>
     <button type="button" class="icon-close" data-act="close-sheet" aria-label="关闭">×</button></div>
-    <div class="pick-board">${body}</div>
+    <label>搜索<input id="picker-search" placeholder="编号或材料名" autocomplete="off"></label>
+    <div class="row"><button type="button" class="btn-ghost small" data-act="pick-visible" data-mode="all">全选当前</button><button type="button" class="btn-ghost small" data-act="pick-visible" data-mode="none">清空已选</button></div>
+    <div class="pick-board" id="pick-board">${pickerBoardHtml(kind, "")}</div>
     <div class="row" style="margin-top:14px"><button type="button" class="btn" data-act="apply-picker" data-picker="${kind}">用这些样本</button></div>`;
 }
 function rnaStep() {
@@ -1471,8 +1538,9 @@ function analysisStep() {
 }
 
 function syncAdded(kind) {
+  const bucket = kind === "qpcr" ? state.qpcrDraft?.lines : kind === "record" ? state.recordDraft?.inputs : state.added[kind];
   document.querySelectorAll(`[data-added-kind="${kind}"]`).forEach((row) => {
-    const item = state.added[kind]?.[Number(row.dataset.addedIndex)];
+    const item = bucket?.[Number(row.dataset.addedIndex)];
     if (!item) return;
     row.querySelectorAll("[data-added-field]").forEach((input) => {
       item[input.dataset.addedField] = input.dataset.addedField === "lot_id" ? Number(input.value) : input.value;
@@ -1845,7 +1913,7 @@ function exportSettingsCard() {
     <p id="export-current" class="help" aria-live="polite">${exportSettings.export_warning ? esc(exportSettings.export_warning) : `当前位置${exportSettings.is_default ? "（默认）" : ""}：${esc(exportSettings.directory || "—")}`}</p>
     <div class="export-folder-controls">
       <input id="export-directory" type="text" value="${esc(exportSettings.directory || "")}" autocomplete="off" spellcheck="false">
-      <button type="button" class="btn-ghost" data-act="pick-export-directory" ${usePicker ? "" : "hidden"}>选择文件夹</button>
+      <button type="button" class="btn-ghost" data-act="pick-export-directory" data-desktop-pick ${usePicker ? "" : "hidden"}>选择文件夹</button>
     </div>
     <div class="row"><button type="button" class="btn" data-act="save-export-directory">保存路径</button>
       <button type="button" class="btn-ghost" data-act="reset-export-directory">恢复默认</button></div>`;
@@ -1905,7 +1973,7 @@ function dataToolsCard() {
     <p class="help">立即备份会把数据库和选项写到导出文件夹里的「备份」目录。恢复前会先自动备份当前数据。</p>
     <div class="row"><button type="button" class="btn" data-act="backup-now">立即备份</button></div>
     <label>从备份恢复<input id="restore-path" placeholder="lab-日期.sqlite 或同名 zip 的完整路径"></label>
-    <div class="row"><button type="button" class="btn-ghost" data-act="restore-backup">从备份恢复</button></div>
+    <div class="row"><button type="button" class="btn-ghost" data-act="pick-backup-file" data-desktop-pick hidden>选择文件</button><button type="button" class="btn-ghost" data-act="restore-backup">从备份恢复</button></div>
     <h3>回收站</h3>
     <p class="help">试剂、项目和通用记录可以在 30 天内恢复。qPCR 的单次记录删除后只保留查看。</p>
     <div id="trash-list"><p class="help">正在读取…</p></div>
@@ -2011,6 +2079,28 @@ const actions = {
     openSheet(reagentFormHtml());
     fillReagent(null);
     loadReagentUsage(null);
+  },
+  "copy-reagent"() {
+    const source = state.reagents.find((item) => item.id === state.reagentId);
+    if (!source) return;
+    state.reagentId = null;
+    fillReagent(source);
+    $("#reagent-title").textContent = "复制为新试剂";
+    $("#delete-reagent").hidden = true;
+    $("#copy-reagent").hidden = true;
+    $("#reagent-form").querySelector("[data-act=save-reagent]").textContent = "登记";
+    assignField("lot", "");
+    assignField("arrival_date", "");
+    assignField("open_date", "");
+    assignField("expiry_date", "");
+    loadReagentUsage(null);
+  },
+  "sort-ledger"(node) {
+    const key = node.dataset.sort;
+    if (state.ledgerSort?.key === key) state.ledgerSort = { key, dir: state.ledgerSort.dir === "asc" ? "desc" : "asc" };
+    else state.ledgerSort = { key, dir: "asc" };
+    renderLedgerHead();
+    renderLedgerRows();
   },
   async "save-reagent"() {
     const payload = reagentPayload();
@@ -2425,10 +2515,28 @@ const actions = {
     const result = await api("POST", `/api/records/${state.recordId}/export`, {});
     toast(`PDF 已保存：${result.folder}\\${result.name}`);
   },
-  async "open-attachment"() {
-    const path = $("#record-attachments").value.split(/\n/).map((item) => item.trim()).find(Boolean);
-    if (!path) throw new Error("先填写附件路径");
+  async "open-path"(node) {
+    const path = node?.dataset?.path || "";
+    if (!path) throw new Error("没有可打开的路径");
     await api("POST", "/api/open-path", { path });
+  },
+  async "pick-backup-file"() {
+    const pick = window.pywebview?.api?.pick_backup_file;
+    if (!pick) return;
+    const chosen = await pick();
+    if (chosen && $("#restore-path")) $("#restore-path").value = chosen;
+  },
+  async "pick-attachment-files"() {
+    const pick = window.pywebview?.api?.pick_attachment_files;
+    if (!pick) return;
+    const chosen = await pick();
+    const box = $("#record-attachments");
+    if (!box || !chosen?.length) return;
+    const current = box.value.split(/\n/).map((item) => item.trim()).filter(Boolean);
+    chosen.forEach((path) => { if (path && !current.includes(path)) current.push(path); });
+    box.value = current.join("\n");
+    const list = $("#record-attachment-list");
+    if (list) list.innerHTML = attachmentListHtml(box.value);
   },
   async "delete-workflow"() {
     if (!confirm("删除这个流程及其提取、反转录和孔板，并退回已扣体积？")) return;
@@ -2463,6 +2571,28 @@ const actions = {
     state.pickKind = kind;
     state.pickIds = new Set(selectedItems(kind).map((item) => item.lot_id));
     openSheet(pickerSheet(kind));
+  },
+  "pick-visible"(node) {
+    const enable = node.dataset.mode === "all";
+    if (!enable) state.pickIds.clear();
+    document.querySelectorAll("#pick-board .pick-lot").forEach((button) => {
+      const id = Number(button.dataset.id);
+      if (enable) state.pickIds.add(id);
+      button.classList.toggle("selected", state.pickIds.has(id));
+    });
+    const count = $("#pick-count");
+    if (count) count.textContent = `已选 ${state.pickIds.size} 个`;
+  },
+  "pick-group"(node) {
+    const enable = node.dataset.mode === "all";
+    const ids = String(node.dataset.ids || "").split(",").map(Number).filter(Boolean);
+    ids.forEach((id) => {
+      if (enable) state.pickIds.add(id);
+      else state.pickIds.delete(id);
+      document.querySelector(`#pick-board .pick-lot[data-id="${id}"]`)?.classList.toggle("selected", state.pickIds.has(id));
+    });
+    const count = $("#pick-count");
+    if (count) count.textContent = `已选 ${state.pickIds.size} 个`;
   },
   "toggle-lot"(node) {
     const id = Number(node.dataset.id);
@@ -2961,11 +3091,17 @@ document.body.addEventListener("change", (event) => {
 document.body.addEventListener("input", (event) => {
   if (event.target.id === "reagent-query") {
     if (event.isComposing) return;
-    const query = event.target.value.trim().toLowerCase();
-    const hits = !query ? [] : visibleReagents().filter((item) => reagentMatches(item, query)).slice(0, 8);
-    const box = $("#reagent-hits");
-    if (box) box.innerHTML = hits.map((item) => `<button type="button" class="btn-ghost small" data-act="add-record-reagent" data-id="${item.id}">${esc(item.name)}</button>`).join(" ");
+    showReagentHits(event.target.value);
     return;
+  }
+  if (event.target.id === "picker-search") {
+    if (event.isComposing) return;
+    refreshPickBoard();
+    return;
+  }
+  if (event.target.id === "record-attachments") {
+    const list = $("#record-attachment-list");
+    if (list) list.innerHTML = attachmentListHtml(event.target.value);
   }
   if (event.target.id === "ledger-search") {
     if (event.isComposing) return;
@@ -2976,9 +3112,22 @@ document.body.addEventListener("input", (event) => {
   try { $("#batch-count").textContent = `将处理 ${expandCodes(event.target.value).length} 个编号`; }
   catch (error) { $("#batch-count").textContent = error.message; }
 });
+function showReagentHits(query) {
+  const box = $("#reagent-hits");
+  if (!box) return;
+  const needle = String(query || "").trim();
+  const hits = needle
+    ? visibleReagents().filter((item) => reagentMatches(item, needle)).slice(0, 8)
+    : visibleReagents().slice(0, 8);
+  box.innerHTML = hits.map((item) => `<button type="button" class="btn-ghost small" data-act="add-record-reagent" data-id="${item.id}">${esc(item.name)}</button>`).join(" ");
+}
+document.body.addEventListener("focusin", (event) => {
+  if (event.target.id === "reagent-query" && !event.target.value.trim()) showReagentHits("");
+});
 document.body.addEventListener("compositionend", (event) => {
   if (event.target.id === "ledger-search") renderLedgerRows();
-  if (event.target.id === "reagent-query") event.target.dispatchEvent(new Event("input", { bubbles: true }));
+  if (event.target.id === "reagent-query") showReagentHits(event.target.value);
+  if (event.target.id === "picker-search") refreshPickBoard();
 });
 document.body.addEventListener("submit", (event) => event.preventDefault());
 document.body.addEventListener("keydown", (event) => {
@@ -2992,8 +3141,7 @@ $("#theme").addEventListener("change", () => {
   localStorage.setItem("lab-bench-theme", $("#theme").value);
 });
 window.addEventListener("pywebviewready", () => {
-  const picker = document.querySelector('[data-act="pick-export-directory"]');
-  if (picker) picker.hidden = false;
+  document.querySelectorAll("[data-desktop-pick]").forEach((node) => { node.hidden = false; });
 });
 refreshLists().then(() => {
   show();
