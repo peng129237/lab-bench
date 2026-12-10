@@ -41,7 +41,27 @@ DEFAULTS = {
         {"id": "flow", "label": "流式"},
         {"id": "stain", "label": "染色"},
     ],
-    "project_types": ["人群", "动物", "细胞"],
+    "project_types": [
+        {"id": "human", "label": "人群"},
+        {"id": "animal", "label": "动物"},
+        {"id": "cell", "label": "细胞"},
+    ],
+    "material_templates": [
+        {"name": "全血", "code": "b"},
+        {"name": "血清", "code": "s"},
+        {"name": "血浆", "code": "p"},
+        {"name": "尿", "code": "u"},
+        {"name": "粪便", "code": "f"},
+        {"name": "肝组织", "code": "l"},
+        {"name": "脂肪", "code": "a"},
+        {"name": "肠段", "code": "i"},
+        {"name": "细胞沉淀", "code": "c"},
+        {"name": "上清", "code": "n"},
+        {"name": "肾组织", "code": "k"},
+        {"name": "脾组织", "code": "sp"},
+        {"name": "肺组织", "code": "lu"},
+        {"name": "脑组织", "code": "br"},
+    ],
     "workflow_types": [{"id": "qpcr", "label": "qPCR"}],
     "quantity_units": ["μL", "mL", "g", "份"],
 }
@@ -50,7 +70,6 @@ PROTECTED_UNITS = {"μL", "mL", "g", "份"}
 IMPLEMENTED_WORKFLOWS = {"qpcr"}
 STRING_LISTS = {
     "storage_conditions": ("reagents", "storage"),
-    "project_types": ("projects", "project_type"),
     "quantity_units": ("lots", "unit"),
 }
 KNOWN_USE_IDS = {
@@ -68,6 +87,7 @@ KNOWN_USE_IDS = {
     "流式": "flow",
     "染色": "stain",
 }
+KNOWN_PROJECT_IDS = {"人群": "human", "动物": "animal", "细胞": "cell"}
 
 
 def load_options():
@@ -83,6 +103,7 @@ def load_options():
         if key in merged and value:
             merged[key] = value
     merged["kit_uses"] = normalize_uses(merged.get("kit_uses"))
+    merged["project_types"] = normalize_pairs(merged.get("project_types"), KNOWN_PROJECT_IDS)
     return merged
 
 
@@ -91,8 +112,8 @@ def stable_custom_id(label):
     return f"custom-{digest}"
 
 
-def normalize_uses(items):
-    """把旧的纯字符串用途换成稳定 id。未知名称得到可重复的 custom-* id。"""
+def normalize_pairs(items, known):
+    """把旧的纯字符串换成稳定 id。未知名称得到可重复的 custom-* id。"""
     cleaned = []
     seen_ids = set()
     seen_labels = set()
@@ -106,13 +127,17 @@ def normalize_uses(items):
         if not label:
             continue
         if not item_id:
-            item_id = KNOWN_USE_IDS.get(label) or stable_custom_id(label)
+            item_id = known.get(label) or stable_custom_id(label)
         if item_id in seen_ids or label in seen_labels:
             continue
         seen_ids.add(item_id)
         seen_labels.add(label)
         cleaned.append({"id": item_id, "label": label})
     return cleaned
+
+
+def normalize_uses(items):
+    return normalize_pairs(items, KNOWN_USE_IDS)
 
 
 def parse_uses_value(value):
@@ -244,6 +269,42 @@ def _append_missing_pairs(current, defaults):
     return rows
 
 
+def _clean_templates(items):
+    if items is None:
+        return [dict(item) for item in DEFAULTS["material_templates"]]
+    cleaned = []
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        code = str(item.get("code") or "").strip()
+        if not name or not code:
+            continue
+        if not code.isascii() or not code.isalnum() or not 1 <= len(code) <= 6:
+            raise ValueError(f"材料短码「{code}」要用 1 到 6 位字母或数字")
+        if code.lower() in seen:
+            continue
+        seen.add(code.lower())
+        cleaned.append({"name": name, "code": code})
+    return cleaned
+
+
+def _sync_project_types(connection, old_items, new_items):
+    old_map = {item["id"]: item["label"] for item in old_items or []}
+    new_map = {item["id"]: item["label"] for item in new_items or []}
+    for item_id, label in new_map.items():
+        previous = old_map.get(item_id)
+        if previous and previous != label:
+            connection.execute("UPDATE projects SET project_type=? WHERE project_type=?", (label, previous))
+    for item_id, label in old_map.items():
+        if item_id in new_map:
+            continue
+        used = connection.execute("SELECT COUNT(*) AS n FROM projects WHERE project_type=?", (label,)).fetchone()["n"]
+        if used:
+            raise ValueError(f"还有 {used} 个项目属于「{label}」，不能删除这个项目类型")
+
+
 def fill_defaults():
     """只追加缺失的默认项，不改用户已经写过的名称。"""
     current = load_options()
@@ -256,6 +317,15 @@ def fill_defaults():
             storage.append(label)
     current["storage_conditions"] = storage
     current["kit_uses"] = _append_missing_pairs(current["kit_uses"], DEFAULTS["kit_uses"])
+    current["project_types"] = _append_missing_pairs(current["project_types"], DEFAULTS["project_types"])
+    templates = [dict(item) for item in current.get("material_templates") or []]
+    codes = {item["code"].lower() for item in templates}
+    for item in DEFAULTS["material_templates"]:
+        if item["code"].lower() in codes:
+            continue
+        templates.append(dict(item))
+        codes.add(item["code"].lower())
+    current["material_templates"] = templates
     OPTIONS_PATH.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
     return current
 
@@ -266,9 +336,10 @@ def apply_options(connection, payload):
         "reagent_categories": _clean_pairs(payload.get("reagent_categories"), "试剂分类"),
         "storage_conditions": _clean_strings(payload.get("storage_conditions"), "保存条件"),
         "kit_uses": _clean_pairs(normalize_uses(payload.get("kit_uses")), "实验用途"),
-        "project_types": _clean_strings(payload.get("project_types"), "项目类型"),
+        "project_types": _clean_pairs(normalize_pairs(payload.get("project_types"), KNOWN_PROJECT_IDS), "项目类型"),
         "workflow_types": _clean_pairs(payload.get("workflow_types"), "实验流程类型"),
         "quantity_units": _clean_strings(payload.get("quantity_units"), "数量单位"),
+        "material_templates": _clean_templates(payload.get("material_templates")),
     }
     if "qpcr" not in {item["id"] for item in new["workflow_types"]}:
         raise ValueError("qPCR 这项流程类型需要保留")
@@ -296,6 +367,7 @@ def apply_options(connection, payload):
             raise ValueError(f"还有 {used} 条试剂属于「{label}」，不能删除这个分类")
 
     _sync_use_labels(connection, old["kit_uses"], new["kit_uses"])
+    _sync_project_types(connection, old["project_types"], new["project_types"])
 
     for key, (table, column) in STRING_LISTS.items():
         previous_values = old[key] if key != "quantity_units" else old[key]

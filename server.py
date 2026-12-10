@@ -33,6 +33,8 @@ LOCK = threading.Lock()
 
 EFFECTS = ("尚未使用", "能用", "不好用", "不能用")
 REAGENT_STATUS = ("未开封", "使用中", "快用完", "用完", "已过期", "报废", "借出")
+LOT_STATUSES = ("在库", "已用完", "外送检测", "销毁", "丢失")
+SOURCE_LEVELS = ("stock", "aliquot", "derived")
 CODE_RE = re.compile(r"^[A-Za-z0-9]{1,6}$")
 
 
@@ -148,7 +150,17 @@ def schema(connection):
             group_id INTEGER,
             code TEXT NOT NULL,
             received_date TEXT DEFAULT '',
-            note TEXT DEFAULT ''
+            note TEXT DEFAULT '',
+            subject_id TEXT DEFAULT '',
+            sex TEXT DEFAULT '',
+            birth_or_age TEXT DEFAULT '',
+            weight TEXT DEFAULT '',
+            timepoint TEXT DEFAULT '',
+            batch TEXT DEFAULT '',
+            status TEXT DEFAULT '在库',
+            status_date TEXT DEFAULT '',
+            status_note TEXT DEFAULT '',
+            attrs_json TEXT DEFAULT '{}'
         );
         CREATE TABLE IF NOT EXISTS lots (
             id INTEGER PRIMARY KEY,
@@ -165,6 +177,7 @@ def schema(connection):
             concentration REAL,
             location TEXT DEFAULT '',
             status TEXT DEFAULT '在库',
+            status_note TEXT DEFAULT '',
             received_date TEXT DEFAULT '',
             source_run_id INTEGER,
             note TEXT DEFAULT ''
@@ -277,6 +290,8 @@ def init_db():
                     "extra_info": item.get("extra_info") or "",
                 })
             ensure_reagent_columns(connection)
+            ensure_sample_columns(connection)
+            ensure_lot_columns(connection)
             migrate_reagent_uses(connection)
         else:
             schema(connection)
@@ -284,6 +299,8 @@ def init_db():
             ensure_block_order(connection)
             ensure_well_role(connection)
             ensure_reagent_columns(connection)
+            ensure_sample_columns(connection)
+            ensure_lot_columns(connection)
             migrate_reagent_uses(connection)
         connection.commit()
 
@@ -328,6 +345,29 @@ REAGENT_EXTRA_COLUMNS = (
     ("light_protect", "INTEGER DEFAULT 0"),
     ("deleted_at", "TEXT DEFAULT ''"),
 )
+
+
+SAMPLE_EXTRA_COLUMNS = (
+    ("subject_id", "TEXT DEFAULT ''"),
+    ("sex", "TEXT DEFAULT ''"),
+    ("birth_or_age", "TEXT DEFAULT ''"),
+    ("weight", "TEXT DEFAULT ''"),
+    ("timepoint", "TEXT DEFAULT ''"),
+    ("batch", "TEXT DEFAULT ''"),
+    ("status", "TEXT DEFAULT '在库'"),
+    ("status_date", "TEXT DEFAULT ''"),
+    ("status_note", "TEXT DEFAULT ''"),
+    ("attrs_json", "TEXT DEFAULT '{}'"),
+)
+
+
+def ensure_sample_columns(connection):
+    for column, definition in SAMPLE_EXTRA_COLUMNS:
+        ensure_column(connection, "samples", column, definition)
+
+
+def ensure_lot_columns(connection):
+    ensure_column(connection, "lots", "status_note", "TEXT DEFAULT ''")
 
 
 def ensure_reagent_columns(connection):
@@ -786,7 +826,13 @@ def adjust_remaining(connection, lot_id, delta):
     if remaining < -1e-6:
         raise ValueError(f"{lot['lot_code']} 剩余 {lot['remaining_ul']} {lot.get('unit') or 'μL'}，不够扣减")
     remaining = max(0, remaining)
-    status = "已用完" if remaining <= 1e-6 else "在库"
+    current = lot.get("status") or "在库"
+    if remaining <= 1e-6:
+        status = "已用完"
+    elif current in {"在库", "已用完", ""}:
+        status = "在库"
+    else:
+        status = current
     connection.execute("UPDATE lots SET remaining_ul=?, status=? WHERE id=?", (remaining, status, lot_id))
 
 
@@ -796,13 +842,15 @@ def project_payload(connection, project_id):
         raise ValueError("找不到这个实验项目")
     groups = rows(connection, "SELECT * FROM groups WHERE project_id=? ORDER BY sort_order, id", (project_id,))
     material_types = rows(connection, "SELECT * FROM material_types WHERE project_id=? ORDER BY id", (project_id,))
-    samples = rows(
-        connection,
-        """SELECT samples.*, groups.name AS group_name, groups.code AS group_code
-           FROM samples LEFT JOIN groups ON groups.id = samples.group_id
-           WHERE samples.project_id=? ORDER BY samples.id""",
-        (project_id,),
-    )
+    samples = [
+        public_sample(item) for item in rows(
+            connection,
+            """SELECT samples.*, groups.name AS group_name, groups.code AS group_code
+               FROM samples LEFT JOIN groups ON groups.id = samples.group_id
+               WHERE samples.project_id=? ORDER BY samples.id""",
+            (project_id,),
+        )
+    ]
     lots = rows(connection, "SELECT * FROM lots WHERE project_id=? ORDER BY id", (project_id,))
     workflows = rows(connection, "SELECT * FROM workflows WHERE project_id=? ORDER BY id", (project_id,))
     for workflow in workflows:
@@ -903,6 +951,47 @@ def delete_project(connection, project_id):
     connection.execute("DELETE FROM projects WHERE id=?", (project_id,))
 
 
+def public_sample(item):
+    row = dict(item)
+    try:
+        attrs = json.loads(row.get("attrs_json") or "{}")
+    except (TypeError, json.JSONDecodeError):
+        attrs = {}
+    row["attrs"] = attrs if isinstance(attrs, dict) else {}
+    return row
+
+
+def sample_profile(body):
+    attrs = body.get("attrs") if isinstance(body.get("attrs"), dict) else {}
+    cleaned = {}
+    for key, value in attrs.items():
+        name = text(key)
+        content = text(value)
+        if name and content:
+            cleaned[name] = content
+    status = text(body.get("status")) or "在库"
+    if status not in LOT_STATUSES:
+        raise ValueError("样本状态无效")
+    return {
+        "subject_id": text(body.get("subject_id")),
+        "sex": text(body.get("sex")),
+        "birth_or_age": text(body.get("birth_or_age")),
+        "weight": text(body.get("weight")),
+        "timepoint": text(body.get("timepoint")),
+        "batch": text(body.get("batch")),
+        "status": status,
+        "status_date": text(body.get("status_date")),
+        "status_note": text(body.get("status_note")),
+        "attrs_json": json.dumps(cleaned, ensure_ascii=False),
+    }
+
+
+def write_sample_profile(connection, sample_id, body):
+    fields = sample_profile(body)
+    assignments = ",".join(f"{key}=?" for key in fields)
+    connection.execute(f"UPDATE samples SET {assignments} WHERE id=?", [*fields.values(), sample_id])
+
+
 def stock_in(connection, project_id, body):
     if not one(connection, "SELECT id FROM projects WHERE id=?", (project_id,)):
         raise ValueError("找不到这个实验项目")
@@ -924,8 +1013,11 @@ def stock_in(connection, project_id, body):
             (project_id, group_id, code, text(body.get("received_date")), text(body.get("note"))),
         )
         sample_id = cursor.lastrowid
+        write_sample_profile(connection, sample_id, body)
     else:
         sample_id = sample["id"]
+        if body.get("apply_profile"):
+            write_sample_profile(connection, sample_id, body)
     existing = codes_in(connection, project_id)
     created = []
     for item in materials:
@@ -952,6 +1044,92 @@ def stock_in(connection, project_id, body):
     return {"sample_id": sample_id, "lot_ids": created}
 
 
+def update_sample(connection, sample_id, body):
+    sample = one(connection, "SELECT * FROM samples WHERE id=?", (sample_id,))
+    if not sample:
+        raise ValueError("找不到这个样本")
+    note = text(body.get("note")) if "note" in body else sample.get("note") or ""
+    received = text(body.get("received_date")) if "received_date" in body else sample.get("received_date") or ""
+    connection.execute("UPDATE samples SET note=?, received_date=? WHERE id=?", (note, received, sample_id))
+    write_sample_profile(connection, sample_id, {**dict(sample), **body, "attrs": body.get("attrs", public_sample(sample)["attrs"])})
+    return public_sample(one(connection, "SELECT * FROM samples WHERE id=?", (sample_id,)))
+
+
+def update_lot_status(connection, lot_id, body):
+    lot = one(connection, "SELECT * FROM lots WHERE id=?", (lot_id,))
+    if not lot:
+        raise ValueError("找不到这条材料")
+    status = text(body.get("status")) or lot.get("status") or "在库"
+    if status not in LOT_STATUSES:
+        raise ValueError("批次状态无效")
+    note = text(body.get("status_note"))
+    connection.execute("UPDATE lots SET status=?, status_note=? WHERE id=?", (status, note, lot_id))
+    return one(connection, "SELECT * FROM lots WHERE id=?", (lot_id,))
+
+
+def _child_lot(connection, parent, level, lot_code, amount, unit, material_type_id, concentration=None):
+    cursor = connection.execute(
+        """INSERT INTO lots
+           (project_id, sample_id, material_type_id, parent_lot_id, level, lot_code,
+            volume_ul, remaining_ul, unit, concentration, location, status, received_date)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            parent["project_id"], parent["sample_id"], material_type_id, parent["id"], level, lot_code,
+            amount, amount, unit, concentration, text(parent.get("location")), "在库", text(parent.get("received_date")),
+        ),
+    )
+    return cursor.lastrowid
+
+
+def aliquot_lot(connection, lot_id, body):
+    parent = one(connection, "SELECT * FROM lots WHERE id=?", (lot_id,))
+    if not parent or parent["level"] not in SOURCE_LEVELS:
+        raise ValueError("只能分装入库、分装或派生的材料")
+    try:
+        count = int(body.get("count") or 0)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("份数要是整数") from exc
+    if not 1 <= count <= 200:
+        raise ValueError("份数要在 1 到 200")
+    each = amount_in_lot_unit(body.get("amount"), body.get("unit") or parent.get("unit") or "μL", parent)
+    total = each * count
+    if total > (parent["remaining_ul"] or 0) + 1e-6:
+        raise ValueError(f"{parent['lot_code']} 剩余 {parent['remaining_ul']} {parent.get('unit') or 'μL'}，不够分装")
+    adjust_remaining(connection, parent["id"], -total)
+    existing = codes_in(connection, parent["project_id"])
+    created = []
+    for index in range(1, count + 1):
+        lot_code = unique_code(existing, f"{parent['lot_code']}-a{index}")
+        existing.add(lot_code)
+        created.append(_child_lot(
+            connection, parent, "aliquot", lot_code, each, parent.get("unit") or "μL", parent.get("material_type_id"),
+        ))
+    return {"lot_ids": created}
+
+
+def derive_lot(connection, lot_id, body):
+    parent = one(connection, "SELECT * FROM lots WHERE id=?", (lot_id,))
+    if not parent or parent["level"] not in SOURCE_LEVELS:
+        raise ValueError("只能从入库、分装或派生的材料做派生")
+    kind = one(
+        connection,
+        "SELECT * FROM material_types WHERE id=? AND project_id=?",
+        (body.get("material_type_id"), parent["project_id"]),
+    )
+    if not kind:
+        raise ValueError("选择派生后的材料种类")
+    used = amount_in_lot_unit(body.get("used"), body.get("used_unit") or parent.get("unit") or "μL", parent)
+    out_amount, out_unit = store_quantity(body.get("out_volume"), body.get("out_unit") or "μL")
+    concentration = None
+    if body.get("concentration") not in (None, ""):
+        concentration = as_float(body.get("concentration"), "浓度")
+    adjust_remaining(connection, parent["id"], -used)
+    existing = codes_in(connection, parent["project_id"])
+    lot_code = unique_code(existing, f"{parent['lot_code']}{kind['code']}")
+    created = _child_lot(connection, parent, "derived", lot_code, out_amount, out_unit, kind["id"], concentration)
+    return {"lot_id": created, "lot_code": lot_code}
+
+
 def rna_amounts(body, item, lot):
     used_value = item.get("used")
     if used_value in (None, ""):
@@ -974,9 +1152,14 @@ def write_rna_items(connection, workflow, run_id, body):
         raise ValueError("选择至少一种入库材料")
     existing = codes_in(connection, workflow["project_id"])
     for item in items:
-        lot = one(connection, "SELECT * FROM lots WHERE id=? AND project_id=? AND level='stock'", (item.get("lot_id"), workflow["project_id"]))
+        marks = ",".join("?" for _ in SOURCE_LEVELS)
+        lot = one(
+            connection,
+            f"SELECT * FROM lots WHERE id=? AND project_id=? AND level IN ({marks})",
+            (item.get("lot_id"), workflow["project_id"], *SOURCE_LEVELS),
+        )
         if not lot:
-            raise ValueError("只能从已入库的原始材料提取")
+            raise ValueError("只能从入库、分装或派生材料提取")
         used, out = rna_amounts(body, item, lot)
         concentration = as_float(item.get("concentration"), "RNA 浓度")
         adjust_remaining(connection, lot["id"], -used)
@@ -1918,6 +2101,26 @@ def dispatch(method, path, body):
                 stock_in(connection, int(parts[2]), {**body, "sample_code": code})
             connection.commit()
             return {"count": len(codes)}
+    if len(parts) == 3 and parts[:2] == ["api", "samples"] and method == "PUT":
+        with LOCK, connect() as connection:
+            saved = update_sample(connection, int(parts[2]), body)
+            connection.commit()
+            return saved
+    if len(parts) == 4 and parts[:2] == ["api", "lots"] and parts[3] == "aliquot" and method == "POST":
+        with LOCK, connect() as connection:
+            created = aliquot_lot(connection, int(parts[2]), body)
+            connection.commit()
+            return created
+    if len(parts) == 4 and parts[:2] == ["api", "lots"] and parts[3] == "derive" and method == "POST":
+        with LOCK, connect() as connection:
+            created = derive_lot(connection, int(parts[2]), body)
+            connection.commit()
+            return created
+    if len(parts) == 3 and parts[:2] == ["api", "lots"] and method == "PUT":
+        with LOCK, connect() as connection:
+            saved = update_lot_status(connection, int(parts[2]), body)
+            connection.commit()
+            return saved
     if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "workflows" and method == "POST":
         kind = text(body.get("kind") or "qpcr")
         known = {item["id"] for item in options_store.load_options()["workflow_types"]}

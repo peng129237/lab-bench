@@ -57,6 +57,11 @@ function optList(key, fallback) {
 function optLabels(key, fallback) {
   return optList(key, fallback).map((item) => (typeof item === "string" ? item : item.label));
 }
+function projectTypeId(label) {
+  const found = (state.options?.project_types || []).find((entry) => (entry.label || entry) === label);
+  if (!found) return "";
+  return typeof found === "string" ? found : found.id;
+}
 function categoryId(label) {
   return (state.options?.reagent_categories || []).find((entry) => entry.label === label)?.id || "";
 }
@@ -615,6 +620,8 @@ function samplesSection() {
     <section class="card stack">
       <h2>生物材料种类</h2>
       <p class="help">短码接在样本编号后面。全血用 b，则 T1 的全血编号是 T1b。同一种材料再次入库会变成 T1b-2。</p>
+      <div class="checks">${(state.options?.material_templates || []).map((item) => `<label class="check"><input type="checkbox" data-template data-name="${esc(item.name)}" data-code="${esc(item.code)}">${esc(item.name)} · ${esc(item.code)}</label>`).join("")}</div>
+      <div class="row"><button type="button" class="btn-ghost" data-act="add-templates">从模板添加</button></div>
       <div class="row">
         <label>名称<input id="material-name" placeholder="全血"></label>
         <label>短码<input id="material-code" placeholder="b"></label>
@@ -636,6 +643,8 @@ function samplesSection() {
       </div>
       <label>编号<textarea id="batch-codes" placeholder="T1-T40&#10;或每行一个编号"></textarea></label>
       <p class="help" id="batch-count">还没有编号</p>
+      <p class="help">下面的个体信息会写到这次新建的每个样本上。已经在库的编号只追加材料，除非这里填了内容。</p>
+      <div id="batch-profile">${profileFields()}</div>
       <div id="batch-lines">${stockLine().replace("stock-line", "batch-line")}</div>
       <div class="row"><button type="button" class="btn-ghost" data-act="add-batch-line">再加一种材料</button>
         <button type="button" class="btn" data-act="save-batch">批量入库</button></div>
@@ -647,6 +656,7 @@ function samplesSection() {
         <label>分组<select id="stock-group">${options(state.project.groups.map((item) => ({ value: item.id, label: `${item.code || ""} ${item.name}`.trim() })), "", "选择")}</select></label>
         <label>入库日期<input id="stock-date" type="date" value="${today()}"></label>
       </div>
+      <div id="stock-profile">${profileFields()}</div>
       <div id="stock-lines">${stockLine()}</div>
       <div class="row"><button type="button" class="btn-ghost" data-act="add-stock-line">再加一种材料</button>
         <button type="button" class="btn" data-act="save-stock">入库</button></div>
@@ -693,6 +703,33 @@ function expandCodes(text) {
 function materialName(id) {
   return state.project.material_types.find((item) => item.id === id)?.name || "";
 }
+function profileInput(key, label, value = "", placeholder = "") {
+  return `<label>${esc(label)}<input data-profile="${esc(key)}" value="${esc(value)}" placeholder="${esc(placeholder)}"></label>`;
+}
+function profileFields(sample = null) {
+  const type = projectTypeId(state.project.project.project_type);
+  const attrs = sample?.attrs || {};
+  const field = (key, label, placeholder = "") => profileInput(key, label, sample?.[key] || "", placeholder);
+  const attr = (key, label, placeholder = "") => profileInput(`attr:${key}`, label, attrs[key] || "", placeholder);
+  let specific = "";
+  if (type === "human") specific = field("subject_id", "受试者 ID") + field("sex", "性别") + field("birth_or_age", "年龄") + field("timepoint", "采样时间");
+  else if (type === "animal") specific = field("subject_id", "动物 ID") + field("sex", "性别") + field("birth_or_age", "周龄或出生日期") + field("weight", "体重") + attr("strain", "品系") + attr("cage", "笼号") + attr("sacrifice_date", "处死日期");
+  else if (type === "cell") specific = attr("cell_line", "细胞系") + attr("passage", "代次") + attr("treatment", "处理") + attr("harvest_time", "收获时间");
+  else specific = field("subject_id", "个体编号") + field("sex", "性别") + field("birth_or_age", "年龄或日期");
+  return `<div class="grid-3">${specific}${field("batch", "批次")}</div>`;
+}
+function readProfile(root) {
+  const data = { attrs: {} };
+  if (!root) return data;
+  root.querySelectorAll("[data-profile]").forEach((input) => {
+    const key = input.dataset.profile;
+    if (key.startsWith("attr:")) data.attrs[key.slice(5)] = input.value.trim();
+    else data[key] = input.value.trim();
+  });
+  const filled = Object.entries(data).some(([key, value]) => key !== "attrs" && value) || Object.values(data.attrs).some(Boolean);
+  if (filled) data.apply_profile = true;
+  return data;
+}
 function sampleBoard() {
   if (!state.project.samples.length) return `<p class="help">还没有入库样本。</p>`;
   const grouped = state.project.groups.map((group) => ({
@@ -717,20 +754,46 @@ function sampleTile(sample) {
 function childLots(parentId) {
   return state.project.lots.filter((lot) => lot.parent_lot_id === parentId);
 }
+function lotKindName(lot) {
+  if (lot.level === "rna") return "RNA";
+  if (lot.level === "cdna") return "cDNA";
+  if (lot.level === "aliquot") return `${materialName(lot.material_type_id) || "材料"} · 分装`;
+  if (lot.level === "derived") return `${materialName(lot.material_type_id) || "材料"} · 派生`;
+  return materialName(lot.material_type_id) || "材料";
+}
+const LOT_STATUSES = ["在库", "已用完", "外送检测", "销毁", "丢失"];
 function lotBranch(lot) {
-  const kind = lot.level === "stock" ? (materialName(lot.material_type_id) || "材料") : lot.level === "rna" ? "RNA" : "cDNA";
-  const detail = [`剩余 ${qty(lot.remaining_ul, lot.unit)}`];
+  const detail = [`剩余 ${qty(lot.remaining_ul, lot.unit)}`, lot.status || "在库"];
+  if (lot.status_note) detail.push(lot.status_note);
   if (lot.concentration) detail.push(`${num(lot.concentration)} ng/μL`);
   if (lot.location) detail.push(lot.location);
+  const generic = ["stock", "aliquot", "derived"].includes(lot.level);
+  const actions = generic ? `<span class="row"><button type="button" class="btn-ghost small" data-act="open-aliquot" data-id="${lot.id}">分装</button><button type="button" class="btn-ghost small" data-act="open-derive" data-id="${lot.id}">派生</button><button type="button" class="btn-ghost small" data-act="open-lot-status" data-id="${lot.id}">状态</button></span>` : "";
   const children = childLots(lot.id).map(lotBranch).join("");
-  return `<div class="branch"><div class="branch-head"><strong>${esc(lot.lot_code)}</strong><span class="pill">${esc(kind)}</span><span class="help">${esc(detail.join(" · "))}</span></div>
+  return `<div class="branch"><div class="branch-head"><strong>${esc(lot.lot_code)}</strong><span class="pill">${esc(lotKindName(lot))}</span>${actions}<span class="help">${esc(detail.join(" · "))}</span></div>
     ${children ? `<div class="branch-children">${children}</div>` : ""}</div>`;
+}
+function lotFormHtml(sample) {
+  const form = state.lotForm;
+  if (!form || form.sampleId !== sample.id) return "";
+  const lot = state.project.lots.find((item) => item.id === form.lotId);
+  if (!lot) return "";
+  if (form.mode === "aliquot") {
+    return `<form class="stack" id="lot-form"><h3>分装 ${esc(lot.lot_code)}</h3><div class="grid-3"><label>份数<input name="count" type="number" min="1" step="1" value="2"></label><label>每份量<input name="amount" type="number" min="0" step="any"></label><label>单位<select name="unit">${unitOptions(lot.unit || "μL")}</select></label></div><button type="button" class="btn" data-act="save-aliquot">生成子批次</button></form>`;
+  }
+  if (form.mode === "derive") {
+    return `<form class="stack" id="lot-form"><h3>派生 ${esc(lot.lot_code)}</h3><div class="grid-3"><label>新材料<select name="material_type_id">${options(state.project.material_types.map((item) => ({ value: item.id, label: `${item.name} (${item.code})` })), "", "选择")}</select></label><label>取用量<input name="used" type="number" min="0" step="any"></label><label>取用单位<select name="used_unit">${unitOptions(lot.unit || "μL")}</select></label><label>得到量<input name="out_volume" type="number" min="0" step="any"></label><label>得到单位<select name="out_unit">${unitOptions(lot.unit || "μL")}</select></label><label>浓度 ng/μL<input name="concentration" type="number" min="0" step="any" placeholder="可空"></label></div><button type="button" class="btn" data-act="save-derive">生成派生批次</button></form>`;
+  }
+  return `<form class="stack" id="lot-form"><h3>状态 ${esc(lot.lot_code)}</h3><div class="grid-2"><label>状态<select name="status">${options(LOT_STATUSES.map((item) => ({ value: item, label: item })), lot.status || "在库")}</select></label><label>原因<input name="status_note" value="${esc(lot.status_note || "")}"></label></div><button type="button" class="btn" data-act="save-lot-status">保存状态</button></form>`;
 }
 function sampleSheet(sample) {
   const roots = state.project.lots.filter((lot) => lot.sample_id === sample.id && lot.level === "stock");
   return `<div class="sheet-head"><div><h2>${esc(sample.code)}</h2>
-    <p class="help">${esc(`${sample.group_code || ""} ${sample.group_name || ""}`.trim())}${sample.received_date ? ` · ${esc(sample.received_date)}` : ""}</p></div>
+    <p class="help">${esc(`${sample.group_code || ""} ${sample.group_name || ""}`.trim())}${sample.received_date ? ` · ${esc(sample.received_date)}` : ""} · ${esc(sample.status || "在库")}</p></div>
     <button type="button" class="icon-close" data-act="close-sheet" aria-label="关闭">×</button></div>
+    <form class="stack" id="sample-profile">${profileFields(sample)}<div class="grid-3"><label>状态<select data-profile="status">${options(LOT_STATUSES.map((item) => ({ value: item, label: item })), sample.status || "在库")}</select></label><label>状态日期<input data-profile="status_date" type="date" value="${esc(sample.status_date || "")}"></label><label>状态说明<input data-profile="status_note" value="${esc(sample.status_note || "")}"></label></div>
+      <button type="button" class="btn" data-act="save-sample">保存个体信息</button></form>
+    ${lotFormHtml(sample)}
     ${roots.map(lotBranch).join("") || `<p class="help">还没有直接收集的材料。</p>`}`;
 }
 function studiesSection() {
@@ -851,7 +914,7 @@ function lotsFor(sampleId, level) {
     && (level === "stock" || lot.workflow_id === state.workflowId));
 }
 function isAvailable(kind, sampleId) {
-  if (kind === "rna") return lotsFor(sampleId, "stock").length > 0;
+  if (kind === "rna") return state.project.lots.some((lot) => lot.sample_id === sampleId && ["stock", "aliquot", "derived"].includes(lot.level) && lot.remaining_ul > 0);
   if (kind === "rt") return lotsFor(sampleId, "rna").length > 0;
   return lotsFor(sampleId, "cdna").length > 0;
 }
@@ -873,7 +936,7 @@ function reservedAmount(lotId) {
 }
 function candidateLots(kind) {
   return state.project.lots.filter((lot) => {
-    if (kind === "rna" && lot.level !== "stock") return false;
+    if (kind === "rna" && !["stock", "aliquot", "derived"].includes(lot.level)) return false;
     if (kind === "rt" && (lot.level !== "rna" || lot.workflow_id !== state.workflowId)) return false;
     if (kind === "qpcr" && (lot.level !== "cdna" || lot.workflow_id !== state.workflowId)) return false;
     return (lot.remaining_ul || 0) + reservedAmount(lot.id) > 0;
@@ -929,7 +992,7 @@ function pickerSheet(kind) {
   const body = groups.map((group) => `<div><h3>${esc(group.title)}</h3><div class="pick-grid">${group.rows.map((lot) => {
     const sample = sampleOf(lot.sample_id);
     const selected = state.pickIds?.has(lot.id) ? " selected" : "";
-    const kindName = lot.level === "stock" ? (materialName(lot.material_type_id) || "材料") : lot.level === "rna" ? "RNA" : "cDNA";
+    const kindName = lotKindName(lot);
     return `<button type="button" class="pick-lot${selected}" data-act="toggle-lot" data-id="${lot.id}">
       <strong>${esc(sample?.code || lot.lot_code)}</strong>
       <span>${esc(lot.lot_code)} · ${esc(kindName)}</span>
@@ -1595,6 +1658,12 @@ async function checkRelease(manual) {
   }
 }
 
+function templateEditor() {
+  const items = state.options.material_templates || [];
+  const rows = items.map((item) => `<div class="row option-row"><input data-template-name value="${esc(item.name)}"><input data-template-code value="${esc(item.code)}" maxlength="6"><button type="button" class="btn-ghost small" data-act="remove-option">移除</button></div>`).join("");
+  return `<section class="card stack"><h2>材料模板</h2><p class="help">在项目里可以一次勾选这些材料。短码会接到样本编号后面。</p><div id="template-list">${rows}</div>
+    <button type="button" class="btn-ghost small" data-act="add-template">加一种材料</button></section>`;
+}
 function renderSettings() {
   main().innerHTML = `
     <div class="page-head"><div><h1>选项</h1>
@@ -1605,7 +1674,8 @@ function renderSettings() {
       ${optionEditor("试剂分类", "内置分类有各自的填写项。自己新加的分类先按一般试剂来记。", "reagent_categories", true)}
       ${optionEditor("保存条件", "试剂台账的筛选项。避光是试剂上的单独勾选，不写在这里。", "storage_conditions")}
       ${optionEditor("实验用途", "所有分类都可以多选。改显示名不会影响步骤里按用途挑选试剂盒。", "kit_uses", true)}
-      ${optionEditor("项目类型", "新建项目时选择。", "project_types")}
+      ${optionEditor("项目类型", "人群、动物、细胞决定样本面板上的个体字段。改显示名不会改变字段。", "project_types", true)}
+      ${templateEditor()}
       ${optionEditor("实验流程类型", "qPCR 已有标准流程。其它名称可以先加上。", "workflow_types", true)}
       ${optionEditor("数量单位", "μL、mL、g、份要保留。可以再加单位。", "quantity_units")}
       <div class="row"><button type="button" class="btn" data-act="save-options">保存选项</button>
@@ -1641,6 +1711,20 @@ function show() {
   else renderLedger();
 }
 
+function openLotForm(node, mode) {
+  const lot = state.project.lots.find((item) => item.id === Number(node.dataset.id));
+  if (!lot) return;
+  state.activeSampleId = lot.sample_id;
+  state.lotForm = { lotId: lot.id, sampleId: lot.sample_id, mode };
+  const sample = state.project.samples.find((item) => item.id === lot.sample_id);
+  if (sample) openSheet(sampleSheet(sample));
+}
+async function reopenSample() {
+  const sampleId = state.activeSampleId || state.lotForm?.sampleId;
+  await reloadProject();
+  const sample = state.project.samples.find((item) => item.id === sampleId);
+  if (sample) openSheet(sampleSheet(sample));
+}
 const actions = {
   async "toggle-release-check"(node) {
     node.disabled = true;
@@ -1689,12 +1773,47 @@ const actions = {
   },
   "close-sheet"() { closeSheet(); },
   "open-sample"(node) {
-    const sample = state.project.samples.find((item) => item.id === Number(node.dataset.id));
+    state.lotForm = null;
+    state.activeSampleId = Number(node.dataset.id);
+    const sample = state.project.samples.find((item) => item.id === state.activeSampleId);
     if (sample) openSheet(sampleSheet(sample));
+  },
+  "open-aliquot"(node) { openLotForm(node, "aliquot"); },
+  "open-derive"(node) { openLotForm(node, "derive"); },
+  "open-lot-status"(node) { openLotForm(node, "status"); },
+  async "save-sample"() {
+    const id = state.activeSampleId;
+    const profile = readProfile($("#sample-profile"));
+    profile.apply_profile = true;
+    await api("PUT", `/api/samples/${id}`, profile);
+    await reopenSample();
+    toast("个体信息已保存");
+  },
+  async "save-aliquot"() {
+    const data = formData($("#lot-form"));
+    await api("POST", `/api/lots/${state.lotForm.lotId}/aliquot`, data);
+    await reopenSample();
+    toast("已分装");
+  },
+  async "save-derive"() {
+    const data = formData($("#lot-form"));
+    if (!data.concentration) delete data.concentration;
+    await api("POST", `/api/lots/${state.lotForm.lotId}/derive`, data);
+    await reopenSample();
+    toast("已派生");
+  },
+  async "save-lot-status"() {
+    const data = formData($("#lot-form"));
+    await api("PUT", `/api/lots/${state.lotForm.lotId}`, data);
+    await reopenSample();
+    toast("批次状态已保存");
   },
   "open-run"(node) {
     const run = currentWorkflow()?.runs.find((item) => item.id === Number(node.dataset.id));
     if (run) openSheet(runSheet(run));
+  },
+  "add-template"() {
+    $("#template-list").insertAdjacentHTML("beforeend", `<div class="row option-row"><input data-template-name value=""><input data-template-code value="" maxlength="6"><button type="button" class="btn-ghost small" data-act="remove-option">移除</button></div>`);
   },
   "add-option"(node) {
     const key = node.dataset.key;
@@ -1759,6 +1878,10 @@ const actions = {
       }
     }
     payload.renames = renames;
+    payload.material_templates = [...document.querySelectorAll("#template-list .option-row")].map((row) => ({
+      name: row.querySelector("[data-template-name]").value.trim(),
+      code: row.querySelector("[data-template-code]").value.trim(),
+    })).filter((item) => item.name && item.code);
     state.options = await api("PUT", "/api/options", payload);
     show();
     toast("选项已保存");
@@ -1803,6 +1926,17 @@ const actions = {
     await reloadProject();
     show();
   },
+  async "add-templates"() {
+    const existing = new Set(state.project.material_types.map((item) => item.code.toLowerCase()));
+    const picked = [...document.querySelectorAll("[data-template]:checked")].filter((node) => !existing.has(node.dataset.code.toLowerCase()));
+    if (!picked.length) throw new Error("勾选还没有添加过的材料");
+    for (const node of picked) {
+      await api("POST", `/api/projects/${state.project.project.id}/materials`, { name: node.dataset.name, code: node.dataset.code });
+    }
+    await reloadProject();
+    show();
+    toast(`已添加 ${picked.length} 种材料`);
+  },
   async "add-material"() {
     await api("POST", `/api/projects/${state.project.project.id}/materials`, { name: $("#material-name").value, code: $("#material-code").value });
     await reloadProject();
@@ -1843,6 +1977,7 @@ const actions = {
       received_date: $("#batch-date").value,
       codes,
       materials,
+      ...readProfile($("#batch-profile")),
     });
     await reloadProject();
     show();
@@ -1860,6 +1995,7 @@ const actions = {
       group_id: $("#stock-group").value || null,
       received_date: $("#stock-date").value,
       materials,
+      ...readProfile($("#stock-profile")),
     });
     await reloadProject();
     show();
