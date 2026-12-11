@@ -164,6 +164,10 @@ button.sample-tile:active { transform: scale(0.96); }
 .analysis-plates { display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow: auto; }
 .dropzone { border: 1px dashed var(--line); border-radius: 14px; padding: 16px; text-align: center; color: var(--muted); background: var(--soft); cursor: pointer; }
 .dropzone.dragover { border-color: var(--accent); color: var(--ink); background: color-mix(in srgb, var(--accent) 12%, var(--card)); }
+.match-queue { display: flex; flex-direction: column; gap: 8px; margin: 4px 0; }
+.match-card { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 12px; border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line)); background: color-mix(in srgb, var(--warn) 14%, var(--card)); }
+.match-card strong { color: var(--ink); }
+.match-card .help { color: var(--warn); }
 .common-ref { outline: 1px dashed color-mix(in srgb, var(--accent) 45%, var(--line)); border-radius: 999px; padding: 2px 8px; }
 .analysis-plates .choice { grid-template-columns: 18px 1fr; }
 .check { display: inline-flex; align-items: center; gap: 6px; margin-right: 12px; }

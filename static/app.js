@@ -1049,35 +1049,39 @@ function bindAnalysisDrop() {
     input.value = "";
   });
 }
+function matchPlateView(plate) {
+  const genes = [];
+  for (const well of plate.wells || []) {
+    if (well.gene && !genes.includes(well.gene)) genes.push(well.gene);
+  }
+  return { id: plate.id, title: plate.title || "", run_date: plate.run_date || "", genes, wells: plate.wells || [] };
+}
 async function takeAnalysisFiles(fileList) {
   const draft = state.analysisDraft;
   if (!draft) return;
-  const incoming = [...(fileList || [])].filter((file) => /\.(csv|txt|xlsx)$/i.test(file.name));
-  if (![...(fileList || [])].length) return;
+  const listed = [...(fileList || [])];
+  if (!listed.length) return;
+  const incoming = listed.filter((file) => /\.(csv|txt|xlsx)$/i.test(file.name));
   if (!incoming.length) throw new Error("请选择 csv、txt 或 xlsx 文件");
   const plates = analysisPlates();
   if (!plates.length) throw new Error("先在 qPCR 步骤保存孔板");
+  if (!window.FileMatch?.matchFilesToPlates) throw new Error("文件匹配模块没有加载");
+  const payloads = [];
+  for (const file of incoming) payloads.push({ name: file.name, content: await readFileBase64(file) });
+  const existing = {};
+  for (const plate of plates) {
+    const known = draft.files[plate.id]?.name || draft.stored?.[plate.id]?.filename || "";
+    if (known) existing[plate.id] = known;
+  }
+  const result = window.FileMatch.matchFilesToPlates(payloads, plates.map(matchPlateView), existing);
   const unmatched = [...(draft.unmatched || [])];
-  for (const file of incoming) {
-    const content = await readFileBase64(file);
-    let target = plates.length === 1 ? plates[0] : null;
-    if (plates.length !== 1) {
-      let bestScore = 0;
-      for (const plate of plates) {
-        const score = analysisMatchScore(file.name, plate);
-        if (score > bestScore) {
-          bestScore = score;
-          target = plate;
-        }
-      }
-      if (!bestScore) target = null;
-    }
-    if (!target) {
-      unmatched.push({ name: file.name, content });
-      continue;
-    }
-    draft.files[target.id] = { name: file.name, content };
-    if (!draft.plateIds.includes(target.id)) draft.plateIds.push(target.id);
+  for (const [id, file] of Object.entries(result.assigned || {})) {
+    const plateId = Number(id);
+    draft.files[plateId] = { name: file.name, content: file.content };
+    if (!draft.plateIds.includes(plateId)) draft.plateIds.push(plateId);
+  }
+  for (const item of result.unmatched || []) {
+    unmatched.push({ name: item.name, content: item.content, reason: item.reason, candidates: item.candidates || [] });
   }
   draft.unmatched = unmatched;
   draft.preview = null;
@@ -1085,7 +1089,10 @@ async function takeAnalysisFiles(fileList) {
     node.checked = draft.plateIds.includes(Number(node.value));
   });
   refreshAnalysisPanels();
-  if (unmatched.length) toast(`${unmatched.length} 个文件没有自动对上孔板，请在下面指定`);
+  const matched = Object.keys(result.assigned || {}).length;
+  const pending = (result.unmatched || []).length;
+  if (pending) toast(`已自动匹配 ${matched} 块板；${pending} 个文件因同日并列或已有文件未自动覆盖，请在下方手动指定`);
+  else if (matched) toast(`已自动匹配 ${matched} 块板`);
 }
 function runCodes(run) {
   const fromInputs = [...new Set((run.inputs || []).map((item) => sampleOf(item.sample_id)?.code).filter(Boolean))];
@@ -1383,13 +1390,8 @@ function rememberReferences(refs) {
   localStorage.setItem(`lab-bench-refs-${projectId}`, JSON.stringify(refs || []));
 }
 function analysisMatchScore(fileName, plate) {
-  const name = String(fileName || "").toLowerCase().replace(/\.[^.]+$/, "");
-  const title = String(plate.title || "").trim().toLowerCase();
-  const date = String(plate.run_date || "");
-  let score = 0;
-  if (title && title.length > 1 && name.includes(title)) score += 5;
-  if (date && (name.includes(date) || name.includes(date.replace(/-/g, "")))) score += 3;
-  return score;
+  if (!window.FileMatch?.scoreFileForPlate) return 0;
+  return window.FileMatch.scoreFileForPlate(fileName, matchPlateView(plate), analysisPlates().map(matchPlateView));
 }
 function analysisPlates() {
   return currentWorkflow().runs.filter((run) => run.step === "qpcr");
@@ -1471,7 +1473,10 @@ function refreshAnalysisPanels() {
   const unmatched = $("#analysis-unmatched");
   if (unmatched) {
     const plates = analysisPlates();
-    unmatched.innerHTML = (draft.unmatched || []).length ? `<div class="stack"><p class="help">这些文件没有自动对上孔板，请指定一块。</p>${draft.unmatched.map((item, index) => `<div class="row"><span>${esc(item.name)}</span><select data-unmatched="${index}">${plates.map((plate) => `<option value="${plate.id}">${esc(plate.run_date || "未填日期")} ${esc(plate.title || "孔板")}</option>`).join("")}</select><button type="button" class="btn small" data-act="assign-unmatched" data-index="${index}">放到这块板</button></div>`).join("")}</div>` : "";
+    unmatched.innerHTML = (draft.unmatched || []).length ? `<div class="match-queue"><p class="help">这些文件没有自动绑定。请指定孔板后再绑定；已有文件的孔板会标明，确认后才会覆盖。</p>${draft.unmatched.map((item, index) => `<article class="match-card"><strong>${esc(item.name)}</strong><p class="help">${esc(item.reason || "请手动指定孔板")}</p><div class="row"><select data-unmatched="${index}">${plates.map((plate) => {
+      const known = draft.files[plate.id]?.name || draft.stored?.[plate.id]?.filename || "";
+      return `<option value="${plate.id}">${esc(plate.run_date || "未填日期")} ${esc(plate.title || "孔板")}${known ? `（已有文件 ${known}）` : ""}</option>`;
+    }).join("")}</select><button type="button" class="btn small" data-act="assign-unmatched" data-index="${index}">绑定 / 覆盖</button><button type="button" class="btn-ghost small" data-act="remove-unmatched" data-index="${index}">移除</button></div></article>`).join("")}</div>` : "";
   }
   const measured = analysisMeasured();
   if (measured.dilutions.length && !measured.dilutions.includes(draft.dilution)) draft.dilution = measured.dilutions[0];
@@ -2986,15 +2991,31 @@ const actions = {
     if (state.analysisDraft?.files) delete state.analysisDraft.files[id];
     refreshAnalysisPanels();
   },
+  "remove-unmatched"(node) {
+    const draft = state.analysisDraft;
+    const index = Number(node.dataset.index);
+    if (!draft?.unmatched || !draft.unmatched[index]) return;
+    draft.unmatched.splice(index, 1);
+    refreshAnalysisPanels();
+  },
   "assign-unmatched"(node) {
     const draft = state.analysisDraft;
     const index = Number(node.dataset.index);
     const item = draft?.unmatched?.[index];
     const plateId = Number(document.querySelector(`[data-unmatched="${index}"]`)?.value);
     if (!draft || !item || !plateId) return;
+    const previous = draft.files[plateId];
     draft.files[plateId] = { name: item.name, content: item.content };
     if (!draft.plateIds.includes(plateId)) draft.plateIds.push(plateId);
     draft.unmatched.splice(index, 1);
+    if (previous?.content && previous.name !== item.name) {
+      draft.unmatched.push({
+        name: previous.name,
+        content: previous.content,
+        reason: `已从当前孔板让位给「${item.name}」，请改派其它孔板或移除`,
+        candidates: [],
+      });
+    }
     document.querySelectorAll("[data-analysis-plate]").forEach((box) => {
       box.checked = draft.plateIds.includes(Number(box.value));
     });
