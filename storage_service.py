@@ -1,0 +1,311 @@
+"""冻存盒、分组因子、样本清单导入和冻存管标签。"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import re
+
+POS = re.compile(r"^([A-Z])(\d{1,2})$")
+SAMPLE_COLUMNS = [
+    ("code", "编号"),
+    ("group", "分组"),
+    ("material", "材料短码"),
+    ("amount", "量"),
+    ("unit", "单位"),
+    ("subject_id", "个体编号"),
+    ("sex", "性别"),
+    ("birth_or_age", "年龄"),
+    ("weight", "体重"),
+    ("timepoint", "时间点"),
+]
+SAMPLE_KEYS = {label: key for key, label in SAMPLE_COLUMNS}
+SAMPLE_KEYS.update({key: key for key, _label in SAMPLE_COLUMNS})
+
+
+def ensure(connection):
+    import server
+    connection.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS storage_boxes (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            freezer TEXT DEFAULT '',
+            shelf TEXT DEFAULT '',
+            rack TEXT DEFAULT '',
+            rows INTEGER DEFAULT 9,
+            cols INTEGER DEFAULT 9,
+            temp TEXT DEFAULT '',
+            note TEXT DEFAULT '',
+            created_at TEXT DEFAULT ''
+        );
+        """
+    )
+    server.ensure_column(connection, "groups", "factors_json", "TEXT DEFAULT '{}'")
+    server.ensure_column(connection, "lots", "box_id", "INTEGER")
+    server.ensure_column(connection, "lots", "box_pos", "TEXT DEFAULT ''")
+
+
+def pending(connection):
+    import server
+    names = server.table_names(connection)
+    if "projects" not in names:
+        return False
+    if "storage_boxes" not in names:
+        return True
+    for table, column in (("groups", "factors_json"), ("lots", "box_id"), ("lots", "box_pos")):
+        if table not in names:
+            return True
+        have = {row["name"] for row in server.rows(connection, f"PRAGMA table_info({table})")}
+        if column not in have:
+            return True
+    return False
+
+
+def clean_factors(value):
+    import server
+    if not isinstance(value, dict):
+        return {}
+    cleaned = {}
+    for key, item in value.items():
+        name = server.text(key)
+        content = server.text(item)
+        if name and content:
+            cleaned[name] = content
+        if len(cleaned) >= 3:
+            break
+    return cleaned
+
+
+def attach_factors(group):
+    try:
+        parsed = json.loads(group.get("factors_json") or "{}")
+    except (TypeError, json.JSONDecodeError):
+        parsed = {}
+    group["factors"] = parsed if isinstance(parsed, dict) else {}
+    return group
+
+
+def positions(rows, cols):
+    slots = []
+    for row in range(max(1, int(rows or 9))):
+        for col in range(1, max(1, int(cols or 9)) + 1):
+            slots.append(f"{chr(65 + row)}{col}")
+    return slots
+
+
+def location_text(box, pos):
+    parts = [part for part in (
+        " ".join(piece for piece in (box.get("temp") or "", box.get("freezer") or "") if piece).strip(),
+        box.get("shelf") or "",
+        box.get("rack") or "",
+        box.get("name") or "",
+    ) if part]
+    text = " / ".join(parts)
+    return f"{text} [{pos}]" if text else pos
+
+
+def list_boxes(connection):
+    import server
+    if "storage_boxes" not in server.table_names(connection):
+        return []
+    boxes = server.rows(connection, "SELECT * FROM storage_boxes ORDER BY temp, freezer, id")
+    for box in boxes:
+        box["capacity"] = int(box.get("rows") or 9) * int(box.get("cols") or 9)
+        box["occupied"] = server.one(
+            connection,
+            "SELECT COUNT(*) AS n FROM lots WHERE box_id=? AND COALESCE(box_pos, '')!=''",
+            (box["id"],),
+        )["n"]
+    return boxes
+
+
+def box_detail(connection, box_id):
+    import server
+    box = server.one(connection, "SELECT * FROM storage_boxes WHERE id=?", (box_id,))
+    if not box:
+        raise ValueError("找不到这个冻存盒")
+    box["capacity"] = int(box.get("rows") or 9) * int(box.get("cols") or 9)
+    lots = server.rows(
+        connection,
+        """SELECT lots.id, lots.lot_code, lots.box_pos, lots.sample_id, lots.status, samples.code AS sample_code,
+                  material_types.name AS material_name
+           FROM lots
+           LEFT JOIN samples ON samples.id = lots.sample_id
+           LEFT JOIN material_types ON material_types.id = lots.material_type_id
+           WHERE lots.box_id=? AND COALESCE(lots.box_pos, '')!=''
+           ORDER BY lots.box_pos""",
+        (box_id,),
+    )
+    box["lots"] = lots
+    box["occupied"] = len(lots)
+    return box
+
+
+def create_box(connection, body):
+    import server
+    name = server.text(body.get("name"))
+    if not name:
+        raise ValueError("填写冻存盒名称")
+    rows = int(body.get("rows") or 9)
+    cols = int(body.get("cols") or 9)
+    if rows < 1 or cols < 1 or rows > 16 or cols > 16:
+        raise ValueError("冻存盒行列要在 1 到 16 之间")
+    cursor = connection.execute(
+        """INSERT INTO storage_boxes (name, freezer, shelf, rack, rows, cols, temp, note, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
+        (name, server.text(body.get("freezer")), server.text(body.get("shelf")), server.text(body.get("rack")),
+         rows, cols, server.text(body.get("temp")), server.text(body.get("note")), server.now()),
+    )
+    return box_detail(connection, cursor.lastrowid)
+
+
+def place_lots(connection, box_id, lot_ids, start=""):
+    import server
+    box = server.one(connection, "SELECT * FROM storage_boxes WHERE id=?", (box_id,))
+    if not box:
+        raise ValueError("找不到这个冻存盒")
+    slots = positions(box.get("rows"), box.get("cols"))
+    used = {
+        row["box_pos"]
+        for row in server.rows(connection, "SELECT box_pos FROM lots WHERE box_id=? AND COALESCE(box_pos, '')!=''", (box_id,))
+    }
+    begin = 0
+    token = str(start or "").strip().upper()
+    if token:
+        if token not in slots:
+            raise ValueError("起始孔位不在这个盒子里")
+        begin = slots.index(token)
+    free = [pos for pos in slots[begin:] if pos not in used]
+    wanted = []
+    for lot_id in lot_ids or []:
+        if lot_id and lot_id not in wanted:
+            wanted.append(int(lot_id))
+    if len(free) < len(wanted):
+        raise ValueError("冻存盒空位不够")
+    placed = []
+    for lot_id, pos in zip(wanted, free):
+        lot = server.one(connection, "SELECT id FROM lots WHERE id=?", (lot_id,))
+        if not lot:
+            raise ValueError("找不到要放入的批次")
+        connection.execute(
+            "UPDATE lots SET box_id=?, box_pos=?, location=? WHERE id=?",
+            (box_id, pos, location_text(box, pos), lot_id),
+        )
+        placed.append({"lot_id": lot_id, "box_pos": pos})
+    return {"placed": placed}
+
+
+def clear_lot(connection, lot_id):
+    import server
+    lot = server.one(connection, "SELECT id FROM lots WHERE id=?", (lot_id,))
+    if not lot:
+        raise ValueError("找不到这条材料")
+    connection.execute("UPDATE lots SET box_id=NULL, box_pos='' WHERE id=?", (lot_id,))
+    return {"ok": True}
+
+
+def sample_template():
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow([label for _key, label in SAMPLE_COLUMNS])
+    writer.writerow(["T1", "T", "s", "200", "μL", "S001", "女", "32", "60", "0w"])
+    return buffer.getvalue()
+
+
+def _sample_rows(text):
+    reader = csv.DictReader(io.StringIO(text or ""))
+    rows = []
+    for raw in reader:
+        mapped = {}
+        for key, value in raw.items():
+            name = SAMPLE_KEYS.get(str(key or "").strip())
+            if name:
+                mapped[name] = str(value or "").strip()
+        if any(mapped.values()):
+            rows.append(mapped)
+    return rows
+
+
+def import_samples(connection, project_id, text, box_id=None, box_start=""):
+    import server
+    project = server.one(connection, "SELECT id FROM projects WHERE id=?", (project_id,))
+    if not project:
+        raise ValueError("找不到这个实验项目")
+    groups = server.rows(connection, "SELECT * FROM groups WHERE project_id=?", (project_id,))
+    materials = server.rows(connection, "SELECT * FROM material_types WHERE project_id=?", (project_id,))
+    parsed = []
+    errors = []
+    for index, row in enumerate(_sample_rows(text), 1):
+        group = next((item for item in groups if item.get("code") == row.get("group") or item.get("name") == row.get("group")), None)
+        material = next((item for item in materials if str(item.get("code") or "").lower() == str(row.get("material") or "").lower()), None)
+        row_errors = []
+        if not row.get("code"):
+            row_errors.append("没有编号")
+        if not group:
+            row_errors.append("分组不存在")
+        if not material:
+            row_errors.append("材料短码不存在")
+        if row_errors:
+            errors.append({"line": index, "errors": row_errors})
+        else:
+            parsed.append((row, group, material))
+    if errors:
+        raise ValueError("；".join(f"第 {item['line']} 行{'、'.join(item['errors'])}" for item in errors))
+    lot_ids = []
+    for row, group, material in parsed:
+        created = server.stock_in(connection, project_id, {
+            "sample_code": row.get("code"),
+            "group_id": group["id"],
+            "received_date": "",
+            "subject_id": row.get("subject_id") or "",
+            "sex": row.get("sex") or "",
+            "birth_or_age": row.get("birth_or_age") or "",
+            "weight": row.get("weight") or "",
+            "timepoint": row.get("timepoint") or "",
+            "materials": [{
+                "material_type_id": material["id"],
+                "volume": row.get("amount") or 0,
+                "unit": row.get("unit") or "μL",
+            }],
+        })
+        lot_ids.extend(created["lot_ids"])
+    placed = []
+    if box_id and lot_ids:
+        placed = place_lots(connection, int(box_id), lot_ids, box_start)["placed"]
+    return {"count": len(lot_ids), "lot_ids": lot_ids, "placed": placed}
+
+
+def label_html(connection, lot_ids):
+    import server
+    cards = []
+    for lot_id in lot_ids or []:
+        lot = server.one(
+            connection,
+            """SELECT lots.*, samples.code AS sample_code, groups.name AS group_name, groups.code AS group_code,
+                      material_types.name AS material_name
+               FROM lots
+               LEFT JOIN samples ON samples.id = lots.sample_id
+               LEFT JOIN groups ON groups.id = samples.group_id
+               LEFT JOIN material_types ON material_types.id = lots.material_type_id
+               WHERE lots.id=?""",
+            (int(lot_id),),
+        )
+        if not lot:
+            continue
+        cards.append(
+            "<article class='label-card'>"
+            f"<strong>{server.html_text(lot.get('sample_code') or lot.get('lot_code'))}</strong>"
+            f"<div>{server.html_text(lot.get('lot_code'))}</div>"
+            f"<div>{server.html_text(lot.get('material_name') or '')} · {server.html_text((lot.get('group_code') or '') + ' ' + (lot.get('group_name') or ''))}</div>"
+            f"<div>{server.html_text(lot.get('received_date') or '')}</div>"
+            "</article>"
+        )
+    if not cards:
+        raise ValueError("没有可打印的批次")
+    return (
+        "<style>.label-sheet{display:flex;flex-wrap:wrap;gap:4mm}.label-card{width:42mm;border:1px solid #222;padding:2mm;font-family:sans-serif}"
+        ".label-card strong{font-size:12pt}</style><div class='label-sheet'>"
+        + "".join(cards) + "</div>"
+    )

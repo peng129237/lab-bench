@@ -702,6 +702,7 @@ function renderProject() {
   if (state.section === "groups") node.innerHTML = groupsSection();
   else if (state.section === "samples") node.innerHTML = samplesSection();
   else node.innerHTML = studiesSection();
+  window.LabSamples?.mount();
 }
 function groupsSection() {
   return `<section class="card stack">
@@ -710,17 +711,24 @@ function groupsSection() {
     <div class="row">
       <label>名称<input id="group-name" placeholder="处理"></label>
       <label>短码<input id="group-code" placeholder="T"></label>
+      <label>因子<input id="factor-key-1" placeholder="处理"></label>
+      <label>值<input id="factor-val-1" placeholder="HFD"></label>
+      <label>因子<input id="factor-key-2" placeholder="剂量"></label>
+      <label>值<input id="factor-val-2" placeholder="50mg/kg"></label>
+      <label>因子<input id="factor-key-3" placeholder="时间点"></label>
+      <label>值<input id="factor-val-3" placeholder="12w"></label>
       <button type="button" class="btn" data-act="add-group">添加分组</button>
     </div>
-    <table><thead><tr><th>短码</th><th>名称</th><th></th></tr></thead>
-    <tbody>${state.project.groups.map((item) => `<tr><td>${esc(item.code || "—")}</td><td>${esc(item.name)}</td>
+    <table><thead><tr><th>短码</th><th>名称</th><th>因子</th><th></th></tr></thead>
+    <tbody>${state.project.groups.map((item) => `<tr><td>${esc(item.code || "—")}</td><td>${esc(item.name)}</td><td>${esc(Object.entries(item.factors || {}).map(([key, value]) => `${key}:${value}`).join("；") || "—")}</td>
       <td><button type="button" class="btn-danger small" data-act="delete-group" data-id="${item.id}">删除</button></td></tr>`).join("")
-      || `<tr><td colspan="3">还没有分组。</td></tr>`}</tbody></table>
+      || `<tr><td colspan="4">还没有分组。</td></tr>`}</tbody></table>
   </section>`;
 }
 function samplesSection() {
   const types = state.project.material_types;
   return `<div class="stack">
+    <section class="card stack" id="sample-import-slot"></section>
     <section class="card stack">
       <h2>生物材料种类</h2>
       <p class="help">短码接在样本编号后面。全血用 b，则 T1 的全血编号是 T1b。同一种材料再次入库会变成 T1b-2。</p>
@@ -2224,6 +2232,15 @@ const actions = {
   "ledger-export"(node) { return window.LabLedger?.exportLedger(node.dataset.format); },
   "ledger-import"() { return window.LabLedger?.openImport(); },
   "ledger-import-commit"() { return window.LabLedger?.commitImport(); },
+  "open-box"(node) { return window.LabBoxes?.open(node.dataset.id); },
+  "close-box"() { return window.LabBoxes?.close(); },
+  "new-box"() { window.LabBoxes?.openForm(); },
+  "save-box"() { return window.LabBoxes?.save(); },
+  async "clear-box-lot"(node) {
+    await api("POST", `/api/lots/${node.dataset.id}/unbox`, {});
+    await window.LabBoxes?.refresh();
+  },
+  "sample-template"() { return window.LabSamples?.downloadTemplate(); },
   "add-bottle"() { return window.LabLedger?.addBottle(); },
   "delete-bottle"(node) { return window.LabLedger?.deleteBottle(node.dataset.id); },
   "copy-reagent"() {
@@ -2463,7 +2480,13 @@ const actions = {
   },
   section(node) { state.section = node.dataset.section; renderProject(); },
   async "add-group"() {
-    await api("POST", `/api/projects/${state.project.project.id}/groups`, { name: $("#group-name").value, code: $("#group-code").value });
+    const factors = {};
+    for (let index = 1; index <= 3; index += 1) {
+      const key = $(`#factor-key-${index}`)?.value.trim();
+      const value = $(`#factor-val-${index}`)?.value.trim();
+      if (key && value) factors[key] = value;
+    }
+    await api("POST", `/api/projects/${state.project.project.id}/groups`, { name: $("#group-name").value, code: $("#group-code").value, factors });
     await reloadProject();
     show();
   },

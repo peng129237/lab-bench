@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 import analysis_xlsx
 import bottle_ledger
 import calc
+import storage_service
 import catalog_search
 import export_settings
 import options_store
@@ -349,6 +350,7 @@ def init_db():
             ensure_project_columns(connection)
             migrate_reagent_uses(connection)
             bottle_ledger.ensure(connection)
+            storage_service.ensure(connection)
             purge_expired(connection)
         else:
             schema(connection)
@@ -362,6 +364,7 @@ def init_db():
             ensure_project_columns(connection)
             migrate_reagent_uses(connection)
             bottle_ledger.ensure(connection)
+            storage_service.ensure(connection)
             purge_expired(connection)
         connection.commit()
 
@@ -688,7 +691,7 @@ def migration_pending(connection):
         have = {row["name"] for row in rows(connection, f"PRAGMA table_info({table})")}
         if any(column not in have for column in columns):
             return True
-    if bottle_ledger.pending(connection):
+    if bottle_ledger.pending(connection) or storage_service.pending(connection):
         return True
     return False
 
@@ -1104,7 +1107,7 @@ def project_payload(connection, project_id):
     project = one(connection, "SELECT * FROM projects WHERE id=?", (project_id,))
     if not project or project.get("deleted_at"):
         raise ValueError("找不到这个实验项目")
-    groups = rows(connection, "SELECT * FROM groups WHERE project_id=? ORDER BY sort_order, id", (project_id,))
+    groups = [storage_service.attach_factors(item) for item in rows(connection, "SELECT * FROM groups WHERE project_id=? ORDER BY sort_order, id", (project_id,))]
     material_types = rows(connection, "SELECT * FROM material_types WHERE project_id=? ORDER BY id", (project_id,))
     samples = [
         public_sample(item) for item in rows(
@@ -2656,11 +2659,60 @@ def dispatch(method, path, body):
             raise ValueError("填写分组名称")
         with LOCK, connect() as connection:
             cursor = connection.execute(
-                "INSERT INTO groups (project_id, name, code, sort_order) VALUES (?,?,?,?)",
-                (int(parts[2]), name, code, int(body.get("sort_order") or 0)),
+                "INSERT INTO groups (project_id, name, code, sort_order, factors_json) VALUES (?,?,?,?,?)",
+                (int(parts[2]), name, code, int(body.get("sort_order") or 0), json.dumps(storage_service.clean_factors(body.get("factors")), ensure_ascii=False)),
             )
             connection.commit()
             return {"id": cursor.lastrowid}
+    if len(parts) == 3 and parts[:2] == ["api", "groups"] and method == "PUT":
+        with LOCK, connect() as connection:
+            group = one(connection, "SELECT * FROM groups WHERE id=?", (int(parts[2]),))
+            if not group:
+                raise ValueError("找不到这个分组")
+            connection.execute(
+                "UPDATE groups SET name=?, code=?, factors_json=? WHERE id=?",
+                (text(body.get("name")) or group["name"], text(body.get("code")) if "code" in body else group.get("code") or "",
+                 json.dumps(storage_service.clean_factors(body.get("factors") if "factors" in body else json.loads(group.get("factors_json") or "{}")), ensure_ascii=False),
+                 group["id"]),
+            )
+            connection.commit()
+            saved = one(connection, "SELECT * FROM groups WHERE id=?", (group["id"],))
+            return storage_service.attach_factors(saved)
+    if parts == ["api", "boxes"] and method == "GET":
+        with LOCK, connect() as connection:
+            return storage_service.list_boxes(connection)
+    if parts == ["api", "boxes"] and method == "POST":
+        with LOCK, connect() as connection:
+            created = storage_service.create_box(connection, body or {})
+            connection.commit()
+            return created
+    if len(parts) == 3 and parts[:2] == ["api", "boxes"] and method == "GET":
+        with LOCK, connect() as connection:
+            return storage_service.box_detail(connection, int(parts[2]))
+    if len(parts) == 4 and parts[:2] == ["api", "boxes"] and parts[3] == "place" and method == "POST":
+        with LOCK, connect() as connection:
+            placed = storage_service.place_lots(connection, int(parts[2]), (body or {}).get("lot_ids") or [], (body or {}).get("start") or "")
+            connection.commit()
+            return placed
+    if len(parts) == 4 and parts[:2] == ["api", "lots"] and parts[3] == "unbox" and method == "POST":
+        with LOCK, connect() as connection:
+            result = storage_service.clear_lot(connection, int(parts[2]))
+            connection.commit()
+            return result
+    if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "sample-template" and method == "GET":
+        return {"filename": "样本模板.csv", "csv": storage_service.sample_template()}
+    if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "sample-import" and method == "POST":
+        with LOCK, connect() as connection:
+            result = storage_service.import_samples(
+                connection, int(parts[2]), (body or {}).get("csv") or "",
+                (body or {}).get("box_id") or None, (body or {}).get("box_start") or "",
+            )
+            connection.commit()
+            return result
+    if parts == ["api", "labels"] and method == "POST":
+        with LOCK, connect() as connection:
+            html = storage_service.label_html(connection, (body or {}).get("lot_ids") or [])
+            return {"html": html}
     if len(parts) == 3 and parts[:2] == ["api", "groups"] and method == "DELETE":
         with LOCK, connect() as connection:
             used = one(connection, "SELECT COUNT(*) AS n FROM samples WHERE group_id=?", (int(parts[2]),))["n"]
@@ -2701,6 +2753,8 @@ def dispatch(method, path, body):
     if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "stock" and method == "POST":
         with LOCK, connect() as connection:
             created = stock_in(connection, int(parts[2]), body)
+            if body.get("box_id"):
+                storage_service.place_lots(connection, int(body["box_id"]), created["lot_ids"], body.get("box_start") or "")
             connection.commit()
             return created
     if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "stock-batch" and method == "POST":
@@ -2714,10 +2768,14 @@ def dispatch(method, path, body):
         if len(codes) > 500:
             raise ValueError("一次最多入库 500 个样本")
         with LOCK, connect() as connection:
+            lot_ids = []
             for code in codes:
-                stock_in(connection, int(parts[2]), {**body, "sample_code": code})
+                created = stock_in(connection, int(parts[2]), {**body, "sample_code": code})
+                lot_ids.extend(created["lot_ids"])
+            if body.get("box_id"):
+                storage_service.place_lots(connection, int(body["box_id"]), lot_ids, body.get("box_start") or "")
             connection.commit()
-            return {"count": len(codes)}
+            return {"count": len(codes), "lot_ids": lot_ids}
     if len(parts) == 3 and parts[:2] == ["api", "samples"] and method == "PUT":
         with LOCK, connect() as connection:
             saved = update_sample(connection, int(parts[2]), body)
