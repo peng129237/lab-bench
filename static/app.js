@@ -355,6 +355,10 @@ function renderLedger() {
         <label class="search-label">搜索<input id="ledger-search" value="${esc(state.ledgerQuery)}" placeholder="名称、货号、批号、基因、CAS、位置" autocomplete="off"></label>
         ${[["attention", "需关注"], ["expiring", "30 天内过期"], ["expired", "已过期"], ["low", "低于最低库存"], ["opened", "开封超期"]].map(([id, label]) =>
           `<button type="button" class="btn-ghost small ${state.ledgerAlert === id ? "active" : ""}" data-act="ledger-alert" data-alert="${id}">${label} <span data-alert-count="${id}">0</span></button>`).join("")}
+        <button type="button" class="btn-secondary" data-act="ledger-template">下载模板</button>
+        <button type="button" class="btn-secondary" data-act="ledger-export" data-format="csv">导出 CSV</button>
+        <button type="button" class="btn-secondary" data-act="ledger-export" data-format="xlsx">导出 Excel</button>
+        <button type="button" class="btn-secondary" data-act="ledger-import">批量导入</button>
         <button type="button" class="btn right" data-act="new-reagent">新试剂</button>
       </div>
       <div class="table-wrap"><table><thead id="ledger-head"></thead><tbody id="ledger-body"></tbody></table></div>
@@ -479,6 +483,7 @@ function reagentFormHtml() {
           <label>效果备注<input name="effect_note"></label>
         </div>
         <label>其他信息<textarea name="extra_info"></textarea></label>
+        <div id="bottle-slot"></div>
         <div id="reagent-usage"></div>
         <div class="row">
           <button type="button" class="btn-ghost" data-act="new-reagent">清空</button>
@@ -553,7 +558,10 @@ function fillReagent(item) {
   assignField("category", category);
   if (!item) assignField("storage", storageLabels.includes("-20℃") ? "-20℃" : storageLabels[0]);
   showReagentKind(category);
-  if (!item) return;
+  if (!item) {
+    window.LabLedger?.paint(null);
+    return;
+  }
   ["name", "category", "storage", "brand", "catalog_no", "lot", "cas_no", "supplier", "price", "purchaser", "owner", "stock_qty", "stock_unit", "min_qty", "expiry_date", "arrival_date", "open_date", "open_shelf_days", "location", "hazard", "quantity_note", "status", "effect", "effect_note", "extra_info"].forEach((name) => assignField(name, item[name]));
   const selected = new Set(usesOf(item));
   namedFields("uses").forEach((input) => { input.checked = selected.has(input.value); });
@@ -564,6 +572,7 @@ function fillReagent(item) {
   if (more) more.open = ["supplier", "price", "purchaser", "owner", "cas_no", "hazard", "open_shelf_days"].some((name) => item[name]) || (item.attachments || []).length > 0;
   const extra = item.extra || {};
   for (const def of fieldsForCategory(item.category)) assignField(def.name, item[def.name] ?? extra[def.name]);
+  window.LabLedger?.paint(item);
 }
 async function loadReagentUsage(id) {
   const box = $("#reagent-usage");
@@ -2209,7 +2218,14 @@ const actions = {
     openSheet(reagentFormHtml());
     fillReagent(null);
     loadReagentUsage(null);
+    window.LabLedger?.paint(null);
   },
+  "ledger-template"() { return window.LabLedger?.downloadTemplate(); },
+  "ledger-export"(node) { return window.LabLedger?.exportLedger(node.dataset.format); },
+  "ledger-import"() { return window.LabLedger?.openImport(); },
+  "ledger-import-commit"() { return window.LabLedger?.commitImport(); },
+  "add-bottle"() { return window.LabLedger?.addBottle(); },
+  "delete-bottle"(node) { return window.LabLedger?.deleteBottle(node.dataset.id); },
   "copy-reagent"() {
     const source = state.reagents.find((item) => item.id === state.reagentId);
     if (!source) return;

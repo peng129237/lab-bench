@@ -93,6 +93,39 @@ CATEGORY_FIELDS = {
         _extra("disperse_method", "分散方法", placeholder="超声"),
         _extra("surface", "表面修饰"),
     ],
+    "small_molecule": [
+        _extra("target_pathway", "靶点"),
+        _extra("solvent", "溶剂", "select", options=["DMSO", "水", "乙醇", "其他"]),
+        _extra("stock_conc", "母液浓度"),
+        _extra("mw", "分子量"),
+    ],
+    "buffer": [
+        _extra("ph", "pH"),
+        _extra("recipe", "配方/组分", "textarea"),
+        _extra("prep_date", "配制日期", "date"),
+        _extra("prep_by", "配制人"),
+    ],
+    "virus": [
+        _extra("virus_type", "血清型/类型"),
+        _extra("titer", "滴度"),
+        _extra("reporter", "荧光/标签"),
+        _extra("bsl", "生物安全等级", "select", options=["BSL-1", "BSL-2"]),
+    ],
+    "oligo": [
+        _extra("target_gene", "靶基因"),
+        _extra("sequence", "序列"),
+        _extra("modification", "化学修饰"),
+        _extra("oligo_spec", "浓度/规格"),
+    ],
+    "stain_reagent": [
+        _extra("stain_method", "适用染色法", "select", options=["H&E", "油红O", "天狼星红", "Masson", "IHC", "IF"]),
+        _extra("section_type", "切片类型", "select", options=["石蜡", "冰冻"]),
+    ],
+    "anesthetic": [
+        _extra("control_class", "管制类别"),
+        _extra("route", "给药途径", "select", options=["腹腔", "吸入", "灌胃", "尾静脉"]),
+        _extra("dose_guide", "推荐剂量"),
+    ],
 }
 
 SPECIFIC_COLUMNS = [

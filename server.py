@@ -20,6 +20,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import analysis_xlsx
+import bottle_ledger
 import calc
 import catalog_search
 import export_settings
@@ -347,6 +348,7 @@ def init_db():
             ensure_usage_columns(connection)
             ensure_project_columns(connection)
             migrate_reagent_uses(connection)
+            bottle_ledger.ensure(connection)
             purge_expired(connection)
         else:
             schema(connection)
@@ -359,6 +361,7 @@ def init_db():
             ensure_usage_columns(connection)
             ensure_project_columns(connection)
             migrate_reagent_uses(connection)
+            bottle_ledger.ensure(connection)
             purge_expired(connection)
         connection.commit()
 
@@ -685,6 +688,8 @@ def migration_pending(connection):
         have = {row["name"] for row in rows(connection, f"PRAGMA table_info({table})")}
         if any(column not in have for column in columns):
             return True
+    if bottle_ledger.pending(connection):
+        return True
     return False
 
 
@@ -988,12 +993,7 @@ def clear_reagent_uses(connection, run_id=None, record_id=None):
     else:
         return
     for usage in usages:
-        delta = usage.get("stock_delta")
-        if delta:
-            connection.execute(
-                "UPDATE reagents SET stock_qty = COALESCE(stock_qty, 0) + ? WHERE id=?",
-                (delta, usage["reagent_id"]),
-            )
+        bottle_ledger.refund_usage(connection, usage)
         connection.execute("DELETE FROM reagent_usage WHERE id=?", (usage["id"],))
 
 
@@ -1029,7 +1029,10 @@ def record_reagent_uses(connection, entries, used_at, note, run_id=None, record_
             raise ValueError("找不到这支试剂")
         unit = text(entry.get("unit")) or reagent.get("stock_unit") or "μL"
         delta = None
-        if reagent.get("stock_qty") is not None:
+        bottle_id = None
+        if bottle_ledger.has_bottles(connection, reagent_id):
+            bottle_id, delta = bottle_ledger.consume(connection, reagent, number, unit, entry.get("bottle_id") or None)
+        elif reagent.get("stock_qty") is not None:
             delta = convertible_stock_delta(number, unit, reagent.get("stock_unit"))
             if delta is not None:
                 if (reagent["stock_qty"] or 0) - delta < -1e-9:
@@ -1040,9 +1043,9 @@ def record_reagent_uses(connection, entries, used_at, note, run_id=None, record_
                 )
         connection.execute(
             """INSERT INTO reagent_usage
-               (reagent_id, run_id, record_id, amount, unit, used_at, note, stock_delta)
-               VALUES (?,?,?,?,?,?,?,?)""",
-            (int(reagent_id), run_id, record_id, number, unit, text(used_at), text(note), delta),
+               (reagent_id, run_id, record_id, amount, unit, used_at, note, stock_delta, bottle_id)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (int(reagent_id), run_id, record_id, number, unit, text(used_at), text(note), delta, bottle_id),
         )
 
 
@@ -2393,11 +2396,8 @@ def release_record_effects(connection, record_id):
             adjust_remaining(connection, item["lot_id"], item["amount"] or 0)
             connection.execute("UPDATE record_inputs SET applied=0 WHERE id=?", (item["id"],))
     for usage in rows(connection, "SELECT * FROM reagent_usage WHERE record_id=?", (record_id,)):
-        if usage.get("applied") in (None, 1) and usage.get("stock_delta"):
-            connection.execute(
-                "UPDATE reagents SET stock_qty = COALESCE(stock_qty, 0) + ? WHERE id=?",
-                (usage["stock_delta"], usage["reagent_id"]),
-            )
+        if usage.get("applied") in (None, 1):
+            bottle_ledger.refund_usage(connection, usage)
         connection.execute("UPDATE reagent_usage SET applied=0 WHERE id=?", (usage["id"],))
 
 
@@ -2406,6 +2406,9 @@ def restore_record_effects(connection, record_id):
         adjust_remaining(connection, item["lot_id"], -(item["amount"] or 0))
         connection.execute("UPDATE record_inputs SET applied=1 WHERE id=?", (item["id"],))
     for usage in rows(connection, "SELECT * FROM reagent_usage WHERE record_id=? AND applied=0", (record_id,)):
+        if bottle_ledger.reapply_usage(connection, usage):
+            connection.execute("UPDATE reagent_usage SET applied=1 WHERE id=?", (usage["id"],))
+            continue
         delta = usage.get("stock_delta") or 0
         if delta:
             reagent = one(connection, "SELECT * FROM reagents WHERE id=?", (usage["reagent_id"],))
@@ -2568,6 +2571,42 @@ def dispatch(method, path, body):
             reagent_id = write_reagent(connection, fields)
             connection.commit()
             return public_reagent(one(connection, "SELECT * FROM reagents WHERE id=?", (reagent_id,)))
+    if parts == ["api", "reagents", "template"] and method == "GET":
+        return {"filename": "试剂台账模板.csv", "csv": bottle_ledger.template_csv()}
+    if parts == ["api", "reagents", "export"] and method == "POST":
+        kind = "xlsx" if isinstance(body, dict) and body.get("format") == "xlsx" else "csv"
+        with LOCK, connect() as connection:
+            return bottle_ledger.export_table(connection, kind)
+    if parts == ["api", "reagents", "import"] and method == "POST":
+        if not isinstance(body, dict):
+            raise ValueError("没有可导入的表格")
+        if body.get("xlsx_base64"):
+            parsed = bottle_ledger.rows_from_xlsx(base64.b64decode(body["xlsx_base64"]))
+        else:
+            parsed = bottle_ledger.rows_from_csv(body.get("csv") or "")
+        with LOCK, connect() as connection:
+            result = bottle_ledger.import_table(connection, parsed, bool(body.get("commit")))
+            if result["committed"]:
+                connection.commit()
+            return result
+    if len(parts) == 4 and parts[:2] == ["api", "reagents"] and parts[3] == "bottles" and method == "GET":
+        with LOCK, connect() as connection:
+            return bottle_ledger.list_bottles(connection, int(parts[2]))
+    if len(parts) == 4 and parts[:2] == ["api", "reagents"] and parts[3] == "bottles" and method == "POST":
+        with LOCK, connect() as connection:
+            created = bottle_ledger.add_bottle(connection, int(parts[2]), body or {})
+            connection.commit()
+            return created
+    if len(parts) == 3 and parts[:2] == ["api", "bottles"] and method == "PUT":
+        with LOCK, connect() as connection:
+            saved = bottle_ledger.update_bottle(connection, int(parts[2]), body or {})
+            connection.commit()
+            return saved
+    if len(parts) == 3 and parts[:2] == ["api", "bottles"] and method == "DELETE":
+        with LOCK, connect() as connection:
+            result = bottle_ledger.delete_bottle(connection, int(parts[2]))
+            connection.commit()
+            return result
     if len(parts) == 4 and parts[:2] == ["api", "reagents"] and parts[3] == "usage" and method == "GET":
         with LOCK, connect() as connection:
             return reagent_usage_rows(connection, int(parts[2]))

@@ -24,6 +24,12 @@ DEFAULTS = {
         {"id": "medium", "label": "培养基/血清"},
         {"id": "diet", "label": "动物饲料"},
         {"id": "exposure", "label": "受试物/暴露物"},
+        {"id": "small_molecule", "label": "小分子药物/抑制剂/激动剂"},
+        {"id": "buffer", "label": "缓冲液/裂解液/工作液"},
+        {"id": "virus", "label": "病毒/慢病毒/AAV/腺病毒"},
+        {"id": "oligo", "label": "siRNA/ASO/gRNA/探针"},
+        {"id": "stain_reagent", "label": "染色/组织学试剂"},
+        {"id": "anesthetic", "label": "麻醉/镇痛/动物用药"},
     ],
     "storage_conditions": ["常温", "4℃", "-20℃", "-80℃", "液氮", "干燥", "危化品柜"],
     "kit_uses": [
@@ -40,6 +46,13 @@ DEFAULTS = {
         {"id": "pcr", "label": "PCR"},
         {"id": "flow", "label": "流式"},
         {"id": "stain", "label": "染色"},
+        {"id": "protein_extract", "label": "蛋白提取"},
+        {"id": "bca", "label": "BCA定量"},
+        {"id": "virus_transduction", "label": "病毒感染/转染"},
+        {"id": "animal_dosing", "label": "动物造模/给药"},
+        {"id": "coip", "label": "Co-IP/免疫沉淀"},
+        {"id": "metabolism", "label": "代谢检测/OGTT"},
+        {"id": "microbe", "label": "微生物培养"},
     ],
     "project_types": [
         {"id": "human", "label": "人群"},
@@ -97,6 +110,13 @@ KNOWN_USE_IDS = {
     "PCR": "pcr",
     "流式": "flow",
     "染色": "stain",
+    "蛋白提取": "protein_extract",
+    "BCA定量": "bca",
+    "病毒感染/转染": "virus_transduction",
+    "动物造模/给药": "animal_dosing",
+    "Co-IP/免疫沉淀": "coip",
+    "代谢检测/OGTT": "metabolism",
+    "微生物培养": "microbe",
 }
 KNOWN_PROJECT_IDS = {"人群": "human", "动物": "animal", "细胞": "cell"}
 
