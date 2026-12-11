@@ -20,6 +20,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import analysis_xlsx
+import assay_service
 import bottle_ledger
 import calc
 import sop_service
@@ -42,7 +43,11 @@ REAGENT_STATUS = ("未开封", "使用中", "快用完", "用完", "已过期", 
 LOT_STATUSES = ("在库", "已用完", "外送检测", "销毁", "丢失")
 SOURCE_LEVELS = ("stock", "aliquot", "derived")
 RECORD_STATUSES = ("计划中", "进行中", "已完成", "失败需重做")
-WORKFLOW_MODULES = {"qpcr": {"steps": ["rna", "rt", "qpcr", "analysis"]}}
+WORKFLOW_MODULES = {
+    "qpcr": {"steps": ["rna", "rt", "qpcr", "analysis"]},
+    "elisa": {"steps": ["elisa_plate", "elisa_analysis"]},
+    "bca": {"steps": ["bca_extract", "bca_quant"]},
+}
 CODE_RE = re.compile(r"^[A-Za-z0-9]{1,6}$")
 
 
@@ -2913,6 +2918,41 @@ def dispatch(method, path, body):
     if len(parts) == 4 and parts[:2] == ["api", "runs"] and parts[3] == "export-analysis" and method == "POST":
         with LOCK, connect() as connection:
             return export_analysis_files(connection, int(parts[2]))
+    if parts == ["api", "assays", "elisa"] and method == "POST":
+        return assay_service.compute_elisa(body or {})
+    if parts == ["api", "assays", "bca"] and method == "POST":
+        return assay_service.compute_bca(body or {})
+    if parts == ["api", "assays", "balance"] and method == "POST":
+        return assay_service.balance_rows((body or {}).get("rows") or [], body.get("target_ug") or 20, body.get("final_ul") or 20, body.get("buffer_fold") or 5)
+    if parts == ["api", "lots", "concentrations"] and method == "POST":
+        with LOCK, connect() as connection:
+            result = assay_service.write_concentrations(connection, (body or {}).get("items") or [])
+            connection.commit()
+            return result
+    if len(parts) == 4 and parts[:2] == ["api", "workflows"] and parts[3] == "extract" and method == "POST":
+        with LOCK, connect() as connection:
+            workflow = one(connection, "SELECT project_id FROM workflows WHERE id=?", (int(parts[2]),))
+            if not workflow:
+                raise ValueError("找不到这个实验")
+            result = assay_service.extract_proteins(connection, workflow["project_id"], body or {})
+            connection.commit()
+            return result
+    if len(parts) == 4 and parts[:2] == ["api", "workflows"] and parts[3] == "assay" and method == "POST":
+        with LOCK, connect() as connection:
+            result = assay_service.save_run(connection, int(parts[2]), body or {})
+            connection.commit()
+            return result
+    if parts == ["api", "assays", "wb"] and method == "POST":
+        return assay_service.normalize_wb(body or {})
+    if parts == ["api", "assays", "animal"] and method == "POST":
+        return assay_service.animal_curve(body or {})
+    if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "harvest" and method == "POST":
+        with LOCK, connect() as connection:
+            result = assay_service.harvest_cells(connection, int(parts[2]), body or {})
+            connection.commit()
+            return result
+    if parts == ["api", "preview-image"] and method == "POST":
+        return assay_service.read_image((body or {}).get("path"))
     if parts == ["api", "layout"] and method == "POST":
         return calc.layout_plate(
             body.get("orientation") or "sample_row",
@@ -3133,12 +3173,15 @@ def self_check():
             options_store.apply_options(connection, options)
             connection.commit()
         created = dispatch("POST", f"/api/projects/{project_id}/workflows", {"kind": "elisa", "name": "ELISA"})
+        generic = dispatch("POST", f"/api/projects/{project_id}/workflows", {"kind": "histology", "name": "染色"})
         with connect() as connection:
             names = table_names(connection)
         assert {"records", "record_inputs", "reagent_usage", "trash", "audit_log"} <= names
-        assert created["entity"] == "record" and created["kind"] == "elisa"
+        assert created["entity"] == "workflow" and created["kind"] == "elisa"
+        assert generic["entity"] == "record" and generic["kind"] == "histology"
         detail = dispatch("GET", f"/api/projects/{project_id}", {})
-        assert any(item["title"] == "ELISA" and item["kind"] == "elisa" for item in detail["records"])
+        assert any(item["name"] == "ELISA" and item["kind"] == "elisa" for item in detail["workflows"])
+        assert any(item["title"] == "染色" and item["kind"] == "histology" for item in detail["records"])
         qpcr = dispatch("POST", f"/api/projects/{project_id}/workflows", {"kind": "qpcr", "name": "另一块 qPCR"})
         assert qpcr["entity"] == "workflow" and qpcr["kind"] == "qpcr"
         boot = dispatch("GET", "/api/bootstrap", {})

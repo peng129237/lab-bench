@@ -98,6 +98,7 @@ DEFAULTS = {
         {"id": "qpcr", "label": "qPCR"},
         {"id": "generic", "label": "通用记录"},
         {"id": "elisa", "label": "ELISA"},
+        {"id": "bca", "label": "蛋白提取/BCA"},
         {"id": "wb", "label": "WB"},
         {"id": "biochem", "label": "生化检测"},
         {"id": "cell_culture", "label": "细胞培养"},
@@ -110,7 +111,7 @@ DEFAULTS = {
 }
 
 PROTECTED_UNITS = {"μL", "mL", "g", "份"}
-IMPLEMENTED_WORKFLOWS = {"qpcr"}
+IMPLEMENTED_WORKFLOWS = {"qpcr", "elisa", "bca"}
 STRING_LISTS = {
     "storage_conditions": ("reagents", "storage"),
     "quantity_units": ("lots", "unit"),

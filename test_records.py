@@ -40,7 +40,7 @@ class RecordTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_generic_record_debits_and_refunds(self):
-        created = server.dispatch("POST", f"/api/projects/{self.project_id}/workflows", {"kind": "elisa", "name": "ELISA 预试验"})
+        created = server.dispatch("POST", f"/api/projects/{self.project_id}/workflows", {"kind": "histology", "name": "ELISA 预试验"})
         self.assertEqual(created["entity"], "record")
         qpcr = server.dispatch("POST", f"/api/projects/{self.project_id}/workflows", {"kind": "qpcr", "name": "补充 qPCR"})
         self.assertEqual(qpcr["entity"], "workflow")
@@ -87,7 +87,7 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(custom["kind"], "custom-assay")
 
     def test_soft_deleted_usage_hides_until_restore_and_type_cannot_be_removed(self):
-        created = server.dispatch("POST", f"/api/projects/{self.project_id}/workflows", {"kind": "elisa", "name": "ELISA 用量"})
+        created = server.dispatch("POST", f"/api/projects/{self.project_id}/workflows", {"kind": "histology", "name": "ELISA 用量"})
         kit = server.dispatch("POST", "/api/reagents", {
             "category": "试剂盒", "name": "隐藏用量", "storage": "4℃", "uses": ["elisa"],
             "stock_qty": 3, "stock_unit": "mL",
@@ -109,7 +109,7 @@ class RecordTests(unittest.TestCase):
         project = next(item for item in listed["projects"] if item["id"] == self.project_id)
         self.assertGreaterEqual(project["counts"]["records"], 1)
         options = options_store.load_options()
-        options["workflow_types"] = [item for item in options["workflow_types"] if item["id"] != "elisa"]
+        options["workflow_types"] = [item for item in options["workflow_types"] if item["id"] != "histology"]
         with self.assertRaises(ValueError) as caught:
             with server.connect() as connection:
                 options_store.apply_options(connection, options)

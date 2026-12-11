@@ -1036,6 +1036,10 @@ function renderRecord() {
 }
 function renderWorkflow() {
   const workflow = currentWorkflow();
+  if (workflow && workflow.kind !== "qpcr" && window.LabAssays?.render) {
+    window.LabAssays.render(workflow);
+    return;
+  }
   main().innerHTML = `
     <div class="detail-head">
       <div>
@@ -2251,6 +2255,16 @@ const actions = {
   "copy-sop"(node) { return window.LabSops?.copy(node.dataset.id); },
   "delete-sop"(node) { return window.LabSops?.remove(node.dataset.id); },
   "filter-sop"(node) { window.LabSops?.filter(node.dataset.kind || ""); },
+  "assay-step"(node) { window.LabAssays?.step(node.dataset.step); },
+  "run-elisa"() { return window.LabAssays?.runElisa(); },
+  "run-bca"() { return window.LabAssays?.runBca(); },
+  "write-bca"() { return window.LabAssays?.writeBca(); },
+  "run-balance"() { return window.LabAssays?.balance(); },
+  "save-assay"(node) { return window.LabAssays?.saveAssay(node.dataset.step); },
+  "extract-protein"() { return window.LabAssays?.extract(); },
+  "run-wb"() { return window.LabAssays?.runWb(); },
+  "run-animal"() { return window.LabAssays?.runAnimal(); },
+  "harvest-cells"() { return window.LabAssays?.harvest(); },
   "add-sop-step"(node) {
     node.previousElementSibling?.insertAdjacentHTML("beforeend", `<div class="row"><input data-sop-step value=""><button type="button" class="btn-ghost small" data-act="remove-option">移除</button></div>`);
   },
