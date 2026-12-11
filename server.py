@@ -25,6 +25,7 @@ import bottle_ledger
 import calc
 import sop_service
 import storage_service
+import workspace_service
 import catalog_search
 import export_settings
 import options_store
@@ -361,6 +362,7 @@ def init_db():
             bottle_ledger.ensure(connection)
             storage_service.ensure(connection)
             sop_service.ensure(connection)
+            workspace_service.ensure(connection)
             purge_expired(connection)
         else:
             schema(connection)
@@ -376,6 +378,7 @@ def init_db():
             bottle_ledger.ensure(connection)
             storage_service.ensure(connection)
             sop_service.ensure(connection)
+            workspace_service.ensure(connection)
             purge_expired(connection)
         connection.commit()
 
@@ -490,6 +493,7 @@ def public_reagent(item):
     row["uses"] = options_store.parse_uses_value(row.get("uses"))
     row["extra"] = _json_object(row.get("extra_json"))
     row["attachments"] = options_store.parse_uses_value(row.get("attachments"))
+    row["sop_snapshot"] = load_json_value(row.get("sop_snapshot_json"), {})
     row["light_protect"] = 1 if row.get("light_protect") else 0
     return row
 
@@ -702,7 +706,7 @@ def migration_pending(connection):
         have = {row["name"] for row in rows(connection, f"PRAGMA table_info({table})")}
         if any(column not in have for column in columns):
             return True
-    if bottle_ledger.pending(connection) or storage_service.pending(connection) or sop_service.pending(connection):
+    if bottle_ledger.pending(connection) or storage_service.pending(connection) or sop_service.pending(connection) or workspace_service.pending(connection):
         return True
     return False
 
@@ -2334,6 +2338,7 @@ def public_record(item, connection=None):
     row["steps"] = clean_steps(load_json_value(row.get("steps_json"), []))
     row["results_table"] = clean_result_table(row.get("results_table_json"))
     row["attachments"] = options_store.parse_uses_value(row.get("attachments"))
+    row["sop_snapshot"] = load_json_value(row.get("sop_snapshot_json"), {})
     if connection is not None:
         row["inputs"] = rows(
             connection,
@@ -2402,7 +2407,14 @@ def save_record(connection, project_id, body, record_id=None):
         replace_record_inputs(connection, record, body.get("inputs") or [])
     if "reagents" in body:
         record_reagent_uses(connection, body.get("reagents") or [], body.get("record_date"), fields["title"], record_id=record_id)
-    if isinstance(body, dict) and "sop_ref" in body:
+    if body.get("sop_id"):
+        saved = load_json_value((existing or {}).get("sop_snapshot_json"), {})
+        snapshot = saved if saved.get("id") == int(body["sop_id"]) and not body.get("reapply_sop") else sop_service.snapshot(connection, int(body["sop_id"]))
+        connection.execute(
+            "UPDATE records SET sop_ref=?, sop_snapshot_json=? WHERE id=?",
+            (f"{snapshot['title']} v{snapshot['version']}", json.dumps(snapshot, ensure_ascii=False), record_id),
+        )
+    elif "sop_ref" in body:
         connection.execute("UPDATE records SET sop_ref=? WHERE id=?", (text(body.get("sop_ref")), record_id))
     audit(connection, "record", record_id, "update" if existing else "create", None, {"title": fields["title"], "kind": fields["kind"]})
     return public_record(one(connection, "SELECT * FROM records WHERE id=?", (record_id,)), connection)
@@ -2526,13 +2538,13 @@ def dispatch(method, path, body):
     if parts == ["api", "health"] and method == "GET":
         return {"ok": True}
     if parts == ["api", "dashboard"] and method == "GET":
-        with LOCK, connect() as connection:
+        with LOCK, closing(connect()) as connection:
             return catalog_search.feed(connection)
     if parts == ["api", "search"] and method == "POST":
         with LOCK, connect() as connection:
             return catalog_search.search(connection, (body or {}).get("q") if isinstance(body, dict) else "")
     if parts == ["api", "bootstrap"] and method == "GET":
-        with LOCK, connect() as connection:
+        with LOCK, closing(connect()) as connection:
             return {
                 "reagents": [public_reagent(item) for item in rows(connection, "SELECT * FROM reagents WHERE COALESCE(deleted_at, '')='' ORDER BY id DESC")],
                 "projects": project_list(connection),
@@ -2693,8 +2705,11 @@ def dispatch(method, path, body):
             connection.commit()
             saved = one(connection, "SELECT * FROM groups WHERE id=?", (group["id"],))
             return storage_service.attach_factors(saved)
+    if parts == ["api", "boxes", "search"] and method == "POST":
+        with LOCK, closing(connect()) as connection:
+            return storage_service.search_lots(connection, (body or {}).get("q"))
     if parts == ["api", "boxes"] and method == "GET":
-        with LOCK, connect() as connection:
+        with LOCK, closing(connect()) as connection:
             return storage_service.list_boxes(connection)
     if parts == ["api", "boxes"] and method == "POST":
         with LOCK, connect() as connection:
@@ -2704,6 +2719,9 @@ def dispatch(method, path, body):
     if len(parts) == 3 and parts[:2] == ["api", "boxes"] and method == "GET":
         with LOCK, connect() as connection:
             return storage_service.box_detail(connection, int(parts[2]))
+    if len(parts) == 4 and parts[:2] == ["api", "boxes"] and parts[3] == "preview" and method == "POST":
+        with LOCK, closing(connect()) as connection:
+            return storage_service.preview_placement(connection,int(parts[2]),(body or {}).get("count",0),(body or {}).get("start",""))
     if len(parts) == 4 and parts[:2] == ["api", "boxes"] and parts[3] == "place" and method == "POST":
         with LOCK, connect() as connection:
             placed = storage_service.place_lots(
@@ -2713,8 +2731,11 @@ def dispatch(method, path, body):
             connection.commit()
             return placed
     if parts == ["api", "lots", "unboxed"] and method == "GET":
-        with LOCK, connect() as connection:
+        with LOCK, closing(connect()) as connection:
             return storage_service.unboxed_lots(connection)
+    if len(parts) == 4 and parts[:2] == ["api", "lots"] and parts[3] == "undo-move" and method == "POST":
+        with LOCK, closing(connect()) as connection, connection:
+            return storage_service.undo_move(connection,int(parts[2]))
     if len(parts) == 4 and parts[:2] == ["api", "lots"] and parts[3] == "unbox" and method == "POST":
         with LOCK, connect() as connection:
             result = storage_service.clear_lot(connection, int(parts[2]))
@@ -2726,18 +2747,21 @@ def dispatch(method, path, body):
         with LOCK, connect() as connection:
             result = storage_service.import_samples(
                 connection, int(parts[2]), (body or {}).get("csv") or "",
-                (body or {}).get("box_id") or None, (body or {}).get("box_start") or "",
+                (body or {}).get("box_id") or None, (body or {}).get("box_start") or "", bool((body or {}).get("preview")),
             )
             connection.commit()
             return result
     if parts == ["api", "sops"] and method == "GET":
-        with LOCK, connect() as connection:
+        with LOCK, closing(connect()) as connection:
             return sop_service.list_sops(connection, "")
     if parts == ["api", "sops"] and method == "POST":
         with LOCK, connect() as connection:
             saved = sop_service.save_sop(connection, body or {})
             connection.commit()
             return saved
+    if len(parts) == 3 and parts[:2] == ["api", "sops"] and method == "GET":
+        with LOCK, closing(connect()) as connection:
+            return sop_service.snapshot(connection, int(parts[2]))
     if len(parts) == 3 and parts[:2] == ["api", "sops"] and method == "PUT":
         with LOCK, connect() as connection:
             saved = sop_service.save_sop(connection, body or {}, int(parts[2]))
@@ -2927,6 +2951,17 @@ def dispatch(method, path, body):
     if len(parts) == 4 and parts[:2] == ["api", "runs"] and parts[3] == "export-analysis" and method == "POST":
         with LOCK, connect() as connection:
             return export_analysis_files(connection, int(parts[2]))
+    if parts == ["api", "workspace", "appearance"] and method in {"GET", "PUT"}:
+        with LOCK, closing(connect()) as connection, connection:
+            if method == "PUT":
+                return workspace_service.save_preferences(connection, body or {})
+            return workspace_service.get_preferences(connection)
+    if len(parts) == 4 and parts[:2] == ["api", "workflows"] and parts[3] == "draft" and method in {"GET", "PUT"}:
+        with LOCK, closing(connect()) as connection, connection:
+            workflow_id = int(parts[2])
+            if method == "PUT":
+                return workspace_service.save_draft(connection, workflow_id, body or {})
+            return workspace_service.get_draft(connection, workflow_id)
     if parts == ["api", "assays", "parse-table"] and method == "POST":
         return assay_service.parse_signal_table(assay_service.grid_from_body(body or {}))
     if parts == ["api", "assays", "elisa"] and method == "POST":
@@ -2937,7 +2972,7 @@ def dispatch(method, path, body):
         return assay_service.balance_rows((body or {}).get("rows") or [], body.get("target_ug") or 20, body.get("final_ul") or 20, body.get("buffer_fold") or 5)
     if parts == ["api", "lots", "concentrations"] and method == "POST":
         with LOCK, connect() as connection:
-            result = assay_service.write_concentrations(connection, (body or {}).get("items") or [])
+            result = assay_service.write_concentrations(connection, (body or {}).get("items") or [], (body or {}).get("project_id"))
             connection.commit()
             return result
     if len(parts) == 4 and parts[:2] == ["api", "workflows"] and parts[3] == "extract" and method == "POST":
@@ -2945,12 +2980,18 @@ def dispatch(method, path, body):
             workflow = one(connection, "SELECT project_id FROM workflows WHERE id=?", (int(parts[2]),))
             if not workflow:
                 raise ValueError("找不到这个实验")
-            result = assay_service.extract_proteins(connection, workflow["project_id"], body or {})
+            result = workspace_service.once(
+                connection, f"extract:{parts[2]}", body or {},
+                lambda: assay_service.extract_proteins(connection, workflow["project_id"], body or {}),
+            )
             connection.commit()
             return result
     if len(parts) == 4 and parts[:2] == ["api", "workflows"] and parts[3] == "assay" and method == "POST":
         with LOCK, connect() as connection:
-            result = assay_service.save_run(connection, int(parts[2]), body or {})
+            result = workspace_service.once(
+                connection, f"assay:{parts[2]}", body or {},
+                lambda: assay_service.save_run(connection, int(parts[2]), body or {}),
+            )
             connection.commit()
             return result
     if parts == ["api", "assays", "wb"] and method == "POST":
@@ -2959,7 +3000,10 @@ def dispatch(method, path, body):
         return assay_service.animal_curve(body or {})
     if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "harvest" and method == "POST":
         with LOCK, connect() as connection:
-            result = assay_service.harvest_cells(connection, int(parts[2]), body or {})
+            result = workspace_service.once(
+                connection, f"harvest:{parts[2]}", body or {},
+                lambda: assay_service.harvest_cells(connection, int(parts[2]), body or {}),
+            )
             connection.commit()
             return result
     if parts == ["api", "preview-image"] and method == "POST":
@@ -3042,7 +3086,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
             payload = self._body() if method in {"POST", "PUT"} else {}
             result = dispatch(method, path, payload)
-            self._json(result or {"ok": True})
+            self._json({"ok": True} if result is None else result)
         except ValueError as exc:
             self._json({"error": str(exc)}, 400)
         except Exception as exc:

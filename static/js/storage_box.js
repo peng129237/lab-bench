@@ -1,6 +1,6 @@
 /* 冻存盒网格、样本清单导入、冻存管标签。 */
 (function (root) {
-  const state = { boxId: null, lots: {} };
+  const state = { boxId: null, lots: {}, selected: null };
 
   function bridge() { return root.LabBridge; }
   function esc(value) { return bridge().esc(value); }
@@ -14,15 +14,18 @@
     URL.revokeObjectURL(link.href);
   }
 
-  async function render() {
-    const boxes = await bridge().api("GET", "/api/boxes");
-    if (state.boxId) {
-      await renderBox(state.boxId);
-      return;
-    }
-    const groups = {};
+  function render() {
+    if (state.boxId) return renderBox(state.boxId);
+    return root.LabWorkspace.screen("冻存盒位置",render,async (current) => {
+      const boxes = await bridge().api("GET", "/api/boxes");
+      if (current()) paintBoxes(boxes);
+    });
+  }
+
+  function paintBoxes(boxes) {
+    const groups = Object.create(null);
     boxes.forEach((box) => {
-      const key = box.temp || box.freezer || "未分组";
+      const key = [box.temp,box.freezer,box.shelf].filter(Boolean).join(" · ") || "未分组";
       groups[key] = groups[key] || [];
       groups[key].push(box);
     });
@@ -32,29 +35,42 @@
     }).join("")}</div></section>`).join("");
     bridge().main().innerHTML = `<div class="page-head"><div><h1>冻存盒位置</h1><p class="lede">点开盒子后，空位可以选择未定位批次放入，已占孔位先看详情再移出。</p></div>
       <button type="button" class="btn" data-act="new-box">新建冻存盒</button></div>
+      <div class="workbench-filter"><label>检索批次或孔位<input type="search" id="box-find" placeholder="样本号、材料或位置"></label><button type="button" class="btn-secondary" data-act="search-box-lots">查找</button></div>
       ${cards || `<section class="card"><p class="help">还没有冻存盒。</p></section>`}`;
   }
 
-  async function renderBox(id) {
-    const box = await bridge().api("GET", `/api/boxes/${id}`);
+  function renderBox(id) {
+    state.boxId = Number(id);
+    return root.LabWorkspace.screen("冻存盒位置",() => renderBox(id),async (current) => {
+      const box = await bridge().api("GET", `/api/boxes/${id}`);
+      if (!current()) return;
+      paintBox(box);
+    });
+  }
+
+  function paintBox(box) {
     state.boxId = box.id;
     state.lots = {};
     (box.lots || []).forEach((lot) => { state.lots[lot.id] = lot; });
-    let cells = `<div class="box-grid" style="grid-template-columns:28px repeat(${box.cols}, minmax(28px, 1fr))"><span></span>${Array.from({ length: box.cols }, (_, index) => `<span class="colno">${index + 1}</span>`).join("")}`;
+    const physicalLots = new Map((box.lots || []).map((item) => [item.box_pos,item]));
+    const currentLot = state.lots[state.selected];
+    let cells = `<div class="physical-grid" style="--columns:${box.cols}"><span></span>${Array.from({ length: box.cols }, (_, index) => `<span class="colno">${index + 1}</span>`).join("")}`;
     for (let row = 0; row < box.rows; row += 1) {
       const letter = String.fromCharCode(65 + row);
       cells += `<span class="rowno">${letter}</span>`;
       for (let col = 1; col <= box.cols; col += 1) {
         const pos = `${letter}${col}`;
-        const lot = (box.lots || []).find((item) => item.box_pos === pos);
+        const lot = physicalLots.get(pos);
         cells += lot
-          ? `<button type="button" class="box-cell filled" data-act="show-box-lot" data-id="${lot.id}" title="${esc(lot.sample_code || lot.lot_code)}">${esc(lot.sample_code || lot.lot_code)}</button>`
-          : `<button type="button" class="box-cell" data-act="pick-box-pos" data-pos="${pos}" title="放入 ${pos}">${pos}</button>`;
+          ? `<button type="button" class="physical-well" data-role="sample" aria-pressed="${lot.id === state.selected}" data-act="show-box-lot" data-id="${lot.id}" aria-label="${esc(pos+" "+(lot.sample_code || lot.lot_code))}">${pos}</button>`
+          : `<button type="button" class="physical-well" data-act="pick-box-pos" data-pos="${pos}" title="放入 ${pos}">${pos}</button>`;
       }
     }
     cells += `</div>`;
     bridge().main().innerHTML = `<div class="page-head"><div><button type="button" class="btn-ghost small" data-act="close-box">返回冻存盒</button><h1>${esc(box.name)}</h1><p class="lede">${esc(box.temp || "")} ${esc(box.freezer || "")} · 已占 ${box.occupied}/${box.capacity}</p></div></div>
-      <section class="card stack">${cells}<p class="help">点空位选择未定位批次，放进这个孔。点已占孔位先看样本，再决定是否移出。</p></section>`;
+      <div class="workbench-columns"><section class="card stack"><div class="physical-case">${cells}</div><p class="help">点空位放入待定位批次，点已占孔位查看批次位置。</p></section>
+      <section class="card stack" id="box-inspector">${currentLot ? lotDetail(currentLot) : '<p class="help">选择一个孔位查看批次。</p>'}</section></div>
+      <div class="row"><button type="button" class="btn-secondary" data-act="box-labels">预览整盒标签</button></div>`;
   }
 
   function openForm() {
@@ -76,6 +92,15 @@
   function showLot(id) {
     const lot = state.lots[id];
     if (!lot) return;
+    state.selected = id;
+    document.querySelectorAll('[data-act="show-box-lot"]').forEach((node) => {
+      node.setAttribute("aria-pressed",String(Number(node.dataset.id) === id));
+    });
+    const panel = document.getElementById("box-inspector");
+    if (panel) panel.innerHTML = lotDetail(lot);
+  }
+
+  function lotDetail(lot) {
     const bits = [
       ["样本", lot.sample_code],
       ["批次", lot.lot_code],
@@ -89,9 +114,13 @@
       ["位置", lot.location],
       ["入库", lot.received_date],
     ].filter(([, value]) => value !== null && value !== undefined && String(value).trim() !== "");
-    bridge().openSheet(`<div class="sheet-head"><div><h2>${esc(lot.sample_code || lot.lot_code)}</h2><p class="help">${esc(lot.box_pos || "")}</p></div><button type="button" class="icon-close" data-act="close-sheet" aria-label="关闭">×</button></div>
+    return `<h2>${esc(lot.box_pos)} · ${esc(lot.sample_code || lot.lot_code)}</h2>
       ${bits.map(([label, value]) => `<p><strong>${esc(label)}</strong> ${esc(value)}</p>`).join("")}
-      <div class="row" style="margin-top:14px"><button type="button" class="btn-danger" data-act="clear-box-lot" data-id="${lot.id}">移出冻存盒</button></div>`);
+      <div class="row"><button type="button" class="btn-secondary" data-act="lot-origin" data-project="${lot.project_id}" data-id="${lot.id}">查看样本</button>
+      <button type="button" class="btn-secondary" data-act="move-box-lot" data-id="${lot.id}">移动孔位</button>
+      <button type="button" class="btn-ghost" data-act="box-undo" data-id="${lot.id}">撤销上次移位</button>
+      <button type="button" class="btn-ghost" data-act="box-labels" data-id="${lot.id}">预览标签</button>
+      <button type="button" class="btn-danger" data-act="clear-box-lot" data-id="${lot.id}">移出</button></div>`;
   }
 
   async function pickWell(pos) {
@@ -119,7 +148,13 @@
   async function importFile(file, boxId) {
     const projectId = bridge().state.project?.project?.id;
     if (!projectId) throw new Error("先打开项目");
-    const result = await bridge().api("POST", `/api/projects/${projectId}/sample-import`, { csv: await file.text(), box_id: boxId || null });
+    const input={csv:await file.text(),box_id:boxId || null,box_start:document.getElementById("sample-import-start")?.value || ""};
+    const url=`/api/projects/${projectId}/sample-import`;
+    const preview=await bridge().api("POST",url,{...input,preview:true});
+    if (!preview.count) throw new Error("文件内没有可入库的批次");
+    const place=preview.placement;
+    if (!confirm(`确认入库 ${preview.count} 条？${place?`\n${place.name} · ${place.positions.join("、")}`:""}`)) return;
+    const result = await bridge().api("POST",url,input);
     await bridge().openProject(projectId, "samples");
     bridge().toast(`已入库 ${result.count} 条${result.placed?.length ? "，并写入冻存盒" : ""}`);
   }
@@ -138,7 +173,8 @@
     slot.innerHTML = `<h2>样本清单</h2><p class="help">下载模板后填写编号、分组短码、材料短码和量。可以选择冻存盒，从空位连续排入。</p>
       <div class="row"><button type="button" class="btn-secondary" data-act="sample-template">下载样本模板</button>
       <label class="btn-secondary">导入 CSV<input id="sample-import-file" type="file" accept=".csv,.txt" hidden></label>
-      <label>放入冻存盒<select id="sample-import-box"><option value="">不放</option></select></label></div>`;
+      <label>放入冻存盒<select id="sample-import-box"><option value="">不放</option></select></label>
+      <label>起始孔位<input id="sample-import-start" placeholder="留空从第一处空位开始"></label></div>`;
     bridge().api("GET", "/api/boxes").then((boxes) => {
       fillBoxSelect("sample-import-box", boxes);
       fillBoxSelect("batch-box", boxes);
@@ -173,16 +209,69 @@
     bridge().toast(`标签已保存到 ${result.folder}`);
   }
 
+  async function searchLots() {
+    const q = document.getElementById("box-find")?.value.trim();
+    if (!q) throw new Error("填写批次、样本、材料或位置");
+    const hits = await bridge().api("POST","/api/boxes/search",{q});
+    const list = hits.map((lot) => `<button type="button" class="dash-row" data-act="locate-box-lot" data-box="${lot.box_id}" data-id="${lot.id}">
+      <strong>${esc(lot.sample_code)} · ${esc(lot.lot_code)}</strong><span>${esc(lot.location)}</span></button>`).join("");
+    bridge().openSheet(`<div class="sheet-head"><h2>孔位检索</h2><button type="button" class="icon-close" data-act="close-sheet" aria-label="关闭">×</button></div>
+      ${list || '<p class="help">未找到已定位批次。</p>'}`);
+  }
+
+  async function move(id) {
+    const boxes = await bridge().api("GET","/api/boxes");
+    const lot = state.lots[id];
+    if (!lot) throw new Error("找不到批次");
+    const opts = boxes.map((box) => `<option value="${box.id}">${esc([box.freezer,box.shelf,box.name].filter(Boolean).join(" / "))}</option>`).join("");
+    bridge().openSheet(`<div class="sheet-head"><h2>移动 ${esc(lot.lot_code)}</h2><button type="button" class="icon-close" data-act="close-sheet" aria-label="关闭">×</button></div>
+      <p>当前位置 ${esc(lot.location || lot.box_pos)}</p><label>目标盒<select id="box-move-target">${opts}</select></label>
+      <label>目标孔位<input id="box-move-well" placeholder="例如 B4"></label><button type="button" class="btn" data-act="commit-box-move" data-id="${id}">确认移动</button>`);
+  }
+
+  async function commitMove(id) {
+    const target = Number(document.getElementById("box-move-target").value);
+    const pos = document.getElementById("box-move-well").value.trim();
+    if (!pos) throw new Error("填写一个目标孔位");
+    await bridge().api("POST",`/api/boxes/${target}/place`,{lot_ids:[Number(id)],at:pos});
+    state.selected = Number(id);
+    bridge().closeSheet();
+    await renderBox(target);
+    bridge().toast("已移动到 "+pos.toUpperCase());
+  }
+
+  async function previewLabels(id) {
+    const ids = id ? [Number(id)] : Object.keys(state.lots).map(Number);
+    if (!ids.length) throw new Error("这个冻存盒内还没有批次");
+    const payload = await bridge().api("POST","/api/labels",{lot_ids:ids});
+    bridge().openSheet(`<div class="sheet-head"><h2>${ids.length} 张冻存标签</h2><button type="button" class="icon-close" data-act="close-sheet" aria-label="关闭">×</button></div>
+      ${payload.html}<button type="button" class="btn" data-act="print-box-labels">打印标签</button>`);
+    state.labelPreview = payload.html;
+  }
+
   root.LabBoxes = {
     render,
-    open(id) { state.boxId = Number(id); return renderBox(state.boxId); },
-    close() { state.boxId = null; return render(); },
+    open(id, lotId) { state.selected = Number(lotId) || null; return renderBox(Number(id)); },
+    close() { state.boxId = null; state.selected = null; return render(); },
     refresh() { return state.boxId ? renderBox(state.boxId) : render(); },
     openForm,
     save,
     showLot,
     pickWell,
-    placeAt,
+    placeAt, searchLots, move, commitMove, previewLabels,
+    async undo(id) {
+      if (!confirm("撤销该批次上一次孔位变更？原孔位已占用时会保留现位置。")) return;
+      const result=await bridge().api("POST",`/api/lots/${id}/undo-move`,{});
+      if (result.box_id) {
+        state.selected=Number(id);
+        await renderBox(result.box_id);
+      } else await render();
+      bridge().toast("孔位变更已撤销");
+    },
+    printPreview() {
+      document.getElementById("print-root").innerHTML = state.labelPreview || "";
+      window.print();
+    },
   };
   root.LabSamples = { mount, downloadTemplate, importFile, printLabels, pdfLabels };
 })(typeof globalThis !== "undefined" ? globalThis : this);

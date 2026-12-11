@@ -102,11 +102,12 @@
     close();
     if (kind === "reagent") bridge.openReagent(id);
     else if (kind === "project") await bridge.openProject(id, "groups");
-    else if (kind === "sample" || kind === "lot") await bridge.openProject(projectId, "samples");
+    else if (kind === "sample") await bridge.openSample(projectId,id,null);
+    else if (kind === "lot") await bridge.openSample(projectId,null,id);
     else if (kind === "workflow") await bridge.openWorkflow(projectId, id);
     else if (kind === "record") await bridge.openRecord(projectId, id);
-    else if (kind === "box") bridge.openView("boxes");
-    else if (kind === "sop") bridge.openView("sops");
+    else if (kind === "box") { bridge.openView("boxes"); await root.LabBoxes.open(id); }
+    else if (kind === "sop") { bridge.openView("sops"); await root.LabSops.render(id); }
   }
 
   function bind() {

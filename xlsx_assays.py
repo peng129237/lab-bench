@@ -23,7 +23,14 @@ def elisa_workbook(result):
     tests = [["组别", "对照", "n", "p", "BH", "星号"]]
     for row in result.get("comparisons") or []:
         tests.append([row.get("group"), row.get("control"), row.get("n"), row.get("p"), row.get("p_adjusted"), row.get("stars")])
-    return analysis_xlsx.write_workbook([("标曲参数", fit), ("孔位明细", wells), ("样本汇总", summary), ("组间检验", tests)])
+    sheets=[("标曲参数",fit),("孔位明细",wells),("样本汇总",summary),("组间检验",tests)]
+    if result.get("plate_signal"):
+        sheets.append(("原始孔位读数",[["孔位","批次ID","批次","OD"]]+[
+            [row.get(key) for key in ("well","lot_id","sample","od")] for row in result["plate_signal"]
+        ]))
+    if result.get("qc_wells"):
+        sheets.append(("质控孔",[["孔位","信号"]]+[[row.get("well"),row.get("signal")] for row in result["qc_wells"]]))
+    return analysis_xlsx.write_workbook(sheets)
 
 
 def balance_workbook(rows):
@@ -43,12 +50,15 @@ def wb_workbook(result):
     return analysis_xlsx.write_workbook([("灰度", table), ("检验", tests)])
 
 
-def animal_workbook(summary, auc_rows):
+def animal_workbook(summary, auc_rows, observations=None):
     lines = [["分组", "时间", "均值", "SD", "n"]]
     for group, times in (summary or {}).items():
         for time, stats in times.items():
             lines.append([group, time, stats.get("mean"), stats.get("sd"), stats.get("n")])
-    areas = [["个体", "分组", "AUC"]]
+    areas = [["个体", "分组", "起点", "终点", "观测数", "状态", "AUC"]]
     for row in auc_rows or []:
-        areas.append([row.get("subject"), row.get("group"), row.get("auc")])
-    return analysis_xlsx.write_workbook([("时间序列", lines), ("AUC", areas)])
+        areas.append([row.get(key) for key in ("subject","group","time_start","time_end","n","status","auc")])
+    sheets=[("时间序列",lines),("AUC",areas)]
+    if observations:
+        sheets.append(("原始观测",[["个体","分组","时间","读数"]]+[[row.get(key) for key in ("subject","group","time","value")] for row in observations]))
+    return analysis_xlsx.write_workbook(sheets)

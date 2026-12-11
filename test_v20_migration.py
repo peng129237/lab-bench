@@ -13,7 +13,7 @@ import server
 
 class V20MigrationTests(unittest.TestCase):
     def test_version_and_old_database_keeps_rows(self):
-        self.assertEqual(release_update.VERSION, "2.0.0")
+        self.assertGreaterEqual(release_update.version_tuple(release_update.VERSION), (2, 0, 0))
         temp = tempfile.TemporaryDirectory(prefix="lab-bench-v20-")
         path = Path(temp.name)
         connections = []

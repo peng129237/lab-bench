@@ -49,7 +49,11 @@ def compute_elisa(body):
                 values.append([])
             values[groups.index(row["group"])].append(row["mean"])
     bars = plot_assays.bar_scatter(groups, values, body.get("unit") or "浓度") if groups else b""
-    payload = {**result, "summary": summary, "comparisons": comparisons}
+    payload = {
+        **result, "summary": summary, "comparisons": comparisons,
+        "qc_wells": body.get("qc_wells") or [],
+        "plate_signal": [{"well":row.get("well"),"lot_id":row.get("lot_id"),"sample":row.get("sample"),"od":row.get("signal")} for row in samples if row.get("well")],
+    }
     workbook = xlsx_assays.elisa_workbook(payload)
     payload["plot_png"] = base64.b64encode(plot).decode("ascii")
     payload["bar_png"] = base64.b64encode(bars).decode("ascii") if bars else ""
@@ -85,7 +89,10 @@ def extract_proteins(connection, project_id, body):
     import server
     material = ensure_protein_material(connection, project_id)
     created = []
-    for lot_id in body.get("lot_ids") or []:
+    for lot_id in dict.fromkeys(body.get("lot_ids") or []):
+        lot = server.one(connection, "SELECT id,project_id FROM lots WHERE id=?", (int(lot_id),))
+        if not lot or lot["project_id"] != project_id:
+            raise ValueError("蛋白派生只能取用本项目的批次")
         created.append(server.derive_lot(connection, int(lot_id), {
             "material_type_id": material["id"],
             "used": body.get("used") or 0,
@@ -96,15 +103,20 @@ def extract_proteins(connection, project_id, body):
     return {"material_id": material["id"], "created": created}
 
 
-def write_concentrations(connection, items):
+def write_concentrations(connection, items, project_id=None):
     import server
     updated = []
     for item in items or []:
-        lot = server.one(connection, "SELECT id FROM lots WHERE id=?", (int(item.get("lot_id")),))
-        if not lot:
-            raise ValueError("找不到要回填的批次")
+        lot = server.one(connection, "SELECT id,project_id,concentration FROM lots WHERE id=?", (int(item.get("lot_id")),))
+        if not lot or (project_id is not None and int(project_id) != lot["project_id"]):
+            raise ValueError("找不到本项目要回填的批次")
+        if "previous" in item and item["previous"] != lot["concentration"]:
+            raise ValueError("批次浓度已变化，请重新读取批次后再回填")
         concentration = server.as_float(item.get("concentration"), "浓度")
+        if concentration is None or not math.isfinite(concentration) or concentration < 0:
+            raise ValueError("批次浓度必须是非负数字")
         connection.execute("UPDATE lots SET concentration=? WHERE id=?", (concentration, lot["id"]))
+        server.audit(connection,"lot",lot["id"],"concentration",{"concentration":lot["concentration"]},{"concentration":concentration})
         updated.append({"lot_id": lot["id"], "concentration": concentration})
     return {"updated": updated}
 
@@ -173,13 +185,18 @@ def parse_signal_table(grid):
     time_at = column("时间", "time", "min", "分钟")
     if well_at is not None and signal_at is not None:
         signals = []
-        for row in rows[1:]:
+        seen = set()
+        for number,row in enumerate(rows[1:],2):
             if max(well_at, signal_at) >= len(row):
-                continue
+                raise ValueError(f"第 {number} 行缺孔号或读数")
             well = _well_name(row[well_at])
             signal = _number(row[signal_at])
-            if well and signal is not None:
-                signals.append({"well": well, "signal": signal})
+            if not well or signal is None or not math.isfinite(signal):
+                raise ValueError(f"第 {number} 行孔号或读数无效")
+            if well in seen:
+                raise ValueError(f"孔位 {well} 在文件中重复")
+            seen.add(well)
+            signals.append({"well": well, "signal": signal})
         if not signals:
             raise ValueError("没有读到孔号和信号")
         return {"format": "wells", "signals": signals}
@@ -211,6 +228,24 @@ def parse_signal_table(grid):
             })
         if series:
             return {"format": "series", "rows": series}
+    if subject_at is not None and group_at is not None and time_at is None:
+        times = [(index,_number(value)) for index,value in enumerate(header) if index not in {subject_at,group_at}]
+        if times and all(time is not None and math.isfinite(time) for _,time in times):
+            if len({time for _,time in times}) != len(times):
+                raise ValueError("观测矩阵的时间列重复")
+            series = []
+            for number,row in enumerate(rows[1:],2):
+                if max(subject_at,group_at) >= len(row) or not row[subject_at] or not row[group_at]:
+                    raise ValueError(f"第 {number} 行缺少个体或分组")
+                for index,time in times:
+                    if index >= len(row) or not row[index]:
+                        continue
+                    value = _number(row[index])
+                    if value is None or not math.isfinite(value):
+                        raise ValueError(f"第 {number} 行的读数无效")
+                    series.append({"subject":row[subject_at],"group":row[group_at],"time":time,"value":value})
+            if series:
+                return {"format":"series","rows":series}
     sample_at = column("批次", "批号", "lot", "lotcode", "名称")
     if sample_at is None and time_at is None:
         sample_at = subject_at
@@ -239,7 +274,9 @@ def parse_signal_table(grid):
         letter = str(row[0] if row else "").strip().upper()
         if len(letter) == 1 and "A" <= letter <= "H":
             numbers = [_number(cell) for cell in row[1:13]]
-            if sum(value is not None for value in numbers) >= 8:
+            if sum(value is not None for value in numbers) >= 2:
+                if any(entry[0] == letter for entry in matrix):
+                    raise ValueError(f"孔板矩阵中 {letter} 行重复")
                 matrix.append((letter, numbers))
     if matrix:
         signals = []
@@ -267,7 +304,13 @@ def save_run(connection, workflow_id, body):
     if not workflow:
         raise ValueError("找不到这个实验")
     step = server.text(body.get("step")) or "result"
-    payload = json.dumps(body.get("calc") or {}, ensure_ascii=False)
+    if workflow["kind"] == "qpcr" or step not in server.WORKFLOW_MODULES.get(workflow["kind"], {}).get("steps", []):
+        raise ValueError("实验步骤与流程类型不符")
+    calc_payload = dict(body.get("calc") or {})
+    if body.get("sop_id"):
+        import sop_service
+        calc_payload["sop_snapshot"] = sop_service.snapshot(connection, int(body["sop_id"]))
+    payload = json.dumps(calc_payload, ensure_ascii=False)
     run_id = body.get("run_id")
     if run_id:
         current = server.one(connection, "SELECT id FROM runs WHERE id=? AND workflow_id=?", (int(run_id), workflow_id))
@@ -310,26 +353,50 @@ def normalize_wb(body):
 
 def animal_curve(body):
     rows = body.get("rows") or []
-    summary = calc_assays.series_summary(rows)
+    if not rows:
+        raise ValueError("请先录入观测值")
     by_subject = {}
-    for row in rows:
-        by_subject.setdefault((row.get("subject"), row.get("group")), []).append(row)
+    planned = set()
+    clean_rows = []
+    groups_by_subject = {}
+    for item in rows:
+        subject = str(item.get("subject") or "").strip()
+        group = str(item.get("group") or "").strip()
+        if not subject or not group:
+            raise ValueError("每条观测要有个体和分组")
+        if groups_by_subject.setdefault(subject,group) != group:
+            raise ValueError(f"{subject} 的分组前后不一致")
+        try:
+            moment = float(item["time"])
+            value = float(item["value"])
+        except (TypeError,ValueError,KeyError) as exc:
+            raise ValueError(f"{subject} 的时间或读数无效") from exc
+        if not (math.isfinite(moment) and math.isfinite(value)):
+            raise ValueError(f"{subject} 的时间或读数无效")
+        points = by_subject.setdefault((subject,group),{})
+        if moment in points:
+            raise ValueError(f"{subject} 在 {moment:g} 有重复观测")
+        points[moment] = value
+        planned.add(moment)
+        clean_rows.append({"subject":subject,"group":group,"time":moment,"value":value})
+    summary = calc_assays.series_summary(clean_rows)
     areas = []
-    for (subject, group), points in by_subject.items():
-        ordered = sorted(points, key=lambda item: float(item["time"]))
+    for (subject,group),points in by_subject.items():
+        times = sorted(points)
+        complete = len(times)>=2 and set(times)==planned
         areas.append({
-            "subject": subject,
-            "group": group,
-            "auc": calc_assays.auc_trapezoid([item["time"] for item in ordered], [item["value"] for item in ordered]),
+            "subject":subject,"group":group,"time_start":times[0],"time_end":times[-1],
+            "n":len(times),"status":"完整" if complete else "时间点不全",
+            "auc":calc_assays.auc_trapezoid(times,[points[t] for t in times]) if complete else None,
         })
     comparisons = calc_assays.compare_groups(
-        [{"sample": row["subject"], "group": row["group"], "mean": row["auc"], "n": 1} for row in areas],
+        [{"sample":r["subject"],"group":r["group"],"mean":r["auc"],"n":1} for r in areas if r["auc"] is not None],
         body.get("control") or "",
     )
     plot = plot_assays.grouped_lines(summary, body.get("time_label") or "时间", body.get("value_label") or "数值") if summary else b""
-    payload = {"summary": summary, "auc": areas, "comparisons": comparisons}
+    payload = {"summary":summary,"auc":areas,"comparisons":comparisons,"observations":clean_rows}
     payload["plot_png"] = base64.b64encode(plot).decode("ascii") if plot else ""
-    payload["xlsx_base64"] = base64.b64encode(xlsx_assays.animal_workbook(summary, areas)).decode("ascii")
+    payload["xlsx_base64"] = base64.b64encode(xlsx_assays.animal_workbook(summary,areas,clean_rows)).decode("ascii")
     return payload
 
 
@@ -352,35 +419,58 @@ def read_image(path):
     return {"mime": mime, "data": _b64.b64encode(data).decode("ascii")}
 
 
-def harvest_cells(connection, project_id, body):
+def harvest_cells(connection,project_id,body):
     import server
-    material_name = server.text(body.get("material_name")) or "细胞沉淀"
-    material_code = server.text(body.get("material_code")) or "c"
-    found = server.one(
-        connection,
-        "SELECT * FROM material_types WHERE project_id=? AND lower(code)=lower(?)",
-        (project_id, material_code),
-    )
-    if not found:
-        if not server.CODE_RE.fullmatch(material_code):
-            raise ValueError("材料短码用 1 到 6 位字母或数字")
-        cursor = connection.execute(
-            "INSERT INTO material_types (project_id, name, code) VALUES (?,?,?)",
-            (project_id, material_name, material_code),
-        )
-        found = server.one(connection, "SELECT * FROM material_types WHERE id=?", (cursor.lastrowid,))
-    created = []
-    for item in body.get("samples") or []:
-        saved = server.stock_in(connection, project_id, {
-            "sample_code": item.get("code"),
-            "group_id": item.get("group_id"),
-            "received_date": server.text(body.get("received_date")),
-            "note": server.text(item.get("note")),
-            "materials": [{
-                "material_type_id": found["id"],
-                "volume": item.get("amount") or 1,
-                "unit": item.get("unit") or "份",
-            }],
+    import storage_service
+    output_specs=body.get("outputs") or [{
+        "name":body.get("material_name") or "细胞沉淀","code":body.get("material_code") or "c",
+        "unit":None,"amount":None,
+    }]
+    samples=body.get("samples") or []
+    if not samples:
+        raise ValueError("先填写要收获的样本")
+    codes=[server.text(item.get("code")) for item in samples]
+    if len(codes)!=len(set(codes)):
+        raise ValueError("同次收获的样本编号重复")
+    resolved=[]
+    used=set()
+    for item in output_specs:
+        code=server.text(item.get("code"))
+        name=server.text(item.get("name"))
+        if not name or not server.CODE_RE.fullmatch(code) or code.lower() in used:
+            raise ValueError("产物名称必填，材料短码需唯一且为 1 到 6 位字母或数字")
+        used.add(code.lower())
+        found=server.one(connection,
+            "SELECT id FROM material_types WHERE project_id=? AND lower(code)=lower(?)",(project_id,code))
+        material_id=found["id"] if found else connection.execute(
+            "INSERT INTO material_types(project_id,name,code) VALUES (?,?,?)",(project_id,name,code)
+        ).lastrowid
+        resolved.append((material_id,item))
+    workflow_id=body.get("workflow_id")
+    run_id=None
+    if workflow_id:
+        workflow=server.one(connection,"SELECT id FROM workflows WHERE id=? AND project_id=? AND kind='cell_culture'",(workflow_id,project_id))
+        if not workflow:
+            raise ValueError("找不到本项目的细胞培养流程")
+        run_id=save_run(connection,workflow_id,{
+            "step":"cell_log","title":body.get("title") or "细胞收获","run_date":body.get("received_date"),
+            "calc":body.get("calc") or {},
+        })["id"]
+    created=[]
+    lots=[]
+    for item in samples:
+        group=server.one(connection,"SELECT id FROM groups WHERE id=? AND project_id=?",(item.get("group_id"),project_id))
+        if not group:
+            raise ValueError("请为收获物选择本项目的分组")
+        materials=[{"material_type_id":material_id,"volume":spec.get("amount") if spec.get("amount") is not None else (item.get("amount") or 1),
+                    "unit":spec.get("unit") or item.get("unit") or "份"} for material_id,spec in resolved]
+        saved=server.stock_in(connection,project_id,{
+            "sample_code":item.get("code"),"group_id":group["id"],"received_date":body.get("received_date"),
+            "note":item.get("note"),"materials":materials,
         })
         created.append(saved)
-    return {"material_id": found["id"], "created": created}
+        lots.extend(saved["lot_ids"])
+    if run_id:
+        connection.executemany("UPDATE lots SET source_run_id=? WHERE id=?",[(run_id,lot) for lot in lots])
+    placed=storage_service.place_lots(connection,int(body["box_id"]),lots,body.get("box_start") or "")["placed"] if body.get("box_id") else []
+    return {"material_id":resolved[0][0],"created":created,"placed":placed,"run_id":run_id}

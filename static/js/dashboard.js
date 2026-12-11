@@ -1,12 +1,5 @@
 /* 工作台首页。只重画这一页，筛选仍留在台账自己的表格里。 */
 (function (root) {
-  function hello() {
-    var hour = new Date().getHours();
-    if (hour < 11) return "早上好";
-    if (hour < 18) return "下午好";
-    return "晚上好";
-  }
-
   function dateLine() {
     var date = new Date();
     return date.getFullYear() + "年" + (date.getMonth() + 1) + "月" + date.getDate() + "日";
@@ -30,7 +23,7 @@
     }).join("") : '<p class="help">还没有实验记录。建好项目后，从下属实验开始。</p>';
     var box = document.getElementById("dash-feed");
     if (!box) return;
-    box.innerHTML = '<section class="card stack"><h2>需关注试剂</h2>' + attentionHtml + '</section><section class="card stack"><h2>最近实验</h2>' + recentHtml + '</section>';
+    box.innerHTML = '<section class="card stack"><h2>最近实验</h2>' + recentHtml + '</section><section class="card stack"><h2>需关注试剂</h2>' + attentionHtml + '</section>';
   }
 
   function render() {
@@ -43,7 +36,7 @@
     }, 0);
     var icon = root.LabIcons ? root.LabIcons.icon : function () { return ""; };
     bridge.main().innerHTML = ''
-      + '<div class="page-head"><div><p class="eyebrow">工作台</p><h1>' + hello() + '</h1><p class="lede">' + dateLine() + ' · 试剂、样本和实验都在这台电脑上。</p></div>'
+      + '<div class="dashboard-hero"><div><h1>项目工作台</h1><p class="lede">' + dateLine() + '</p></div>'
       + '<div class="row"><button type="button" class="btn" data-act="new-reagent">' + icon("plus", 14) + ' 登记试剂</button>'
       + '<button type="button" class="btn-secondary" data-act="open-project-dialog">' + icon("plus", 14) + ' 新建实验</button>'
       + '<button type="button" class="btn-secondary" data-act="dash-batch">' + icon("upload", 14) + ' 批量入库</button></div></div>'
@@ -52,7 +45,10 @@
       + '<button type="button" class="kpi" data-act="dash-alerts">' + kpiInner(icon("alert", 16), alertCount, "需关注", "warn") + '</button>'
       + kpi(icon("folder", 16), projects.length, "活跃项目", "")
       + kpi(icon("chart", 16), active, "实验与记录", "")
-      + '</div><div class="dash-grid" id="dash-feed"><section class="card"><p class="help">正在整理最近动态…</p></section></div>';
+      + '</div><section class="card stack"><h2>实验项目</h2>'
+      + (projects.map((item) => '<button type="button" class="dash-row" data-act="open-project" data-id="'+item.id+'"><strong>'+bridge.esc(item.title)+'</strong><span>'+bridge.esc(item.project_type || "")+' · '+(item.counts?.workflows || 0)+' 个流程</span></button>').join("") ||
+        '<p class="help">创建项目后可在此继续实验。</p>')+'</section>'
+      + '<div class="dash-grid" id="dash-feed"><section class="card"><p class="help">正在整理最近动态…</p></section></div>';
     bridge.api("GET", "/api/dashboard").then(renderFeed).catch(function () {
       renderFeed({ attention: reagents.filter(function (item) { return bridge.reagentAlerts(item).length; }).slice(0, 8).map(function (item) {
         return { id: item.id, name: item.name, alerts: bridge.reagentAlerts(item) };

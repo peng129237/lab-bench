@@ -26,6 +26,10 @@ def ensure(connection):
         """
     )
     server.ensure_column(connection, "records", "sop_ref", "TEXT DEFAULT ''")
+    server.ensure_column(connection, "records", "sop_snapshot_json", "TEXT DEFAULT '{}'")
+    server.ensure_column(connection, "sops", "source_id", "INTEGER")
+    server.ensure_column(connection, "sops", "status", "TEXT DEFAULT '在用'")
+    server.ensure_column(connection, "sops", "change_note", "TEXT DEFAULT ''")
 
 
 def pending(connection):
@@ -38,7 +42,8 @@ def pending(connection):
     if "records" not in names:
         return False
     have = {row["name"] for row in server.rows(connection, "PRAGMA table_info(records)")}
-    return "sop_ref" not in have
+    sop_columns = {row["name"] for row in server.rows(connection, "PRAGMA table_info(sops)")}
+    return not {"sop_ref", "sop_snapshot_json"} <= have or not {"source_id", "status", "change_note"} <= sop_columns
 
 
 def _public(item):
@@ -51,6 +56,18 @@ def _public(item):
         reagents = []
     row["default_reagents"] = reagents if isinstance(reagents, list) else []
     return row
+
+
+def snapshot(connection, sop_id):
+    import server
+    row = server.one(connection, "SELECT * FROM sops WHERE id=? AND COALESCE(deleted_at,'')=''", (sop_id,))
+    if not row:
+        raise ValueError("找不到这个方案版本")
+    item = _public(row)
+    return {key: item.get(key) for key in (
+        "id", "title", "kind", "version", "objective", "protocol", "steps", "default_reagents",
+        "params_note", "tags", "source_id", "status", "change_note",
+    )}
 
 
 def list_sops(connection, kind=""):
@@ -70,11 +87,14 @@ def save_sop(connection, body, sop_id=None):
         raise ValueError("填写方案标题")
     steps = json.dumps(server.clean_steps(body.get("steps") or []), ensure_ascii=False)
     reagents = body.get("default_reagents") if isinstance(body.get("default_reagents"), list) else []
+    status = server.text(body.get("status")) or "在用"
+    if status not in {"草稿", "在用", "归档"}:
+        raise ValueError("不支持的方案状态")
     fields = (
         title, server.text(body.get("kind")), server.text(body.get("version")) or "1",
         server.text(body.get("objective")), server.text(body.get("protocol")), steps,
         json.dumps(reagents, ensure_ascii=False), server.text(body.get("params_note")),
-        server.text(body.get("tags")), server.now(),
+        server.text(body.get("tags")), server.now(), status, server.text(body.get("change_note")),
     )
     if sop_id:
         current = server.one(connection, "SELECT id FROM sops WHERE id=? AND COALESCE(deleted_at, '')=''", (sop_id,))
@@ -82,15 +102,15 @@ def save_sop(connection, body, sop_id=None):
             raise ValueError("找不到这个方案")
         connection.execute(
             """UPDATE sops SET title=?, kind=?, version=?, objective=?, protocol=?, steps_json=?,
-               default_reagents_json=?, params_note=?, tags=?, updated_at=? WHERE id=?""",
+               default_reagents_json=?, params_note=?, tags=?, updated_at=?, status=?, change_note=? WHERE id=?""",
             (*fields, sop_id),
         )
     else:
         cursor = connection.execute(
             """INSERT INTO sops
-               (title, kind, version, objective, protocol, steps_json, default_reagents_json, params_note, tags, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?)""",
-            fields,
+               (title, kind, version, objective, protocol, steps_json, default_reagents_json, params_note, tags, updated_at, status, change_note, source_id)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (*fields, body.get("source_id")),
         )
         sop_id = cursor.lastrowid
     return _public(server.one(connection, "SELECT * FROM sops WHERE id=?", (sop_id,)))
@@ -103,6 +123,9 @@ def copy_sop(connection, sop_id):
         raise ValueError("找不到这个方案")
     version = str(current.get("version") or "1")
     new_version = str(int(version) + 1) if version.isdigit() else version + "-2"
+    root_id = current.get("source_id") or current["id"]
+    while server.one(connection, "SELECT id FROM sops WHERE (id=? OR source_id=?) AND version=?", (root_id, root_id, new_version)):
+        new_version = str(int(new_version) + 1) if new_version.isdigit() else new_version + "-2"
     return save_sop(connection, {
         "title": current.get("title"),
         "kind": current.get("kind"),
@@ -113,6 +136,9 @@ def copy_sop(connection, sop_id):
         "default_reagents": json.loads(current.get("default_reagents_json") or "[]"),
         "params_note": current.get("params_note"),
         "tags": current.get("tags"),
+        "source_id": root_id,
+        "status": "草稿",
+        "change_note": f"复制自 v{version}",
     })
 
 

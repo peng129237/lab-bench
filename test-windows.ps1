@@ -95,6 +95,11 @@ try {
     $fresh = Rest 'bootstrap' $null
     if (@($fresh.projects).Count -ne 0 -or !(Test-Path -LiteralPath (Join-Path $data 'lab.sqlite'))) { throw 'Fresh EXE did not start with a new empty notebook in fixed storage.' }
     'PASS: no startup prompt or test override; blank notebook created in the fixed user directory.'
+    foreach ($endpoint in @('boxes','sops','lots/unboxed')) {
+        $raw = Invoke-WebRequest -Uri "$script:url/api/$endpoint" -UseBasicParsing
+        if ($raw.Content.Trim() -cne '[]') { throw "Empty collection $endpoint must be returned as a JSON array." }
+    }
+    'PASS: freezer boxes, unplaced lots and SOP empty states retain JSON array types.'
     $versionCheck = Rest 'update-check' $null
     if ($versionCheck.version -notmatch '^v\d+\.\d+\.\d+$' -or !$versionCheck.enabled) { throw 'Missing packaged release checker.' }
     $toggle = Rest 'update-settings' @{ enabled = $false } 'Put'

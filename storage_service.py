@@ -129,7 +129,7 @@ def box_detail(connection, box_id):
     box["capacity"] = int(box.get("rows") or 9) * int(box.get("cols") or 9)
     lots = server.rows(
         connection,
-        """SELECT lots.id, lots.lot_code, lots.box_pos, lots.sample_id, lots.status,
+        """SELECT lots.id, lots.lot_code, lots.box_pos, lots.box_id, lots.project_id, lots.sample_id, lots.status,
                   lots.concentration, lots.location, lots.received_date, lots.remaining_ul, lots.unit,
                   samples.code AS sample_code, groups.code AS group_code, groups.name AS group_name,
                   material_types.name AS material_name, projects.title AS project_title
@@ -165,6 +165,24 @@ def create_box(connection, body):
     return box_detail(connection, cursor.lastrowid)
 
 
+def search_lots(connection, query):
+    import server
+    needle = server.text(query)
+    if not needle:
+        return []
+    like = f"%{needle}%"
+    return server.rows(connection, """
+        SELECT lots.id, lots.box_id, lots.lot_code, lots.location, samples.code AS sample_code
+        FROM lots JOIN projects ON projects.id=lots.project_id
+        LEFT JOIN samples ON samples.id=lots.sample_id LEFT JOIN groups ON groups.id=samples.group_id
+        LEFT JOIN material_types ON material_types.id=lots.material_type_id
+        WHERE lots.box_id IS NOT NULL AND COALESCE(projects.deleted_at,'')=''
+          AND (lots.lot_code LIKE ? OR lots.location LIKE ? OR samples.code LIKE ? OR projects.title LIKE ?
+               OR groups.name LIKE ? OR material_types.name LIKE ?)
+        ORDER BY lots.id DESC LIMIT 100
+    """, (like,)*6)
+
+
 def unboxed_lots(connection):
     import server
     return server.rows(
@@ -183,6 +201,23 @@ def unboxed_lots(connection):
     )
 
 
+def preview_placement(connection,box_id,count,start=""):
+    box=box_detail(connection,box_id)
+    requested=int(count)
+    if requested < 1 or requested > box["capacity"]:
+        raise ValueError("计划入库数量超过盒位容量")
+    all_positions=positions(box["rows"],box["cols"])
+    token=str(start or "").strip().upper()
+    if token and token not in all_positions:
+        raise ValueError("起始孔位不在这个盒子里")
+    after=all_positions[all_positions.index(token):] if token else all_positions
+    occupied={row["box_pos"] for row in box["lots"]}
+    free=[pos for pos in after if pos not in occupied]
+    if len(free)<requested:
+        raise ValueError(f"可用孔位 {len(free)}，需要 {requested}")
+    return {"name":box["name"],"positions":free[:requested]}
+
+
 def place_lots(connection, box_id, lot_ids, start="", at=""):
     import server
     box = server.one(connection, "SELECT * FROM storage_boxes WHERE id=?", (box_id,))
@@ -198,6 +233,17 @@ def place_lots(connection, box_id, lot_ids, start="", at=""):
         if lot_id and lot_id not in wanted:
             wanted.append(int(lot_id))
     exact = str(at or "").strip().upper()
+    def place(lot_id, pos):
+        previous = server.one(connection, "SELECT id,box_id,box_pos,location,status FROM lots WHERE id=?", (lot_id,))
+        if not previous:
+            raise ValueError("找不到要放入的批次")
+        if (previous["status"] or "在库") != "在库":
+            raise ValueError("只能为在库批次分配孔位")
+        location = location_text(box, pos)
+        connection.execute("UPDATE lots SET box_id=?,box_pos=?,location=? WHERE id=?", (box_id,pos,location,lot_id))
+        server.audit(connection, "lot", lot_id, "move", previous, {"box_id":box_id,"box_pos":pos,"location":location})
+        return {"lot_id":lot_id,"box_pos":pos}
+
     if exact:
         if len(wanted) != 1:
             raise ValueError("指定孔位时一次只能放一个批次")
@@ -205,14 +251,7 @@ def place_lots(connection, box_id, lot_ids, start="", at=""):
             raise ValueError("这个孔位不在冻存盒里")
         if exact in used:
             raise ValueError("这个孔位已经有样本")
-        lot = server.one(connection, "SELECT id FROM lots WHERE id=?", (wanted[0],))
-        if not lot:
-            raise ValueError("找不到要放入的批次")
-        connection.execute(
-            "UPDATE lots SET box_id=?, box_pos=?, location=? WHERE id=?",
-            (box_id, exact, location_text(box, exact), wanted[0]),
-        )
-        return {"placed": [{"lot_id": wanted[0], "box_pos": exact}]}
+        return {"placed": [place(wanted[0],exact)]}
     begin = 0
     token = str(start or "").strip().upper()
     if token:
@@ -222,26 +261,47 @@ def place_lots(connection, box_id, lot_ids, start="", at=""):
     free = [pos for pos in slots[begin:] if pos not in used]
     if len(free) < len(wanted):
         raise ValueError("冻存盒空位不够")
-    placed = []
-    for lot_id, pos in zip(wanted, free):
-        lot = server.one(connection, "SELECT id FROM lots WHERE id=?", (lot_id,))
-        if not lot:
-            raise ValueError("找不到要放入的批次")
-        connection.execute(
-            "UPDATE lots SET box_id=?, box_pos=?, location=? WHERE id=?",
-            (box_id, pos, location_text(box, pos), lot_id),
-        )
-        placed.append({"lot_id": lot_id, "box_pos": pos})
-    return {"placed": placed}
+    return {"placed": [place(lot_id,pos) for lot_id,pos in zip(wanted,free)]}
 
 
 def clear_lot(connection, lot_id):
     import server
-    lot = server.one(connection, "SELECT id FROM lots WHERE id=?", (lot_id,))
+    lot = server.one(connection, "SELECT id,box_id,box_pos,location FROM lots WHERE id=?", (lot_id,))
     if not lot:
         raise ValueError("找不到这条材料")
-    connection.execute("UPDATE lots SET box_id=NULL, box_pos='' WHERE id=?", (lot_id,))
+    if lot["box_id"]:
+        connection.execute("UPDATE lots SET box_id=NULL, box_pos='', location='' WHERE id=?", (lot_id,))
+        server.audit(connection, "lot", lot_id, "unbox", lot, {"box_id":None,"box_pos":"","location":""})
     return {"ok": True}
+
+
+def undo_move(connection, lot_id):
+    import server
+    import json
+    current=server.one(connection,"SELECT id,box_id,box_pos,location FROM lots WHERE id=?",(lot_id,))
+    if not current:
+        raise ValueError("找不到要撤销的批次")
+    event=server.one(connection, """
+        SELECT * FROM audit_log WHERE entity='lot' AND entity_id=?
+        AND action IN ('move','unbox','undo_move') ORDER BY id DESC LIMIT 1
+    """,(lot_id,))
+    if not event or event["action"]=="undo_move":
+        raise ValueError("没有可撤销的孔位变更")
+    values=json.loads(event["diff_json"])
+    before=values["before"]
+    after=values["after"]
+    if any(current[key] != after.get(key) for key in ("box_id","box_pos","location")):
+        raise ValueError("当前孔位已变化，请先核对实物")
+    if before.get("box_id"):
+        box=box_detail(connection,before["box_id"])
+        if before["box_pos"] not in positions(box["rows"],box["cols"]):
+            raise ValueError("原孔位不可用")
+        if any(row["box_pos"]==before["box_pos"] for row in box["lots"]):
+            raise ValueError("原孔位已占用")
+    connection.execute("UPDATE lots SET box_id=?,box_pos=?,location=? WHERE id=?",
+        (before.get("box_id"),before.get("box_pos") or "",before.get("location") or "",lot_id))
+    server.audit(connection,"lot",lot_id,"undo_move",current,before)
+    return {key:before.get(key) for key in ("box_id","box_pos","location")}
 
 
 def sample_template():
@@ -266,7 +326,7 @@ def _sample_rows(text):
     return rows
 
 
-def import_samples(connection, project_id, text, box_id=None, box_start=""):
+def import_samples(connection, project_id, text, box_id=None, box_start="", preview=False):
     import server
     project = server.one(connection, "SELECT id FROM projects WHERE id=?", (project_id,))
     if not project:
@@ -291,6 +351,9 @@ def import_samples(connection, project_id, text, box_id=None, box_start=""):
             parsed.append((row, group, material))
     if errors:
         raise ValueError("；".join(f"第 {item['line']} 行{'、'.join(item['errors'])}" for item in errors))
+    if preview:
+        placement=preview_placement(connection,int(box_id),len(parsed),box_start) if box_id and parsed else None
+        return {"count":len(parsed),"placement":placement}
     lot_ids = []
     for row, group, material in parsed:
         created = server.stock_in(connection, project_id, {
