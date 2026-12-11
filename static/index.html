@@ -10,6 +10,7 @@
       document.documentElement.dataset.theme = localStorage.getItem("lab-bench-theme") || "mist";
     } catch (error) {}
   </script>
+  <link rel="stylesheet" href="tokens.css">
   <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -17,21 +18,21 @@
     <aside>
       <div class="brand">
         <img class="mark" src="app.png" alt="">
-        <strong>实验登记本</strong>
+        <div class="brand-text">
+          <strong>实验登记本</strong>
+          <span class="version-pill">v2.0</span>
+        </div>
       </div>
-      <label class="theme-pick">外观
-        <select id="theme">
-          <option value="mist">雾蓝</option>
-          <option value="slate">灰蓝</option>
-          <option value="sea">石青</option>
-          <option value="paper">暖纸</option>
-          <option value="night">夜蓝</option>
-        </select>
-      </label>
+      <button type="button" id="cmdk-open" class="cmdk-launch">
+        <span>搜索…</span><kbd>Ctrl K</kbd>
+      </button>
       <nav id="side-nav"></nav>
-      <p class="aside-note">记录保存在这台电脑上。分类名称可以在「选项」里修改。</p>
+      <div class="theme-dots" id="theme-dots" role="group" aria-label="外观"></div>
     </aside>
-    <main id="main"></main>
+    <div class="workspace">
+      <header id="topbar" class="topbar" hidden></header>
+      <main id="main"></main>
+    </div>
   </div>
   <div id="project-dialog" class="modal" hidden>
     <button type="button" class="sheet-backdrop" data-act="close-project-dialog" aria-label="关闭"></button>
@@ -46,13 +47,27 @@
       </div>
     </form>
   </div>
+  <div id="picker" class="modal" hidden>
+    <button type="button" class="sheet-backdrop" data-act="close-picker" aria-label="关闭"></button>
+    <div class="card modal-card picker-card" id="picker-body"></div>
+  </div>
+  <div id="cmdk" class="modal" hidden>
+    <button type="button" class="sheet-backdrop" data-act="close-cmdk" aria-label="关闭"></button>
+    <div class="card modal-card cmdk-card">
+      <label class="cmdk-search">搜索<input id="cmdk-input" placeholder="试剂、样本、批次、冻存盒、方案或记录" autocomplete="off"></label>
+      <div id="cmdk-results"></div>
+    </div>
+  </div>
   <div id="sheet" class="sheet" hidden>
     <button type="button" class="sheet-backdrop" data-act="close-sheet" aria-label="关闭"></button>
     <div class="card sheet-card" id="sheet-body"></div>
   </div>
   <div id="toast" hidden></div>
   <div id="print-root"></div>
+  <script src="js/icons.js"></script>
   <script src="js/file_match.js"></script>
+  <script src="js/dashboard.js"></script>
+  <script src="js/cmdk.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

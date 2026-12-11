@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 
 import analysis_xlsx
 import calc
+import catalog_search
 import export_settings
 import options_store
 import pdf_export
@@ -2503,6 +2504,12 @@ def dispatch(method, path, body):
     parts = [part for part in path.split("/") if part]
     if parts == ["api", "health"] and method == "GET":
         return {"ok": True}
+    if parts == ["api", "dashboard"] and method == "GET":
+        with LOCK, connect() as connection:
+            return catalog_search.feed(connection)
+    if parts == ["api", "search"] and method == "POST":
+        with LOCK, connect() as connection:
+            return catalog_search.search(connection, (body or {}).get("q") if isinstance(body, dict) else "")
     if parts == ["api", "bootstrap"] and method == "GET":
         with LOCK, connect() as connection:
             return {

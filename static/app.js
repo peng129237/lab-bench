@@ -1,4 +1,4 @@
-const COLORS = ["#8fb4cc", "#9fbfb4", "#b7c4d6", "#d2c6a4", "#c5b4c4", "#a9c3d4", "#b7c7ae", "#d5cfc2"];
+const COLORS = ["#8EAEB8", "#A8BFA3", "#C4B48A", "#C2A8B4", "#9BB0C4", "#B7C4AE", "#D0C3B0", "#A9B7C6", "#C6B7A2", "#B5C6C0", "#C9B8C4", "#A3B5A8"];
 const COLUMNS = [
   ["name", "名称", true],
   ["category", "分类", true],
@@ -31,7 +31,7 @@ const KIT_USES = [
 ];
 
 const state = {
-  view: "ledger",
+  view: "dashboard",
   reagents: [],
   projects: [],
   project: null,
@@ -273,22 +273,32 @@ function visibleColumns() {
   const saved = columnState();
   return COLUMNS.filter(([id]) => saved[id]);
 }
+function navIcon(name) {
+  return window.LabIcons?.icon(name, 16) || "";
+}
 function syncNav() {
   const projectId = state.project?.project.id;
-  const onList = state.view !== "ledger" && !projectId;
+  const onProjects = Boolean(projectId) || state.view === "projects";
   $("#side-nav").innerHTML = `
-    <button type="button" data-nav="ledger" class="${state.view === "ledger" ? "active" : ""}">试剂台账${attentionCount() ? `<span class="nav-badge">${attentionCount()}</span>` : ""}</button>
-    <button type="button" data-nav="settings" class="${state.view === "settings" ? "active" : ""}">选项</button>
-    <a id="release-update-hint" href="${RELEASES_PAGE}" target="_blank" rel="noopener noreferrer" hidden></a>
+    <div class="nav-label">工作台</div>
+    <button type="button" data-nav="dashboard" class="${state.view === "dashboard" && !projectId ? "active" : ""}">${navIcon("home")}<span>工作台概览</span></button>
+    <div class="nav-label">实验室资产</div>
+    <button type="button" data-nav="ledger" class="${state.view === "ledger" ? "active" : ""}">${navIcon("flask")}<span>试剂台账</span>${attentionCount() ? `<span class="nav-badge">${attentionCount()}</span>` : ""}</button>
+    <button type="button" data-nav="boxes" class="${state.view === "boxes" ? "active" : ""}">${navIcon("box")}<span>冻存盒位置</span></button>
+    <button type="button" data-nav="sops" class="${state.view === "sops" ? "active" : ""}">${navIcon("book")}<span>SOP 方案库</span></button>
+    <div class="nav-label">实验项目</div>
     <div>
       <div class="nav-row">
-        <button type="button" data-nav="projects" class="${onList ? "active" : ""}">实验项目</button>
+        <button type="button" data-nav="projects" class="${onProjects ? "active" : ""}">${navIcon("folder")}<span>实验项目</span></button>
         <button type="button" class="nav-plus" data-act="open-project-dialog" title="新建项目">+</button>
       </div>
       <div class="nav-sub">
         ${state.projects.map((item) => `<button type="button" data-act="open-project" data-id="${item.id}" class="${projectId === item.id ? "active" : ""}">${esc(item.title)}</button>`).join("")}
       </div>
-    </div>`;
+    </div>
+    <div class="nav-label">系统</div>
+    <button type="button" data-nav="settings" class="${state.view === "settings" ? "active" : ""}">${navIcon("sliders")}<span>选项与数据</span></button>
+    <a id="release-update-hint" href="${RELEASES_PAGE}" target="_blank" rel="noopener noreferrer" hidden></a>`;
   refreshReleaseWidgets();
 }
 async function refreshStockViews() {
@@ -343,7 +353,7 @@ function renderLedger() {
         <label>保存条件<select id="filter-storage">${options([{ value: "", label: "全部" }, ...optLabels("storage_conditions", STORAGES).map((item) => ({ value: item, label: item }))], "")}</select></label>
         <label>状态<select id="filter-status">${options([{ value: "", label: "全部" }, ...statusChoices().map((item) => ({ value: item, label: item }))], "")}</select></label>
         <label class="search-label">搜索<input id="ledger-search" value="${esc(state.ledgerQuery)}" placeholder="名称、货号、批号、基因、CAS、位置" autocomplete="off"></label>
-        ${[["expiring", "30 天内过期"], ["expired", "已过期"], ["low", "低于最低库存"], ["opened", "开封超期"]].map(([id, label]) =>
+        ${[["attention", "需关注"], ["expiring", "30 天内过期"], ["expired", "已过期"], ["low", "低于最低库存"], ["opened", "开封超期"]].map(([id, label]) =>
           `<button type="button" class="btn-ghost small ${state.ledgerAlert === id ? "active" : ""}" data-act="ledger-alert" data-alert="${id}">${label} <span data-alert-count="${id}">0</span></button>`).join("")}
         <button type="button" class="btn right" data-act="new-reagent">新试剂</button>
       </div>
@@ -372,9 +382,11 @@ function updateNavBadge() {
   badge.textContent = String(count);
 }
 function refreshAlertCounts() {
-  const counts = { expiring: 0, expired: 0, low: 0, opened: 0 };
+  const counts = { attention: 0, expiring: 0, expired: 0, low: 0, opened: 0 };
   for (const item of visibleReagents()) {
-    for (const flag of reagentAlerts(item)) counts[flag] += 1;
+    const flags = reagentAlerts(item);
+    if (flags.length) counts.attention += 1;
+    for (const flag of flags) counts[flag] += 1;
   }
   for (const [key, count] of Object.entries(counts)) {
     const node = document.querySelector(`[data-alert-count="${key}"]`);
@@ -626,7 +638,7 @@ function renderLedgerRows() {
     && (!storage || item.storage === storage)
     && (!status || item.status === status)
     && reagentMatches(item, query)
-    && (!state.ledgerAlert || reagentAlerts(item).includes(state.ledgerAlert)));
+    && (!state.ledgerAlert || (state.ledgerAlert === "attention" ? reagentAlerts(item).length > 0 : reagentAlerts(item).includes(state.ledgerAlert))));
   if (state.ledgerSort) {
     const { key, dir } = state.ledgerSort;
     list.sort((a, b) => {
@@ -667,8 +679,7 @@ function renderProject() {
   main().innerHTML = `
     <div class="detail-head">
       <div>
-        <button type="button" class="btn-ghost small" data-act="back-projects">返回项目</button>
-        <h1 style="margin-top:8px">${esc(project.title)}</h1>
+        <h1>${esc(project.title)}</h1>
         <p class="help">${esc(project.project_type)} · ${esc(project.note || "")}</p>
       </div>
       <button type="button" class="btn-danger" data-act="delete-project">删除项目</button>
@@ -976,8 +987,7 @@ function renderRecord() {
   main().innerHTML = `
     <div class="detail-head">
       <div>
-        <button type="button" class="btn-ghost small" data-act="back-project">返回 ${esc(state.project.project.title)}</button>
-        <h1 style="margin-top:8px">${esc(record.title)}</h1>
+        <h1>${esc(record.title)}</h1>
         <p class="help">${esc(workflowLabel(record.kind))} · ${moduleNote}</p>
       </div>
       <button type="button" class="btn-danger" data-act="delete-record">删除记录</button>
@@ -1008,8 +1018,7 @@ function renderWorkflow() {
   main().innerHTML = `
     <div class="detail-head">
       <div>
-        <button type="button" class="btn-ghost small" data-act="back-project">返回 ${esc(state.project.project.title)}</button>
-        <h1 style="margin-top:8px">${esc(workflow.name)}</h1>
+        <h1>${esc(workflow.name)}</h1>
         <p class="help">提取、反转录和孔板按日期各记一次，材料编号前后衔接。</p>
       </div>
       <button type="button" class="btn-danger" data-act="delete-workflow">删除这个流程</button>
@@ -1297,7 +1306,7 @@ function refreshPickBoard() {
 }
 function pickerSheet(kind) {
   return `<div class="sheet-head"><div><h2>选择样本</h2><p class="help" id="pick-count">已选 ${state.pickIds?.size || 0} 个</p></div>
-    <button type="button" class="icon-close" data-act="close-sheet" aria-label="关闭">×</button></div>
+    <button type="button" class="icon-close" data-act="close-picker" aria-label="关闭">×</button></div>
     <label>搜索<input id="picker-search" placeholder="编号或材料名" autocomplete="off"></label>
     <div class="row"><button type="button" class="btn-ghost small" data-act="pick-visible" data-mode="all">全选当前</button><button type="button" class="btn-ghost small" data-act="pick-visible" data-mode="none">清空已选</button></div>
     <div class="pick-board" id="pick-board">${pickerBoardHtml(kind, "")}</div>
@@ -1748,20 +1757,21 @@ function syncDraft() {
 function renderGrid() {
   const draft = state.qpcrDraft;
   const map = new Map(draft.wells.map((well) => [`${well.row}:${well.col}`, well]));
-  let html = `<div class="plate-tray"><div class="plate"><span></span>${Array.from({ length: 12 }, (_, index) => `<span class="colno">${index + 1}</span>`).join("")}`;
+  let html = `<div class="plate-tray"><div class="plate" id="plate-map"><span></span>${Array.from({ length: 12 }, (_, index) => `<span class="colno" data-axis="col" data-col="${index + 1}">${index + 1}</span>`).join("")}`;
   for (const row of "ABCDEFGH") {
-    html += `<span class="rowno">${row}</span>`;
+    html += `<span class="rowno" data-axis="row" data-row="${row}">${row}</span>`;
     for (let col = 1; col <= 12; col += 1) {
       const key = `${row}:${col}`;
       const well = map.get(key);
       const selected = draft.selected === key ? " selected" : "";
-      if (!well) html += `<button type="button" class="well${selected}" data-act="well" data-key="${key}" aria-label="${row}${col}"></button>`;
-      else html += `<button type="button" class="well filled${selected}" style="--liquid:${colorFor(well.sample_id || well.label)}" data-act="well" data-key="${key}" title="${wellCode(row, col)} ${esc(well.label)} ${esc(well.dilution || "")} ${esc(well.gene)}">
+      const mark = ` data-row="${row}" data-col="${col}"`;
+      if (!well) html += `<button type="button" class="well${selected}" data-act="well" data-key="${key}"${mark} aria-label="${row}${col}"></button>`;
+      else html += `<button type="button" class="well filled${selected}" style="--liquid:${colorFor(well.sample_id || well.label)}" data-act="well" data-key="${key}"${mark} aria-label="${wellCode(row, col)}">
         <span>${esc(well.label || (well.role === "irc" ? "IRC" : ""))}${well.dilution ? ` ${esc(well.dilution)}` : ""}</span><span>${esc(well.gene)}</span></button>`;
     }
   }
   const legend = [...new Map(draft.wells.map((well) => [`${well.label}|${well.dilution || ""}`, well])).values()];
-  html += `</div></div><div class="legend">${legend.map((well) => `<span><i style="background:${colorFor(well.sample_id || well.label)}"></i>${esc(well.label)}${well.dilution ? ` ${esc(well.dilution)}` : ""}</span>`).join("")}</div>`;
+  html += `</div></div><div id="well-tip" class="well-tip" hidden></div><div class="legend">${legend.map((well) => `<span><i style="background:${colorFor(well.sample_id || well.label)}"></i>${esc(well.label)}${well.dilution ? ` ${esc(well.dilution)}` : ""}</span>`).join("")}</div>`;
   $("#plate-grid").innerHTML = html;
   $("#plate-warning").textContent = draft.warning || `${draft.wells.length} 个孔`;
   const current = draft.wells.find((well) => `${well.row}:${well.col}` === draft.selected);
@@ -2082,13 +2092,79 @@ function openSheet(html) {
 function closeSheet() {
   conceal($("#sheet"));
 }
+function openPicker(kind) {
+  $("#picker-body").innerHTML = pickerSheet(kind);
+  reveal($("#picker"));
+}
+function closePicker() {
+  conceal($("#picker"));
+}
+const THEMES = [
+  ["mist", "雾蓝", "#2E6689"],
+  ["slate", "灰蓝", "#5E7386"],
+  ["sea", "石青", "#2F6F66"],
+  ["paper", "暖纸", "#8A6A45"],
+  ["night", "夜蓝", "#6CA9CF"],
+];
+function renderThemeDots() {
+  const host = $("#theme-dots");
+  if (!host) return;
+  const current = document.documentElement.dataset.theme || "mist";
+  host.innerHTML = THEMES.map(([id, label, color]) => `<button type="button" class="theme-dot${current === id ? " on" : ""}" data-theme-id="${id}" title="${label}" aria-label="${label}" style="--dot:${color}"></button>`).join("");
+}
+function renderTopbar() {
+  const bar = $("#topbar");
+  if (!bar) return;
+  const project = state.project?.project;
+  if (!project && state.view === "dashboard") {
+    bar.hidden = true;
+    bar.innerHTML = "";
+    return;
+  }
+  const parts = [];
+  let extra = "";
+  if (project) {
+    parts.push(["实验项目", "back-projects"]);
+    parts.push([project.title, state.workflowId || state.recordId ? "back-project" : ""]);
+    if (state.workflowId) parts.push([currentWorkflow()?.name || "实验", ""]);
+    else if (state.recordId) parts.push(["实验记录", ""]);
+  } else if (state.view === "ledger") {
+    parts.push(["实验室资产", ""]);
+    parts.push(["试剂台账", ""]);
+    extra = `<button type="button" class="btn small" data-act="new-reagent">登记试剂</button>`;
+  } else if (state.view === "settings") {
+    parts.push(["系统", ""]);
+    parts.push(["选项与数据", ""]);
+  } else if (state.view === "projects") {
+    parts.push(["实验项目", ""]);
+    extra = `<button type="button" class="btn small" data-act="open-project-dialog">新建项目</button>`;
+  } else if (state.view === "boxes") {
+    parts.push(["实验室资产", ""]);
+    parts.push(["冻存盒位置", ""]);
+  } else if (state.view === "sops") {
+    parts.push(["实验室资产", ""]);
+    parts.push(["SOP 方案库", ""]);
+  }
+  const sep = window.LabIcons?.icon("chevron-right", 14) || "›";
+  bar.hidden = false;
+  bar.innerHTML = `<nav class="crumbs">${parts.map((part, index) => `${index ? `<span class="crumb-sep">${sep}</span>` : ""}${part[1] ? `<button type="button" class="crumb" data-act="${part[1]}">${esc(part[0])}</button>` : `<span class="crumb current">${esc(part[0])}</span>`}`).join("")}</nav><div class="topbar-actions">${extra}</div>`;
+}
 function show() {
   syncNav();
+  renderThemeDots();
+  renderTopbar();
   if (state.workflowId && state.project) renderWorkflow();
   else if (state.recordId && state.project) renderRecord();
   else if (state.project) renderProject();
   else if (state.view === "settings") renderSettings();
   else if (state.view === "projects") renderProjects();
+  else if (state.view === "boxes") {
+    if (window.LabBoxes?.render) window.LabBoxes.render();
+    else main().innerHTML = `<div class="page-head"><div><h1>冻存盒位置</h1><p class="lede">按冰箱查看冻存盒。点开后可以在网格里占位、移位。</p></div></div>`;
+  } else if (state.view === "sops") {
+    if (window.LabSops?.render) window.LabSops.render();
+    else main().innerHTML = `<div class="page-head"><div><h1>SOP 方案库</h1><p class="lede">把常用方案存成模板，做记录时一键套用。</p></div></div>`;
+  } else if (state.view === "dashboard" && window.LabDashboard?.render) window.LabDashboard.render();
   else renderLedger();
   const view = main();
   view.classList.remove("view-in");
@@ -2183,6 +2259,27 @@ const actions = {
     window.setTimeout(() => $("#project-title").focus(), 40);
   },
   "close-sheet"() { closeSheet(); },
+  "close-picker"() { closePicker(); },
+  "close-cmdk"() { window.LabCmdk?.close(); },
+  async "cmdk-go"(node) { await window.LabCmdk?.go(node); },
+  "dash-alerts"() {
+    state.view = "ledger";
+    state.project = null;
+    state.workflowId = null;
+    state.recordId = null;
+    state.ledgerAlert = "attention";
+    show();
+  },
+  async "dash-batch"() {
+    if (!state.projects.length) throw new Error("先新建一个实验项目");
+    await window.LabBridge.openProject(state.projects[0].id, "samples");
+  },
+  async "dash-open"(node) {
+    const projectId = Number(node.dataset.project);
+    const id = Number(node.dataset.id);
+    if (node.dataset.kind === "record") await window.LabBridge.openRecord(projectId, id);
+    else await window.LabBridge.openWorkflow(projectId, id);
+  },
   "open-sample"(node) {
     state.lotForm = null;
     state.activeSampleId = Number(node.dataset.id);
@@ -2624,7 +2721,7 @@ const actions = {
     }
     state.pickKind = kind;
     state.pickIds = new Set(selectedItems(kind).map((item) => item.lot_id));
-    openSheet(pickerSheet(kind));
+    openPicker(kind);
   },
   "pick-visible"(node) {
     const enable = node.dataset.mode === "all";
@@ -2673,7 +2770,7 @@ const actions = {
     if (kind === "qpcr") state.qpcrDraft.lines = next;
     else if (kind === "record") state.recordDraft.inputs = next;
     else state.added[kind] = next;
-    closeSheet();
+    closePicker();
     refreshPicked(kind);
   },
   "add-dilution"() {
@@ -3075,6 +3172,13 @@ const actions = {
 };
 
 document.body.addEventListener("click", async (event) => {
+  const dot = event.target.closest("[data-theme-id]");
+  if (dot) {
+    document.documentElement.dataset.theme = dot.dataset.themeId;
+    localStorage.setItem("lab-bench-theme", dot.dataset.themeId);
+    renderThemeDots();
+    return;
+  }
   const nav = event.target.closest("[data-nav]");
   if (nav) {
     state.view = nav.dataset.nav;
@@ -3204,18 +3308,93 @@ document.body.addEventListener("compositionend", (event) => {
 });
 document.body.addEventListener("submit", (event) => event.preventDefault());
 document.body.addEventListener("keydown", (event) => {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+    event.preventDefault();
+    window.LabCmdk?.toggle();
+    return;
+  }
   if (event.key !== "Escape") return;
-  if (!$("#sheet").hidden) closeSheet();
+  if (window.LabCmdk?.isOpen()) window.LabCmdk.close();
+  else if ($("#picker") && !$("#picker").hidden) closePicker();
+  else if (!$("#sheet").hidden) closeSheet();
   else if (!$("#project-dialog").hidden) conceal($("#project-dialog"));
 });
-$("#theme").value = document.documentElement.dataset.theme || "mist";
-$("#theme").addEventListener("change", () => {
-  document.documentElement.dataset.theme = $("#theme").value;
-  localStorage.setItem("lab-bench-theme", $("#theme").value);
+document.body.addEventListener("mouseover", (event) => {
+  const tip = $("#well-tip");
+  const plate = $("#plate-map");
+  if (!tip || !plate) return;
+  plate.querySelectorAll(".axis-on, .lane-hot").forEach((node) => node.classList.remove("axis-on", "lane-hot"));
+  const well = event.target.closest(".well");
+  if (!well || !plate.contains(well)) {
+    tip.hidden = true;
+    return;
+  }
+  const row = well.dataset.row;
+  const col = well.dataset.col;
+  plate.querySelectorAll(`[data-row="${row}"], [data-col="${col}"]`).forEach((node) => {
+    if (node.classList.contains("rowno") || node.classList.contains("colno")) node.classList.add("axis-on");
+    else if (node.classList.contains("well") && node !== well) node.classList.add("lane-hot");
+  });
+  const data = state.qpcrDraft?.wells?.find((item) => `${item.row}:${item.col}` === `${row}:${col}`);
+  const role = data?.role === "irc" ? "IRC" : (data ? "样本" : "空孔");
+  tip.hidden = false;
+  tip.textContent = data
+    ? `${wellCode(row, Number(col))} · ${data.label || "未填编号"} · ${data.gene || "未填靶标"} · ${data.dilution || "未填稀释"} · ${role}`
+    : `${wellCode(row, Number(col))} · 空孔`;
+});
+document.body.addEventListener("mousemove", (event) => {
+  const tip = $("#well-tip");
+  if (!tip || tip.hidden) return;
+  tip.style.left = `${Math.min(event.clientX + 14, window.innerWidth - 260)}px`;
+  tip.style.top = `${event.clientY + 16}px`;
 });
 window.addEventListener("pywebviewready", () => {
   document.querySelectorAll("[data-desktop-pick]").forEach((node) => { node.hidden = false; });
 });
+window.LabBridge = {
+  get state() { return state; },
+  esc, api, toast, today, show, main,
+  reagentAlerts, visibleReagents, reagentMatches, attentionCount,
+  openView(view) {
+    state.view = view;
+    state.project = null;
+    state.workflowId = null;
+    state.recordId = null;
+    show();
+  },
+  async openProject(id, section) {
+    state.project = await api("GET", `/api/projects/${id}`);
+    state.workflowId = null;
+    state.recordId = null;
+    state.section = section || "groups";
+    state.view = "projects";
+    show();
+  },
+  async openWorkflow(projectId, workflowId) {
+    await this.openProject(projectId, "studies");
+    state.workflowId = Number(workflowId);
+    const workflow = currentWorkflow();
+    state.step = workflow?.kind === "qpcr" ? "rna" : (workflow?.runs?.[0]?.step || "rna");
+    show();
+  },
+  async openRecord(projectId, recordId) {
+    await this.openProject(projectId, "studies");
+    state.recordId = Number(recordId);
+    state.workflowId = null;
+    show();
+  },
+  openReagent(id) {
+    state.view = "ledger";
+    state.project = null;
+    state.workflowId = null;
+    state.recordId = null;
+    state.reagentId = Number(id);
+    show();
+    openSheet(reagentFormHtml());
+    fillReagent(state.reagents.find((item) => item.id === state.reagentId));
+    loadReagentUsage(state.reagentId);
+  },
+};
 refreshLists().then(() => {
   show();
   if (state.releaseUpdate?.enabled) void checkRelease(false).catch(() => {});

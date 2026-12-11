@@ -90,7 +90,10 @@ def _draw_chart(chart):
             top = max(middle + (sd or 0.0), *values)
             plot_group[code] = (n, sd, top)
             color = group["color"]
-            ax.bar(x, middle, width=bar_w * 0.89, color=color, zorder=2, linewidth=0)
+            ax.bar(
+                x, middle, width=bar_w * 0.89, color=color, alpha=0.88,
+                edgecolor=_dot_color(color), linewidth=0.6, zorder=2,
+            )
             if sd is not None and sd > 0:
                 ax.errorbar(
                     x, middle, yerr=sd, fmt="none", ecolor="black", elinewidth=0.9,
@@ -160,6 +163,8 @@ def _draw_chart(chart):
     ax.set_xlabel("基因", fontfamily=font)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
+    ax.yaxis.grid(True, linestyle="-", linewidth=0.6, color="#E6E8EC", zorder=0)
+    ax.set_axisbelow(True)
     ax.tick_params(axis="y", direction="out", length=3.5, width=0.8)
     ax.tick_params(axis="x", direction="out", length=0, pad=20)
     handles = [
@@ -185,5 +190,5 @@ def _draw_chart(chart):
 def render_png(chart):
     fig = _draw_chart(chart)
     with io.BytesIO() as buffer:
-        fig.savefig(buffer, format="png", bbox_inches="tight", facecolor="white")
+        fig.savefig(buffer, format="png", dpi=300, bbox_inches="tight", facecolor="white")
         return buffer.getvalue()

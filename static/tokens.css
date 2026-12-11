@@ -1,0 +1,109 @@
+/* Precision Lab Bench：五套主题的三层表面、语义色和排版。 */
+:root {
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", "SFMono-Regular", monospace;
+  --r-sm: 6px;
+  --r-md: 10px;
+  --r-lg: 14px;
+  --ease-drawer: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:root, [data-theme="mist"] {
+  --bg-canvas: #EEF3F7; --bg-surface: #FFFFFF; --bg-elevated: #F7FAFC;
+  --nav-bg: #162635; --nav-surface: #223648; --nav-ink: #F0F5F9; --nav-muted: #9CB1C2;
+  --ink: #13222F; --ink-2: #384C5E; --muted: #64798C;
+  --line: rgba(20, 42, 62, 0.10); --line-strong: rgba(20, 42, 62, 0.18);
+  --accent: #2E6689; --accent-hover: #214F6C; --accent-soft: rgba(46, 102, 137, 0.12);
+  --on-accent: #F7FBFE;
+  --ok-fg: #1F6E50; --ok-bg: rgba(31, 110, 80, 0.11); --ok-bd: rgba(31, 110, 80, 0.26);
+  --warn-fg: #8A5A12; --warn-bg: rgba(138, 90, 18, 0.12); --warn-bd: rgba(138, 90, 18, 0.28);
+  --danger-fg: #8E3B36; --danger-bg: rgba(142, 59, 54, 0.10); --danger-bd: rgba(142, 59, 54, 0.28);
+  --info-fg: #1F5F86; --info-bg: rgba(31, 95, 134, 0.10); --info-bd: rgba(31, 95, 134, 0.26);
+  --shadow-sm: 0 1px 2px rgba(20, 42, 62, 0.06);
+  --shadow-md: 0 10px 28px rgba(20, 42, 62, 0.08);
+  --shadow-drawer: -18px 0 42px rgba(16, 28, 38, 0.18);
+  --tray: #243848; --well: #d5e4ee;
+  --paper: var(--bg-canvas); --card: var(--bg-surface); --nav: var(--nav-bg); --nav-text: var(--nav-ink);
+  --soft: var(--bg-elevated); --ok: var(--ok-fg); --warn: var(--warn-fg); --danger: var(--danger-fg);
+  --shadow: var(--shadow-md); --accent-ink: var(--accent-hover);
+}
+
+[data-theme="slate"] {
+  --bg-canvas: #E7ECF1; --bg-surface: #FFFFFF; --bg-elevated: #F5F7F9;
+  --nav-bg: #1C2630; --nav-surface: #2A3642; --nav-ink: #EEF2F5; --nav-muted: #9AABBA;
+  --ink: #1A242E; --ink-2: #3A4A58; --muted: #5E7080;
+  --line: rgba(24, 36, 48, 0.10); --line-strong: rgba(24, 36, 48, 0.18);
+  --accent: #3E627C; --accent-hover: #2C4C62; --accent-soft: rgba(62, 98, 124, 0.12);
+  --on-accent: #F4F8FB;
+  --ok-fg: #1E6A4C; --ok-bg: rgba(30, 106, 76, 0.11); --ok-bd: rgba(30, 106, 76, 0.26);
+  --warn-fg: #8A5A16; --warn-bg: rgba(138, 90, 22, 0.12); --warn-bd: rgba(138, 90, 22, 0.28);
+  --danger-fg: #8A403C; --danger-bg: rgba(138, 64, 60, 0.10); --danger-bd: rgba(138, 64, 60, 0.26);
+  --info-fg: #2A5874; --info-bg: rgba(42, 88, 116, 0.10); --info-bd: rgba(42, 88, 116, 0.24);
+  --shadow-sm: 0 1px 2px rgba(24, 36, 48, 0.06);
+  --shadow-md: 0 10px 28px rgba(24, 36, 48, 0.08);
+  --shadow-drawer: -18px 0 42px rgba(20, 28, 36, 0.18);
+  --tray: #2C3A48; --well: #dbe3ea;
+  --paper: var(--bg-canvas); --card: var(--bg-surface); --nav: var(--nav-bg); --nav-text: var(--nav-ink);
+  --soft: var(--bg-elevated); --ok: var(--ok-fg); --warn: var(--warn-fg); --danger: var(--danger-fg);
+  --shadow: var(--shadow-md); --accent-ink: var(--accent-hover);
+}
+
+[data-theme="sea"] {
+  --bg-canvas: #E5F1ED; --bg-surface: #FFFFFF; --bg-elevated: #F3FAF7;
+  --nav-bg: #14332F; --nav-surface: #1E4540; --nav-ink: #E7F6F2; --nav-muted: #8FB3AB;
+  --ink: #102824; --ink-2: #2E4A45; --muted: #5A736E;
+  --line: rgba(16, 48, 44, 0.10); --line-strong: rgba(16, 48, 44, 0.18);
+  --accent: #2F6F66; --accent-hover: #1E524B; --accent-soft: rgba(47, 111, 102, 0.12);
+  --on-accent: #F3FBFA;
+  --ok-fg: #1C6B48; --ok-bg: rgba(28, 107, 72, 0.11); --ok-bd: rgba(28, 107, 72, 0.26);
+  --warn-fg: #8A6230; --warn-bg: rgba(138, 98, 48, 0.12); --warn-bd: rgba(138, 98, 48, 0.28);
+  --danger-fg: #8A4540; --danger-bg: rgba(138, 69, 64, 0.10); --danger-bd: rgba(138, 69, 64, 0.26);
+  --info-fg: #1F5F66; --info-bg: rgba(31, 95, 102, 0.10); --info-bd: rgba(31, 95, 102, 0.24);
+  --shadow-sm: 0 1px 2px rgba(16, 48, 44, 0.06);
+  --shadow-md: 0 10px 28px rgba(16, 48, 44, 0.08);
+  --shadow-drawer: -18px 0 42px rgba(16, 40, 36, 0.18);
+  --tray: #23423E; --well: #d4e7e2;
+  --paper: var(--bg-canvas); --card: var(--bg-surface); --nav: var(--nav-bg); --nav-text: var(--nav-ink);
+  --soft: var(--bg-elevated); --ok: var(--ok-fg); --warn: var(--warn-fg); --danger: var(--danger-fg);
+  --shadow: var(--shadow-md); --accent-ink: var(--accent-hover);
+}
+
+[data-theme="paper"] {
+  --bg-canvas: #F3EBDF; --bg-surface: #FFFCF7; --bg-elevated: #F8F1E6;
+  --nav-bg: #2A241C; --nav-surface: #3A3228; --nav-ink: #F8F1E6; --nav-muted: #C4B5A0;
+  --ink: #241C14; --ink-2: #4A3E32; --muted: #6E6256;
+  --line: rgba(48, 36, 20, 0.10); --line-strong: rgba(48, 36, 20, 0.18);
+  --accent: #7A5E42; --accent-hover: #5C4530; --accent-soft: rgba(122, 94, 66, 0.12);
+  --on-accent: #FFF9F2;
+  --ok-fg: #2F6844; --ok-bg: rgba(47, 104, 68, 0.11); --ok-bd: rgba(47, 104, 68, 0.26);
+  --warn-fg: #8A5A18; --warn-bg: rgba(138, 90, 24, 0.12); --warn-bd: rgba(138, 90, 24, 0.28);
+  --danger-fg: #8D4038; --danger-bg: rgba(141, 64, 56, 0.10); --danger-bd: rgba(141, 64, 56, 0.26);
+  --info-fg: #5C4A32; --info-bg: rgba(92, 74, 50, 0.10); --info-bd: rgba(92, 74, 50, 0.22);
+  --shadow-sm: 0 1px 2px rgba(48, 36, 20, 0.06);
+  --shadow-md: 0 10px 28px rgba(48, 36, 20, 0.08);
+  --shadow-drawer: -18px 0 42px rgba(42, 32, 18, 0.16);
+  --tray: #3A342C; --well: #eadfcb;
+  --paper: var(--bg-canvas); --card: var(--bg-surface); --nav: var(--nav-bg); --nav-text: var(--nav-ink);
+  --soft: var(--bg-elevated); --ok: var(--ok-fg); --warn: var(--warn-fg); --danger: var(--danger-fg);
+  --shadow: var(--shadow-md); --accent-ink: var(--accent-hover);
+}
+
+[data-theme="night"] {
+  --bg-canvas: #0E151D; --bg-surface: #16202B; --bg-elevated: #1E2B39;
+  --nav-bg: #090F15; --nav-surface: #141F2A; --nav-ink: #E6EEF5; --nav-muted: #7E95A8;
+  --ink: #EAF1F7; --ink-2: #B8C7D4; --muted: #7F94A7;
+  --line: rgba(210, 228, 245, 0.10); --line-strong: rgba(210, 228, 245, 0.20);
+  --accent: #6CA9CF; --accent-hover: #88BCDC; --accent-soft: rgba(108, 169, 207, 0.16);
+  --on-accent: #0E151D;
+  --ok-fg: #6ED1A8; --ok-bg: rgba(110, 209, 168, 0.14); --ok-bd: rgba(110, 209, 168, 0.30);
+  --warn-fg: #E2C08A; --warn-bg: rgba(226, 192, 138, 0.14); --warn-bd: rgba(226, 192, 138, 0.32);
+  --danger-fg: #F0A8A2; --danger-bg: rgba(240, 168, 162, 0.14); --danger-bd: rgba(240, 168, 162, 0.32);
+  --info-fg: #8EC4E6; --info-bg: rgba(142, 196, 230, 0.14); --info-bd: rgba(142, 196, 230, 0.30);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 12px 30px rgba(0, 0, 0, 0.32);
+  --shadow-drawer: -18px 0 48px rgba(0, 0, 0, 0.48);
+  --tray: #0E1720; --well: #2a3d4e;
+  --paper: var(--bg-canvas); --card: var(--bg-surface); --nav: var(--nav-bg); --nav-text: var(--nav-ink);
+  --soft: var(--bg-elevated); --ok: var(--ok-fg); --warn: var(--warn-fg); --danger: var(--danger-fg);
+  --shadow: var(--shadow-md); --accent-ink: var(--accent-hover);
+}
