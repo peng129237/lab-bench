@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import assay_service
 import calc_assays
 import options_store
 import server
@@ -120,16 +121,53 @@ class AssayRecordTests(unittest.TestCase):
             detail = server.dispatch("GET", f"/api/projects/{project['id']}", {})
             protein = next(item for item in detail["lots"] if item["id"] == extracted["created"][0]["lot_id"])
             self.assertAlmostEqual(protein["concentration"], 2.5)
+            kit = server.dispatch("POST", "/api/reagents", {
+                "category": "试剂盒", "name": "BCA 试剂", "storage": "4℃", "uses": ["bca"],
+                "stock_qty": 5, "stock_unit": "mL",
+            })
             saved = server.dispatch("POST", f"/api/workflows/{study['id']}/assay", {
                 "step": "bca_quant", "title": "定量", "run_date": "2026-12-01", "calc": {"fit": {"r2": 0.99}},
+                "reagents": [{"reagent_id": kit["id"], "amount": 1, "unit": "mL"}],
             })
             self.assertTrue(saved["id"])
+            listed = server.dispatch("GET", "/api/bootstrap", {})
+            found = next(item for item in listed["reagents"] if item["id"] == kit["id"])
+            self.assertAlmostEqual(found["stock_qty"], 4)
         finally:
             for override in reversed(overrides):
                 override.stop()
             for connection in connections:
                 connection.close()
             temp.cleanup()
+
+
+class TableParseTests(unittest.TestCase):
+    def test_matrix_two_columns_and_series(self):
+        matrix = assay_service.parse_signal_table(assay_service.grid_from_csv(
+            "A,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8\n"
+        ))
+        self.assertEqual(matrix["format"], "matrix")
+        self.assertEqual(matrix["signals"][0], {"well": "A1", "signal": 0.1})
+        self.assertEqual(matrix["signals"][7]["well"], "A8")
+        wells = assay_service.parse_signal_table(assay_service.grid_from_csv("孔,信号\nA01,0.5\nB2,0.6\n"))
+        self.assertEqual(wells["format"], "wells")
+        self.assertEqual([item["well"] for item in wells["signals"]], ["A1", "B2"])
+        standards = assay_service.parse_signal_table(assay_service.grid_from_csv("浓度,信号\n0,0.1\n10,0.8\n"))
+        self.assertEqual(standards["format"], "standards")
+        self.assertEqual(standards["standards"][1]["concentration"], 10)
+        series = assay_service.parse_signal_table(assay_service.grid_from_csv("个体,分组,时间,数值\nM1,C,0,5\nM1,C,30,9\n"))
+        self.assertEqual(series["format"], "series")
+        self.assertEqual(series["rows"][0]["group"], "C")
+        self.assertEqual(series["rows"][1]["value"], 9)
+        samples = assay_service.parse_signal_table(assay_service.grid_from_csv("批次,OD,稀释\nC1pr,0.4,2\n"))
+        self.assertEqual(samples["format"], "samples")
+        self.assertEqual(samples["samples"][0]["sample"], "C1pr")
+        self.assertEqual(samples["samples"][0]["dilution"], 2)
+
+    def test_headerless_well_pairs(self):
+        parsed = assay_service.parse_signal_table([["A1", "0.2"], ["A2", "0.3"]])
+        self.assertEqual(parsed["format"], "wells")
+        self.assertEqual(parsed["signals"][1], {"well": "A2", "signal": 0.3})
 
 
 if __name__ == "__main__":

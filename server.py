@@ -2921,6 +2921,8 @@ def dispatch(method, path, body):
     if len(parts) == 4 and parts[:2] == ["api", "runs"] and parts[3] == "export-analysis" and method == "POST":
         with LOCK, connect() as connection:
             return export_analysis_files(connection, int(parts[2]))
+    if parts == ["api", "assays", "parse-table"] and method == "POST":
+        return assay_service.parse_signal_table(assay_service.grid_from_body(body or {}))
     if parts == ["api", "assays", "elisa"] and method == "POST":
         return assay_service.compute_elisa(body or {})
     if parts == ["api", "assays", "bca"] and method == "POST":

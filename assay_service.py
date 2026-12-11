@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import json
+import math
+import re
 
 import calc_assays
 import plot_assays
@@ -107,6 +109,158 @@ def write_concentrations(connection, items):
     return {"updated": updated}
 
 
+def grid_from_csv(text):
+    import csv
+    import io
+    sample = str(text or "").lstrip("\ufeff")
+    if not sample.strip():
+        return []
+    try:
+        dialect = csv.Sniffer().sniff(sample[:2000], delimiters=",\t;")
+    except csv.Error:
+        dialect = csv.excel
+    return [[str(cell or "").strip() for cell in row] for row in csv.reader(io.StringIO(sample), dialect)]
+
+
+def grid_from_body(body):
+    import base64 as _b64
+    import calc
+    if body.get("xlsx_base64"):
+        tables = calc._xlsx_rows(_b64.b64decode(body["xlsx_base64"]), max_row=80, max_col=20)
+        if not tables or tables[0].get("error"):
+            raise ValueError("这个 Excel 读不出来")
+        return [[str(cell or "").strip() for cell in row] for row in (tables[0].get("rows") or [])]
+    return grid_from_csv(body.get("csv") or "")
+
+
+def _number(value):
+    try:
+        number = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _well_name(value):
+    token = str(value or "").strip().upper()
+    matched = re.fullmatch(r"([A-H])0*(\d{1,2})", token)
+    if not matched:
+        return ""
+    column = int(matched.group(2))
+    if not 1 <= column <= 12:
+        return ""
+    return f"{matched.group(1)}{column}"
+
+
+def parse_signal_table(grid):
+    rows = [[str(cell or "").strip() for cell in row] for row in grid or []]
+    rows = [row for row in rows if any(row)]
+    if not rows:
+        raise ValueError("文件里没有数据")
+    header = [cell.lower().replace(" ", "") for cell in rows[0]]
+
+    def column(*names):
+        for name in names:
+            if name in header:
+                return header.index(name)
+        return None
+
+    signal_at = column("od", "signal", "信号", "吸光度", "od562", "读数", "value", "数值")
+    well_at = column("well", "孔", "孔号", "wellid")
+    conc_at = column("浓度", "conc", "concentration", "std")
+    subject_at = column("个体", "样本", "subject", "sample", "动物", "名称")
+    group_at = column("分组", "group")
+    time_at = column("时间", "time", "min", "分钟")
+    if well_at is not None and signal_at is not None:
+        signals = []
+        for row in rows[1:]:
+            if max(well_at, signal_at) >= len(row):
+                continue
+            well = _well_name(row[well_at])
+            signal = _number(row[signal_at])
+            if well and signal is not None:
+                signals.append({"well": well, "signal": signal})
+        if not signals:
+            raise ValueError("没有读到孔号和信号")
+        return {"format": "wells", "signals": signals}
+    if conc_at is not None and signal_at is not None:
+        standards = []
+        for row in rows[1:]:
+            if max(conc_at, signal_at) >= len(row):
+                continue
+            concentration = _number(row[conc_at])
+            signal = _number(row[signal_at])
+            if concentration is not None and signal is not None:
+                standards.append({"concentration": concentration, "signal": signal})
+        if standards:
+            return {"format": "standards", "standards": standards}
+    if subject_at is not None and time_at is not None and signal_at is not None:
+        series = []
+        for row in rows[1:]:
+            if max(subject_at, time_at, signal_at) >= len(row):
+                continue
+            moment = _number(row[time_at])
+            value = _number(row[signal_at])
+            if moment is None or value is None or not row[subject_at]:
+                continue
+            series.append({
+                "subject": row[subject_at],
+                "group": row[group_at] if group_at is not None and group_at < len(row) else "",
+                "time": moment,
+                "value": value,
+            })
+        if series:
+            return {"format": "series", "rows": series}
+    sample_at = column("批次", "批号", "lot", "lotcode", "名称")
+    if sample_at is None and time_at is None:
+        sample_at = subject_at
+    dilution_at = column("稀释", "dilution")
+    if sample_at is not None and signal_at is not None and time_at is None:
+        samples = []
+        for row in rows[1:]:
+            if max(sample_at, signal_at) >= len(row) or not row[sample_at]:
+                continue
+            signal = _number(row[signal_at])
+            if signal is None:
+                continue
+            dilution = 1
+            if dilution_at is not None and dilution_at < len(row):
+                parsed = _number(row[dilution_at])
+                if parsed:
+                    dilution = parsed
+            group = row[group_at] if group_at is not None and group_at < len(row) else ""
+            samples.append({
+                "sample": row[sample_at], "group": group, "signal": signal, "dilution": dilution,
+            })
+        if samples:
+            return {"format": "samples", "samples": samples}
+    matrix = []
+    for row in rows:
+        letter = str(row[0] if row else "").strip().upper()
+        if len(letter) == 1 and "A" <= letter <= "H":
+            numbers = [_number(cell) for cell in row[1:13]]
+            if sum(value is not None for value in numbers) >= 8:
+                matrix.append((letter, numbers))
+    if matrix:
+        signals = []
+        for letter, numbers in matrix:
+            for index, signal in enumerate(numbers, 1):
+                if signal is not None:
+                    signals.append({"well": f"{letter}{index}", "signal": signal})
+        return {"format": "matrix", "signals": signals}
+    pairs = []
+    for row in rows:
+        if len(row) < 2:
+            continue
+        well = _well_name(row[0])
+        signal = _number(row[1])
+        if well and signal is not None:
+            pairs.append({"well": well, "signal": signal})
+    if len(pairs) >= 2:
+        return {"format": "wells", "signals": pairs}
+    raise ValueError("没有识别出 8×12 矩阵或两列数据")
+
+
 def save_run(connection, workflow_id, body):
     import server
     workflow = server.one(connection, "SELECT * FROM workflows WHERE id=?", (workflow_id,))
@@ -129,7 +283,12 @@ def save_run(connection, workflow_id, body):
             (workflow_id, step, server.text(body.get("run_date")), server.text(body.get("title")), server.text(body.get("note")), "已完成", payload),
         )
         run_id = cursor.lastrowid
-    return {"id": run_id}
+    if isinstance(body, dict) and "reagents" in body:
+        server.record_reagent_uses(
+            connection, body.get("reagents") or [], body.get("run_date"),
+            server.text(body.get("title")), run_id=int(run_id),
+        )
+    return {"id": int(run_id)}
 
 
 def normalize_wb(body):

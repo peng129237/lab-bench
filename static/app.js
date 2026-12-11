@@ -2265,6 +2265,16 @@ const actions = {
   "run-wb"() { return window.LabAssays?.runWb(); },
   "run-animal"() { return window.LabAssays?.runAnimal(); },
   "harvest-cells"() { return window.LabAssays?.harvest(); },
+  "open-assay-run"(node) { window.LabAssays?.openRun(Number(node.dataset.id)); },
+  "download-assay"(node) { window.LabAssays?.download(node); },
+  "print-balance"(node) { window.LabAssays?.printBalance(node); },
+  "pdf-balance"(node) { return window.LabAssays?.pdfBalance(node); },
+  "import-bca-lanes"() { window.LabAssays?.importBcaLanes(); },
+  "add-wb-antibody"() { window.LabAssays?.addAntibody(); },
+  async "pick-blot-files"() {
+    const chosen = await window.pywebview?.api?.pick_attachment_files?.();
+    window.LabAssays?.addImagePaths(chosen || []);
+  },
   "add-sop-step"(node) {
     node.previousElementSibling?.insertAdjacentHTML("beforeend", `<div class="row"><input data-sop-step value=""><button type="button" class="btn-ghost small" data-act="remove-option">移除</button></div>`);
   },
@@ -3454,7 +3464,8 @@ window.LabBridge = {
     await this.openProject(projectId, "studies");
     state.workflowId = Number(workflowId);
     const workflow = currentWorkflow();
-    state.step = workflow?.kind === "qpcr" ? "rna" : (workflow?.runs?.[0]?.step || "rna");
+    const assayStep = { elisa: "elisa_plate", bca: "bca_extract", wb: "wb_gel", animal_study: "animal_plan", cell_culture: "cell_log" };
+    state.step = workflow?.kind === "qpcr" ? "rna" : (assayStep[workflow?.kind] || "rna");
     show();
   },
   async openRecord(projectId, recordId) {
@@ -3463,6 +3474,7 @@ window.LabBridge = {
     state.workflowId = null;
     show();
   },
+  openSheet, closeSheet, reloadProject, updateNavBadge, renderLedgerRows,
   openReagent(id) {
     state.view = "ledger";
     state.project = null;
