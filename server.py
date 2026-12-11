@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 import analysis_xlsx
 import bottle_ledger
 import calc
+import sop_service
 import storage_service
 import catalog_search
 import export_settings
@@ -351,6 +352,7 @@ def init_db():
             migrate_reagent_uses(connection)
             bottle_ledger.ensure(connection)
             storage_service.ensure(connection)
+            sop_service.ensure(connection)
             purge_expired(connection)
         else:
             schema(connection)
@@ -365,6 +367,7 @@ def init_db():
             migrate_reagent_uses(connection)
             bottle_ledger.ensure(connection)
             storage_service.ensure(connection)
+            sop_service.ensure(connection)
             purge_expired(connection)
         connection.commit()
 
@@ -691,7 +694,7 @@ def migration_pending(connection):
         have = {row["name"] for row in rows(connection, f"PRAGMA table_info({table})")}
         if any(column not in have for column in columns):
             return True
-    if bottle_ledger.pending(connection) or storage_service.pending(connection):
+    if bottle_ledger.pending(connection) or storage_service.pending(connection) or sop_service.pending(connection):
         return True
     return False
 
@@ -803,7 +806,7 @@ def list_trash(connection):
         else:
             summary = item["entity"]
         item["summary"] = summary
-        item["restorable"] = item["entity"] in {"reagent", "project", "record"}
+        item["restorable"] = item["entity"] in {"reagent", "project", "record", "sop"}
         item.pop("payload_json", None)
     return items
 
@@ -820,6 +823,8 @@ def restore_trash(connection, trash_id):
     elif item["entity"] == "record":
         connection.execute("UPDATE records SET deleted_at='', updated_at=? WHERE id=?", (now(), entity_id))
         restore_record_effects(connection, entity_id)
+    elif item["entity"] == "sop":
+        connection.execute("UPDATE sops SET deleted_at='' WHERE id=?", (entity_id,))
     else:
         raise ValueError("这种删除只能查看，不能恢复")
     connection.execute("DELETE FROM trash WHERE id=?", (trash_id,))
@@ -2389,6 +2394,8 @@ def save_record(connection, project_id, body, record_id=None):
         replace_record_inputs(connection, record, body.get("inputs") or [])
     if "reagents" in body:
         record_reagent_uses(connection, body.get("reagents") or [], body.get("record_date"), fields["title"], record_id=record_id)
+    if isinstance(body, dict) and "sop_ref" in body:
+        connection.execute("UPDATE records SET sop_ref=? WHERE id=?", (text(body.get("sop_ref")), record_id))
     audit(connection, "record", record_id, "update" if existing else "create", None, {"title": fields["title"], "kind": fields["kind"]})
     return public_record(one(connection, "SELECT * FROM records WHERE id=?", (record_id,)), connection)
 
@@ -2709,6 +2716,32 @@ def dispatch(method, path, body):
             )
             connection.commit()
             return result
+    if parts == ["api", "sops"] and method == "GET":
+        with LOCK, connect() as connection:
+            return sop_service.list_sops(connection, "")
+    if parts == ["api", "sops"] and method == "POST":
+        with LOCK, connect() as connection:
+            saved = sop_service.save_sop(connection, body or {})
+            connection.commit()
+            return saved
+    if len(parts) == 3 and parts[:2] == ["api", "sops"] and method == "PUT":
+        with LOCK, connect() as connection:
+            saved = sop_service.save_sop(connection, body or {}, int(parts[2]))
+            connection.commit()
+            return saved
+    if len(parts) == 3 and parts[:2] == ["api", "sops"] and method == "DELETE":
+        with LOCK, connect() as connection:
+            result = sop_service.delete_sop(connection, int(parts[2]))
+            connection.commit()
+            return result
+    if len(parts) == 4 and parts[:2] == ["api", "sops"] and parts[3] == "copy" and method == "POST":
+        with LOCK, connect() as connection:
+            saved = sop_service.copy_sop(connection, int(parts[2]))
+            connection.commit()
+            return saved
+    if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "timeline" and method == "GET":
+        with LOCK, connect() as connection:
+            return sop_service.timeline(connection, int(parts[2]))
     if parts == ["api", "labels"] and method == "POST":
         with LOCK, connect() as connection:
             html = storage_service.label_html(connection, (body or {}).get("lot_ids") or [])

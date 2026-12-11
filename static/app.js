@@ -694,14 +694,16 @@ function renderProject() {
       <button type="button" class="btn-danger" data-act="delete-project">删除项目</button>
     </div>
     <div class="steps">
-      ${[["groups", "01 分组设计"], ["samples", "02 材料与入库"], ["studies", "03 下属实验"]].map(([id, label]) =>
+      ${[["overview", "00 总览"], ["groups", "01 分组"], ["samples", "02 材料与冻存"], ["studies", "03 实验"]].map(([id, label]) =>
         `<button type="button" data-act="section" data-section="${id}" class="${state.section === id ? "active" : ""}">${label}</button>`).join("")}
     </div>
     <div id="section"></div>`;
   const node = $("#section");
-  if (state.section === "groups") node.innerHTML = groupsSection();
+  if (state.section === "overview") node.innerHTML = `<div id="overview-root"><p class="help">正在整理时间线…</p></div>`;
+  else if (state.section === "groups") node.innerHTML = groupsSection();
   else if (state.section === "samples") node.innerHTML = samplesSection();
   else node.innerHTML = studiesSection();
+  window.LabOverview?.render();
   window.LabSamples?.mount();
 }
 function groupsSection() {
@@ -1010,6 +1012,7 @@ function renderRecord() {
       <button type="button" class="btn-danger" data-act="delete-record">删除记录</button>
     </div>
     <form class="card stack" id="record-form">
+      <div id="sop-slot"></div>
       <div class="grid-3">
         <label>标题<input id="record-title" name="title" value="${esc(record.title)}"></label>
         <label>日期<input id="record-date" name="record_date" type="date" value="${esc(record.record_date || today())}"></label>
@@ -1029,6 +1032,7 @@ function renderRecord() {
       <div id="record-attachment-list">${attachmentListHtml((record.attachments || []).join("\n"))}</div>
       <div class="row"><button type="button" class="btn" data-act="save-record">保存</button><button type="button" class="btn-ghost" data-act="export-record">导出 PDF</button></div>
     </form>`;
+  window.LabSops?.mountRecord(record);
 }
 function renderWorkflow() {
   const workflow = currentWorkflow();
@@ -2241,6 +2245,28 @@ const actions = {
     await window.LabBoxes?.refresh();
   },
   "sample-template"() { return window.LabSamples?.downloadTemplate(); },
+  "new-sop"() { window.LabSops?.form(null); },
+  "edit-sop"(node) { window.LabSops?.form((window.LabSops._items || []).find((item) => item.id === Number(node.dataset.id))); },
+  "save-sop"() { return window.LabSops?.save(); },
+  "copy-sop"(node) { return window.LabSops?.copy(node.dataset.id); },
+  "delete-sop"(node) { return window.LabSops?.remove(node.dataset.id); },
+  "filter-sop"(node) { window.LabSops?.filter(node.dataset.kind || ""); },
+  "add-sop-step"(node) {
+    node.previousElementSibling?.insertAdjacentHTML("beforeend", `<div class="row"><input data-sop-step value=""><button type="button" class="btn-ghost small" data-act="remove-option">移除</button></div>`);
+  },
+  "timeline-open"(node) {
+    if (!node.dataset.id) return;
+    if (node.dataset.kind === "record") {
+      state.recordId = Number(node.dataset.id);
+      state.workflowId = null;
+      show();
+    } else {
+      state.workflowId = Number(node.dataset.id);
+      state.recordId = null;
+      state.step = "rna";
+      show();
+    }
+  },
   "add-bottle"() { return window.LabLedger?.addBottle(); },
   "delete-bottle"(node) { return window.LabLedger?.deleteBottle(node.dataset.id); },
   "copy-reagent"() {
@@ -2458,13 +2484,13 @@ const actions = {
     await refreshLists();
     state.project = await api("GET", `/api/projects/${created.id}`);
     state.view = "project";
-    state.section = "groups";
+    state.section = "overview";
     show();
   },
   async "open-project"(node) {
     state.project = await api("GET", `/api/projects/${node.dataset.id}`);
     state.view = "project";
-    state.section = "groups";
+    state.section = "overview";
     state.workflowId = null;
     state.qpcrDraft = null;
     show();
@@ -2683,6 +2709,7 @@ const actions = {
       reagents: draft.reagents.filter((item) => item.amount !== "" && item.amount !== null).map((item) => ({
         reagent_id: item.reagent_id, amount: item.amount, unit: item.unit,
       })),
+      sop_ref: $("#sop-ref")?.value || draft.sop_ref || "",
     };
     await api("PUT", `/api/records/${state.recordId}`, payload);
     state.recordDraft = null;
@@ -3405,7 +3432,7 @@ window.LabBridge = {
     state.project = await api("GET", `/api/projects/${id}`);
     state.workflowId = null;
     state.recordId = null;
-    state.section = section || "groups";
+    state.section = section || "overview";
     state.view = "projects";
     show();
   },
