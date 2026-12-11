@@ -111,7 +111,7 @@ DEFAULTS = {
 }
 
 PROTECTED_UNITS = {"μL", "mL", "g", "份"}
-IMPLEMENTED_WORKFLOWS = {"qpcr", "elisa", "bca"}
+IMPLEMENTED_WORKFLOWS = {"qpcr", "elisa", "bca", "wb", "animal_study", "cell_culture"}
 STRING_LISTS = {
     "storage_conditions": ("reagents", "storage"),
     "quantity_units": ("lots", "unit"),

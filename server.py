@@ -47,6 +47,9 @@ WORKFLOW_MODULES = {
     "qpcr": {"steps": ["rna", "rt", "qpcr", "analysis"]},
     "elisa": {"steps": ["elisa_plate", "elisa_analysis"]},
     "bca": {"steps": ["bca_extract", "bca_quant"]},
+    "wb": {"steps": ["wb_gel", "wb_blot", "wb_quant"]},
+    "animal_study": {"steps": ["animal_plan", "animal_series"]},
+    "cell_culture": {"steps": ["cell_log"]},
 }
 CODE_RE = re.compile(r"^[A-Za-z0-9]{1,6}$")
 
