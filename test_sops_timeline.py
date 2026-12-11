@@ -72,6 +72,17 @@ class SopTests(unittest.TestCase):
         self.assertGreaterEqual(line["stats"]["lots"], 1)
         self.assertTrue(any(item["type"] == "入库" for item in line["events"]))
         self.assertTrue(any(item["title"] == "第一次 ELISA" for item in line["events"]))
+        kit = server.dispatch("POST", "/api/reagents", {
+            "category": "抗体", "name": "β-actin", "storage": "4℃", "uses": ["wb"],
+        })
+        with_reagents = server.dispatch("POST", "/api/sops", {
+            "title": "WB 方案", "kind": "wb", "version": "1",
+            "steps": [{"text": "转膜", "done": False}],
+            "default_reagents": [{"reagent_id": kit["id"], "amount": 2, "unit": "μL"}],
+        })
+        self.assertEqual(with_reagents["default_reagents"][0]["reagent_id"], kit["id"])
+        copied_reagents = server.dispatch("POST", f"/api/sops/{with_reagents['id']}/copy", {})
+        self.assertEqual(copied_reagents["default_reagents"][0]["amount"], 2)
 
     def test_missing_sop_table_is_pending(self):
         with server.connect() as connection:

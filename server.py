@@ -2706,9 +2706,15 @@ def dispatch(method, path, body):
             return storage_service.box_detail(connection, int(parts[2]))
     if len(parts) == 4 and parts[:2] == ["api", "boxes"] and parts[3] == "place" and method == "POST":
         with LOCK, connect() as connection:
-            placed = storage_service.place_lots(connection, int(parts[2]), (body or {}).get("lot_ids") or [], (body or {}).get("start") or "")
+            placed = storage_service.place_lots(
+                connection, int(parts[2]), (body or {}).get("lot_ids") or [],
+                (body or {}).get("start") or "", (body or {}).get("at") or "",
+            )
             connection.commit()
             return placed
+    if parts == ["api", "lots", "unboxed"] and method == "GET":
+        with LOCK, connect() as connection:
+            return storage_service.unboxed_lots(connection)
     if len(parts) == 4 and parts[:2] == ["api", "lots"] and parts[3] == "unbox" and method == "POST":
         with LOCK, connect() as connection:
             result = storage_service.clear_lot(connection, int(parts[2]))

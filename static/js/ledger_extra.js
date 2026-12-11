@@ -67,7 +67,8 @@
     await bridge().api("GET", "/api/bootstrap").then((data) => { bridge().state.reagents = data.reagents; });
     const item = bridge().state.reagents.find((entry) => entry.id === id);
     paint(item);
-    if (document.getElementById("ledger-body")) window.renderLedgerRows?.();
+    bridge().renderLedgerRows();
+    bridge().updateNavBadge();
     bridge().toast("已添加瓶子，库存已按各瓶合计");
   }
 
@@ -77,6 +78,8 @@
     const data = await bridge().api("GET", "/api/bootstrap");
     bridge().state.reagents = data.reagents;
     paint(bridge().state.reagents.find((entry) => entry.id === bridge().state.reagentId));
+    bridge().renderLedgerRows();
+    bridge().updateNavBadge();
     bridge().toast("已删除瓶子");
   }
 
@@ -85,10 +88,7 @@
       <input id="ledger-import-file" type="file" accept=".csv,.txt,.xlsx">
       <div id="ledger-import-preview"><p class="help">还没有选择文件。</p></div>
       <button type="button" class="btn" data-act="ledger-import-commit" disabled id="ledger-import-go">入库</button>`;
-    document.getElementById("sheet-body").innerHTML = html;
-    const sheet = document.getElementById("sheet");
-    sheet.hidden = false;
-    requestAnimationFrame(() => sheet.classList.add("open"));
+    bridge().openSheet(html);
     document.getElementById("ledger-import-file").addEventListener("change", async (event) => {
       const file = event.target.files?.[0];
       if (!file) return;
@@ -120,8 +120,7 @@
     const result = await bridge().api("POST", "/api/reagents/import", { ...body, commit: true });
     const data = await bridge().api("GET", "/api/bootstrap");
     bridge().state.reagents = data.reagents;
-    document.getElementById("sheet").classList.remove("open");
-    document.getElementById("sheet").hidden = true;
+    bridge().closeSheet();
     if (bridge().state.view === "ledger") bridge().show();
     bridge().toast(`已入库 ${result.created.length} 条`);
   }

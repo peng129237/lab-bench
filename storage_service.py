@@ -129,11 +129,15 @@ def box_detail(connection, box_id):
     box["capacity"] = int(box.get("rows") or 9) * int(box.get("cols") or 9)
     lots = server.rows(
         connection,
-        """SELECT lots.id, lots.lot_code, lots.box_pos, lots.sample_id, lots.status, samples.code AS sample_code,
-                  material_types.name AS material_name
+        """SELECT lots.id, lots.lot_code, lots.box_pos, lots.sample_id, lots.status,
+                  lots.concentration, lots.location, lots.received_date, lots.remaining_ul, lots.unit,
+                  samples.code AS sample_code, groups.code AS group_code, groups.name AS group_name,
+                  material_types.name AS material_name, projects.title AS project_title
            FROM lots
            LEFT JOIN samples ON samples.id = lots.sample_id
+           LEFT JOIN groups ON groups.id = samples.group_id
            LEFT JOIN material_types ON material_types.id = lots.material_type_id
+           LEFT JOIN projects ON projects.id = lots.project_id
            WHERE lots.box_id=? AND COALESCE(lots.box_pos, '')!=''
            ORDER BY lots.box_pos""",
         (box_id,),
@@ -161,7 +165,25 @@ def create_box(connection, body):
     return box_detail(connection, cursor.lastrowid)
 
 
-def place_lots(connection, box_id, lot_ids, start=""):
+def unboxed_lots(connection):
+    import server
+    return server.rows(
+        connection,
+        """SELECT lots.id, lots.lot_code, lots.status, samples.code AS sample_code,
+                  material_types.name AS material_name, projects.title AS project_title
+           FROM lots
+           JOIN projects ON projects.id = lots.project_id
+           LEFT JOIN samples ON samples.id = lots.sample_id
+           LEFT JOIN material_types ON material_types.id = lots.material_type_id
+           WHERE COALESCE(lots.box_pos, '')=''
+             AND COALESCE(lots.status, '在库')='在库'
+             AND COALESCE(projects.deleted_at, '')=''
+           ORDER BY lots.id DESC
+           LIMIT 200""",
+    )
+
+
+def place_lots(connection, box_id, lot_ids, start="", at=""):
     import server
     box = server.one(connection, "SELECT * FROM storage_boxes WHERE id=?", (box_id,))
     if not box:
@@ -171,6 +193,26 @@ def place_lots(connection, box_id, lot_ids, start=""):
         row["box_pos"]
         for row in server.rows(connection, "SELECT box_pos FROM lots WHERE box_id=? AND COALESCE(box_pos, '')!=''", (box_id,))
     }
+    wanted = []
+    for lot_id in lot_ids or []:
+        if lot_id and lot_id not in wanted:
+            wanted.append(int(lot_id))
+    exact = str(at or "").strip().upper()
+    if exact:
+        if len(wanted) != 1:
+            raise ValueError("指定孔位时一次只能放一个批次")
+        if exact not in slots:
+            raise ValueError("这个孔位不在冻存盒里")
+        if exact in used:
+            raise ValueError("这个孔位已经有样本")
+        lot = server.one(connection, "SELECT id FROM lots WHERE id=?", (wanted[0],))
+        if not lot:
+            raise ValueError("找不到要放入的批次")
+        connection.execute(
+            "UPDATE lots SET box_id=?, box_pos=?, location=? WHERE id=?",
+            (box_id, exact, location_text(box, exact), wanted[0]),
+        )
+        return {"placed": [{"lot_id": wanted[0], "box_pos": exact}]}
     begin = 0
     token = str(start or "").strip().upper()
     if token:
@@ -178,10 +220,6 @@ def place_lots(connection, box_id, lot_ids, start=""):
             raise ValueError("起始孔位不在这个盒子里")
         begin = slots.index(token)
     free = [pos for pos in slots[begin:] if pos not in used]
-    wanted = []
-    for lot_id in lot_ids or []:
-        if lot_id and lot_id not in wanted:
-            wanted.append(int(lot_id))
     if len(free) < len(wanted):
         raise ValueError("冻存盒空位不够")
     placed = []

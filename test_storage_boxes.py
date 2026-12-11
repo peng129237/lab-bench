@@ -80,6 +80,18 @@ class StorageTests(unittest.TestCase):
         labels = server.dispatch("POST", "/api/labels", {"lot_ids": imported["lot_ids"]})
         self.assertIn("T5", labels["html"])
         self.assertIn("T5s", labels["html"])
+        unboxed = server.dispatch("GET", "/api/lots/unboxed", {})
+        unboxed_codes = {item["lot_code"] for item in unboxed}
+        self.assertIn("T5s", unboxed_codes)
+        self.assertNotIn("T1s", unboxed_codes)
+        exact = server.dispatch("POST", f"/api/boxes/{box['id']}/place", {"lot_ids": imported["lot_ids"], "at": "B1"})
+        self.assertEqual(exact["placed"][0]["box_pos"], "B1")
+        detail = server.dispatch("GET", f"/api/boxes/{box['id']}", {})
+        parked = next(item for item in detail["lots"] if item["box_pos"] == "B1")
+        self.assertEqual(parked["sample_code"], "T5")
+        self.assertEqual(parked["group_code"], "T")
+        with self.assertRaises(ValueError):
+            server.dispatch("POST", f"/api/boxes/{box['id']}/place", {"lot_ids": imported["lot_ids"], "at": "A1"})
 
     def test_missing_box_table_is_pending(self):
         with server.connect() as connection:

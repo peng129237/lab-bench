@@ -760,6 +760,7 @@ function samplesSection() {
       <p class="help">下面的个体信息会写到这次新建的每个样本上。已经在库的编号只追加材料，除非这里填了内容。</p>
       <div id="batch-profile">${profileFields()}</div>
       <div id="batch-lines">${stockLine().replace("stock-line", "batch-line")}</div>
+      <label>放入冻存盒（空位顺排）<select id="batch-box"><option value="">不放</option></select></label>
       <div class="row"><button type="button" class="btn-ghost" data-act="add-batch-line">再加一种材料</button>
         <button type="button" class="btn" data-act="save-batch">批量入库</button></div>
     </section>
@@ -776,7 +777,10 @@ function samplesSection() {
         <button type="button" class="btn" data-act="save-stock">入库</button></div>
     </section>
     <section class="card">
-      <h2>样本与材料</h2>
+      <div class="row"><h2>样本与材料</h2>
+        <button type="button" class="btn-secondary" data-act="print-labels">打印冻存管标签</button>
+        <button type="button" class="btn-secondary" data-act="pdf-labels">冻存管标签 PDF</button>
+      </div>
       ${sampleBoard()}
     </section>
   </div>`;
@@ -2246,8 +2250,14 @@ const actions = {
   "save-box"() { return window.LabBoxes?.save(); },
   async "clear-box-lot"(node) {
     await api("POST", `/api/lots/${node.dataset.id}/unbox`, {});
+    closeSheet();
     await window.LabBoxes?.refresh();
   },
+  "show-box-lot"(node) { window.LabBoxes?.showLot(Number(node.dataset.id)); },
+  "pick-box-pos"(node) { return window.LabBoxes?.pickWell(node.dataset.pos); },
+  "place-box-lot"(node) { return window.LabBoxes?.placeAt(node.dataset.id, node.dataset.pos); },
+  "print-labels"() { return window.LabSamples?.printLabels(); },
+  "pdf-labels"() { return window.LabSamples?.pdfLabels(); },
   "sample-template"() { return window.LabSamples?.downloadTemplate(); },
   "new-sop"() { window.LabSops?.form(null); },
   "edit-sop"(node) { window.LabSops?.form((window.LabSops._items || []).find((item) => item.id === Number(node.dataset.id))); },
@@ -2276,8 +2286,9 @@ const actions = {
     window.LabAssays?.addImagePaths(chosen || []);
   },
   "add-sop-step"(node) {
-    node.previousElementSibling?.insertAdjacentHTML("beforeend", `<div class="row"><input data-sop-step value=""><button type="button" class="btn-ghost small" data-act="remove-option">移除</button></div>`);
+    node.previousElementSibling?.insertAdjacentHTML("beforeend", `<div class="row option-row"><input data-sop-step value=""><button type="button" class="btn-ghost small" data-act="remove-option">移除</button></div>`);
   },
+  "add-sop-reagent"() { window.LabSops?.addReagent(); },
   "timeline-open"(node) {
     if (!node.dataset.id) return;
     if (node.dataset.kind === "record") {
@@ -2591,13 +2602,16 @@ const actions = {
       unit: line.querySelector("[data-field=unit]").value,
       location: line.querySelector("[data-field=location]").value,
     })).filter((item) => item.material_type_id && item.volume);
-    const result = await api("POST", `/api/projects/${state.project.project.id}/stock-batch`, {
+    const payload = {
       group_id: $("#batch-group").value || null,
       received_date: $("#batch-date").value,
       codes,
       materials,
       ...readProfile($("#batch-profile")),
-    });
+    };
+    const boxId = $("#batch-box")?.value;
+    if (boxId) payload.box_id = Number(boxId);
+    const result = await api("POST", `/api/projects/${state.project.project.id}/stock-batch`, payload);
     await reloadProject();
     show();
     toast(`已处理 ${result.count} 个样本`);
@@ -3475,6 +3489,10 @@ window.LabBridge = {
     show();
   },
   openSheet, closeSheet, reloadProject, updateNavBadge, renderLedgerRows,
+  refreshRecordReagents() {
+    const box = document.getElementById("record-reagents");
+    if (box) box.innerHTML = recordReagentHtml();
+  },
   openReagent(id) {
     state.view = "ledger";
     state.project = null;

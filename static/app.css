@@ -287,6 +287,7 @@ button.kpi { cursor: pointer; }
 .box-grid { display: grid; gap: 4px; }
 .box-cell { min-height: 34px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg-elevated); color: var(--muted); font-size: 10px; padding: 2px; }
 .box-cell.filled { background: var(--accent-soft); color: var(--ink); font-weight: 650; }
+button.box-cell { width: 100%; text-align: left; }
 .assay-plots { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; align-items: start; }
 .assay-plots img { width: 100%; height: auto; }
 [data-theme="night"] .btn, [data-theme="night"] .use-chip.on { color: var(--on-accent); }
