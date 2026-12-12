@@ -38,6 +38,39 @@ class StorageTests(unittest.TestCase):
             connection.close()
         self.temp.cleanup()
 
+    def test_grouped_unboxed_and_atomic_preview(self):
+        def post(path, **body):
+            return server.dispatch("POST", "/api/" + path, body)
+
+        project = post("projects", title="分组定位", project_type="动物")["id"]
+        prefix = f"projects/{project}/"
+        group = post(prefix + "groups", name="第一组", code="T")["id"]
+        post(prefix + "materials", name="库存", code="s")
+        material = server.dispatch("GET", "/api/" + prefix[:-1], {})["material_types"][0]["id"]
+        ids = []
+        for start in range(1, 206, 41):
+            created = post(prefix + "stock-batch", group_id=group, codes=[f"T{i}" for i in range(start, start+41)],
+                           materials=[{"material_type_id": material, "volume": 10, "unit": "μL"}])
+            ids.extend(created["lot_ids"])
+        pool = server.dispatch("GET", "/api/lots/unboxed", {})
+        self.assertEqual(len(pool), 205)
+        self.assertEqual({row["id"] for row in pool}, set(ids))
+        self.assertEqual({(row["project_id"], row["group_id"], row["group_name"]) for row in pool},
+                         {(project, group, "第一组")})
+        box = post("boxes", name="测试盒", rows=9, cols=9)["id"]
+        path = f"boxes/{box}/"
+        stale = post(path + "preview", count=2, start="A1")["positions"]
+        post(path + "place", lot_ids=[ids[1]], at="A2")
+        plan = post(path + "preview", count=2, start="A1")["positions"]
+        self.assertEqual(plan, ["A1", "A3"])
+        for selected, expected in [([ids[0], ids[2]], stale), ([ids[0], ids[1]], plan), ([ids[0], ids[0]], plan)]:
+            with self.assertRaises(ValueError):
+                post(path + "assign", lot_ids=selected, start="A1", positions=expected)
+            self.assertEqual(len(server.dispatch("GET", "/api/" + path[:-1], {})["lots"]), 1)
+        placed = post(path + "assign", lot_ids=[ids[-1], ids[0]], start="A1", positions=plan)["placed"]
+        self.assertEqual([(row["lot_id"], row["box_pos"]) for row in placed], [(ids[-1], "A1"), (ids[0], "A3")])
+        self.assertEqual(len(server.dispatch("GET", "/api/lots/unboxed", {})), 202)
+
     def test_templates_factors_boxes_import_and_labels(self):
         templates = options_store.load_options()["material_templates"]
         codes = {item["code"] for item in templates}

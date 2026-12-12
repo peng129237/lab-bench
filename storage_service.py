@@ -187,17 +187,19 @@ def unboxed_lots(connection):
     import server
     return server.rows(
         connection,
-        """SELECT lots.id, lots.lot_code, lots.status, samples.code AS sample_code,
+        """SELECT lots.id, lots.project_id, lots.sample_id, lots.lot_code, lots.status, lots.level,
+                  lots.remaining_ul, lots.unit, lots.location, samples.code AS sample_code,
+                  groups.id AS group_id, groups.code AS group_code, groups.name AS group_name,
                   material_types.name AS material_name, projects.title AS project_title
            FROM lots
-           JOIN projects ON projects.id = lots.project_id
-           LEFT JOIN samples ON samples.id = lots.sample_id
-           LEFT JOIN material_types ON material_types.id = lots.material_type_id
-           WHERE COALESCE(lots.box_pos, '')=''
-             AND COALESCE(lots.status, '在库')='在库'
+           JOIN projects ON projects.id=lots.project_id
+           LEFT JOIN samples ON samples.id=lots.sample_id
+           LEFT JOIN groups ON groups.id=samples.group_id AND groups.project_id=lots.project_id
+           LEFT JOIN material_types ON material_types.id=lots.material_type_id
+           WHERE COALESCE(lots.box_pos, '')='' AND lots.box_id IS NULL
+             AND COALESCE(NULLIF(lots.status,''), '在库')='在库'
              AND COALESCE(projects.deleted_at, '')=''
-           ORDER BY lots.id DESC
-           LIMIT 200""",
+           ORDER BY projects.id DESC, groups.sort_order, groups.id, lots.id""",
     )
 
 
@@ -216,6 +218,28 @@ def preview_placement(connection,box_id,count,start=""):
     if len(free)<requested:
         raise ValueError(f"可用孔位 {len(free)}，需要 {requested}")
     return {"name":box["name"],"positions":free[:requested]}
+
+
+def assign_unboxed(connection, box_id, lot_ids, start, expected):
+    """Check the exact preview again in the same transaction as the placement."""
+    if (not isinstance(lot_ids, list) or not lot_ids or any(type(i) is not int or i < 1 for i in lot_ids)
+            or len(set(lot_ids)) != len(lot_ids)):
+        raise ValueError("请选择不重复的批次")
+    if connection.in_transaction is False:
+        connection.execute("BEGIN IMMEDIATE")
+    plan = preview_placement(connection, box_id, len(lot_ids), start)
+    if not start or plan["positions"] != expected or plan["positions"][0] != start:
+        raise ValueError("可用孔位有变化，请重新预览")
+    for lot_id in lot_ids:
+        current = connection.execute(
+            """SELECT 1 FROM lots JOIN projects ON projects.id=lots.project_id
+               WHERE lots.id=? AND COALESCE(projects.deleted_at,'')='' AND lots.box_id IS NULL
+               AND COALESCE(lots.box_pos,'')='' AND COALESCE(NULLIF(lots.status,''),'在库')='在库'""",
+            (lot_id,),
+        ).fetchone()
+        if not current:
+            raise ValueError("批次已定位或不再可用，请重新选择")
+    return place_lots(connection, box_id, lot_ids, start=start)
 
 
 def place_lots(connection, box_id, lot_ids, start="", at=""):

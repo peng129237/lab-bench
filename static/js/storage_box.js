@@ -68,7 +68,7 @@
     }
     cells += `</div>`;
     bridge().main().innerHTML = `<div class="page-head"><div><button type="button" class="btn-ghost small" data-act="close-box">返回冻存盒</button><h1>${esc(box.name)}</h1><p class="lede">${esc(box.temp || "")} ${esc(box.freezer || "")} · 已占 ${box.occupied}/${box.capacity}</p></div></div>
-      <div class="workbench-columns"><section class="card stack"><div class="physical-case">${cells}</div><p class="help">点空位放入待定位批次，点已占孔位查看批次位置。</p></section>
+      <div class="workbench-columns box-columns"><section class="card stack"><div class="physical-case">${cells}</div><p class="help">点空位放入待定位批次，点已占孔位查看批次位置。</p></section>
       <section class="card stack" id="box-inspector">${currentLot ? lotDetail(currentLot) : '<p class="help">选择一个孔位查看批次。</p>'}</section></div>
       <div class="row"><button type="button" class="btn-secondary" data-act="box-labels">预览整盒标签</button></div>`;
   }
@@ -102,20 +102,18 @@
 
   function lotDetail(lot) {
     const bits = [
-      ["样本", lot.sample_code],
       ["批次", lot.lot_code],
       ["项目", lot.project_title],
       ["材料", lot.material_name],
       ["分组", [lot.group_code, lot.group_name].filter(Boolean).join(" ")],
-      ["孔位", lot.box_pos],
       ["状态", lot.status],
-      ["剩余", lot.remaining_ul != null ? `${lot.remaining_ul} ${lot.unit || ""}` : ""],
+      ["剩余", bridge().qty(lot.remaining_ul,lot.unit)],
       ["浓度", lot.concentration],
       ["位置", lot.location],
       ["入库", lot.received_date],
     ].filter(([, value]) => value !== null && value !== undefined && String(value).trim() !== "");
     return `<h2>${esc(lot.box_pos)} · ${esc(lot.sample_code || lot.lot_code)}</h2>
-      ${bits.map(([label, value]) => `<p><strong>${esc(label)}</strong> ${esc(value)}</p>`).join("")}
+      <dl class="box-specs">${bits.map(([label, value]) => `<dt>${esc(label)}</dt><dd>${esc(value)}</dd>`).join("")}</dl>
       <div class="row"><button type="button" class="btn-secondary" data-act="lot-origin" data-project="${lot.project_id}" data-id="${lot.id}">查看样本</button>
       <button type="button" class="btn-secondary" data-act="move-box-lot" data-id="${lot.id}">移动孔位</button>
       <button type="button" class="btn-ghost" data-act="box-undo" data-id="${lot.id}">撤销上次移位</button>
@@ -124,18 +122,36 @@
   }
 
   async function pickWell(pos) {
-    const lots = await bridge().api("GET", "/api/lots/unboxed");
-    const rows = lots.length
-      ? lots.map((lot) => `<button type="button" class="dash-row" data-act="place-box-lot" data-id="${lot.id}" data-pos="${esc(pos)}"><strong>${esc(lot.lot_code)}</strong><span>${esc([lot.sample_code, lot.material_name, lot.project_title].filter(Boolean).join(" · "))}</span></button>`).join("")
-      : `<p class="help">没有未放入冻存盒的在库批次。</p>`;
-    bridge().openSheet(`<div class="sheet-head"><div><h2>放入 ${esc(pos)}</h2><p class="help">选择一个还没有孔位的批次。</p></div><button type="button" class="icon-close" data-act="close-sheet" aria-label="关闭">×</button></div>${rows}`);
-  }
-
-  async function placeAt(lotId, pos) {
-    await bridge().api("POST", `/api/boxes/${state.boxId}/place`, { lot_ids: [Number(lotId)], at: pos });
-    bridge().closeSheet();
-    await renderBox(state.boxId);
-    bridge().toast(`已放入 ${pos}`);
+    const id=state.boxId;
+    const grid=document.querySelector(".box-columns");
+    const lots=await bridge().api("GET","/api/lots/unboxed");
+    if (!grid?.isConnected || id!==state.boxId) return;
+    if (!lots.length) {
+      bridge().openSheet(`<div class="sheet-head"><h2>放入 ${esc(pos)}</h2><button type="button" class="icon-close" data-act="close-sheet" aria-label="关闭">×</button></div>
+        <p class="help">没有未放入冻存盒的在库批次。</p>`);
+      return;
+    }
+    root.LabGroups.choose({
+      lots,global:true,heading:"从 "+pos+" 放入冻存盒",button:"预览孔位",
+      async preview(chosen) {
+        const plan=await bridge().api("POST",`/api/boxes/${id}/preview`,{count:chosen.length,start:pos});
+        if (plan.positions[0]!==pos) throw new Error("起始孔位已占用，请重新打开冻存盒");
+        return {positions:plan.positions, html:`<h2>${esc(plan.name)} · ${chosen.length} 个批次</h2>
+          <p class="help">按勾选顺序排列，跳过已占孔位。确认后写入以下位置。</p>
+          <div class="table-wrap"><table><thead><tr><th>孔位</th><th>项目 / 分组</th><th>样本 / 批次</th><th>材料</th></tr></thead><tbody>
+          ${chosen.map((row,i)=>`<tr><td class="mono">${esc(plan.positions[i])}</td>
+            <td>${esc(row.project_title)} / ${esc(row.group)}</td><td>${esc(row.label)} / ${esc(row.lot_code)}</td>
+            <td>${esc(row.material)}</td></tr>`).join("")}</tbody></table></div>`};
+      },
+      async apply(chosen,plan) {
+        if (!grid.isConnected || id!==state.boxId) throw new Error("冻存盒已切换，请重新选择");
+        await bridge().api("POST",`/api/boxes/${id}/assign`,{lot_ids:chosen.map(row=>row.id),start:pos,positions:plan.positions});
+        if (!grid.isConnected) return;
+        state.selected=chosen[0].id;
+        await renderBox(id);
+        bridge().toast(`已放入 ${chosen.length} 个批次，起始孔位 ${pos}`);
+      },
+    });
   }
 
   async function downloadTemplate() {
@@ -178,35 +194,13 @@
     bridge().api("GET", "/api/boxes").then((boxes) => {
       fillBoxSelect("sample-import-box", boxes);
       fillBoxSelect("batch-box", boxes);
-    }).catch(() => {});
+    }).catch((error) => { if (slot.isConnected) bridge().toast(error.message, true); });
     document.getElementById("sample-import-file")?.addEventListener("change", (event) => {
       const file = event.target.files?.[0];
       if (!file) return;
       const boxId = document.getElementById("sample-import-box")?.value;
       importFile(file, boxId).catch((error) => bridge().toast(error.message, true));
     });
-  }
-
-  function stockLotIds() {
-    return (bridge().state.project?.lots || []).filter((lot) => (lot.status || "在库") === "在库").map((lot) => lot.id);
-  }
-  async function labelHtml() {
-    const ids = stockLotIds();
-    if (!ids.length) throw new Error("没有在库的批次");
-    const file = await bridge().api("POST", "/api/labels", { lot_ids: ids });
-    return file.html;
-  }
-  async function printLabels() {
-    const rootNode = document.getElementById("print-root");
-    rootNode.className = "";
-    rootNode.innerHTML = await labelHtml();
-    window.print();
-  }
-  async function pdfLabels() {
-    const html = await labelHtml();
-    const project = bridge().state.project?.project?.title || "冻存管";
-    const result = await bridge().api("POST", "/api/export-pdf", { name: `${project}_冻存管标签`, orientation: "portrait", html });
-    bridge().toast(`标签已保存到 ${result.folder}`);
   }
 
   async function searchLots() {
@@ -258,7 +252,7 @@
     save,
     showLot,
     pickWell,
-    placeAt, searchLots, move, commitMove, previewLabels,
+    searchLots, move, commitMove, previewLabels,
     async undo(id) {
       if (!confirm("撤销该批次上一次孔位变更？原孔位已占用时会保留现位置。")) return;
       const result=await bridge().api("POST",`/api/lots/${id}/undo-move`,{});
@@ -269,9 +263,10 @@
       bridge().toast("孔位变更已撤销");
     },
     printPreview() {
+      document.getElementById("print-root").className = "";
       document.getElementById("print-root").innerHTML = state.labelPreview || "";
       window.print();
     },
   };
-  root.LabSamples = { mount, downloadTemplate, importFile, printLabels, pdfLabels };
+  root.LabSamples = { mount, downloadTemplate, importFile };
 })(typeof globalThis !== "undefined" ? globalThis : this);

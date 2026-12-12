@@ -1,12 +1,13 @@
 /* Appearance and guarded loading for the desktop workspace. */
 (function (root) {
   const themes = [
+    ["vector", "极地钴蓝", "#174cff"], ["ion", "离子深空", "#4fffe1"],
     ["pine", "暖纸松绿", "#225947"], ["blue", "冰川蓝灰", "#275589"],
     ["clay", "陶土杏白", "#8b4939"], ["night", "深夜靛蓝", "#b7d1ff"],
     ["mist", "雾蓝", "#2e6689"], ["slate", "灰蓝", "#3e627c"],
     ["sea", "石青", "#2f6f66"], ["paper", "暖纸", "#8a6a45"],
   ];
-  let preferences = { theme: "pine", density: "normal", accents: {} };
+  let preferences = { theme: "vector", density: "normal", accents: {} };
   let saveQueue = Promise.resolve();
   const bridge = () => root.LabBridge;
   const panel = () => document.getElementById("appearance-panel");
@@ -14,6 +15,7 @@
   function apply() {
     const el = document.documentElement;
     el.dataset.theme = preferences.theme;
+    try { localStorage.setItem("lab-bench-theme", preferences.theme); } catch {}
     el.dataset.density = preferences.density;
     const accent = preferences.accents[preferences.theme];
     if (!accent) {
@@ -48,13 +50,14 @@
   async function initialize() {
     const launch = document.getElementById("appearance-open");
     if (!launch) return;
+    launch.disabled = true;
     repaint();
     launch.addEventListener("click", () => {
       panel().hidden = !panel().hidden;
       launch.setAttribute("aria-expanded", String(!panel().hidden));
     });
     document.addEventListener("click", (event) => {
-      if (panel().hidden || launch.contains(event.target) || panel().contains(event.target)) return;
+      if (panel().hidden || launch.contains(event.target) || event.composedPath().includes(panel())) return;
       panel().hidden = true;
       launch.setAttribute("aria-expanded", "false");
     });
@@ -83,7 +86,9 @@
       else if (!event.target.matches("[data-look-accent]")) return;
       apply(); persist();
     });
-    const saved = await bridge().api("GET", "/api/workspace/appearance");
+    let saved;
+    try { saved = await bridge().api("GET", "/api/workspace/appearance"); }
+    finally { launch.disabled = false; }
     const previous = document.documentElement.dataset.theme;
     if (saved.theme) preferences = saved;
     else if (themes.some(([id]) => id === previous)) preferences.theme = previous;
@@ -103,5 +108,16 @@
     });
   }
 
-  root.LabWorkspace = { initialize, screen };
+  // Expand the same DOM nodes so every uncommitted form value and physical coordinate survives.
+  function focusLayout(button) {
+    const region = button.closest("#assay-layout, #plate-design");
+    if (!region) return;
+    const on = region.classList.toggle("bench-focus");
+    if (on) region.dataset.scroll = window.scrollY;
+    button.textContent = on ? "收起 · Esc" : "放大排布";
+    button.setAttribute("aria-pressed",String(on));
+    window.scrollTo(0,on ? 0 : Number(region.dataset.scroll || 0));
+    button.focus({preventScroll:true});
+  }
+  root.LabWorkspace = { initialize, screen, focusLayout };
 })(globalThis);

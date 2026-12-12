@@ -2722,6 +2722,12 @@ def dispatch(method, path, body):
     if len(parts) == 4 and parts[:2] == ["api", "boxes"] and parts[3] == "preview" and method == "POST":
         with LOCK, closing(connect()) as connection:
             return storage_service.preview_placement(connection,int(parts[2]),(body or {}).get("count",0),(body or {}).get("start",""))
+    if len(parts) == 4 and parts[:2] == ["api", "boxes"] and parts[3] == "assign" and method == "POST":
+        with LOCK, closing(connect()) as connection, connection:
+            return storage_service.assign_unboxed(
+                connection, int(parts[2]), (body or {}).get("lot_ids"),
+                (body or {}).get("start"), (body or {}).get("positions"),
+            )
     if len(parts) == 4 and parts[:2] == ["api", "boxes"] and parts[3] == "place" and method == "POST":
         with LOCK, connect() as connection:
             placed = storage_service.place_lots(
@@ -2951,6 +2957,9 @@ def dispatch(method, path, body):
     if len(parts) == 4 and parts[:2] == ["api", "runs"] and parts[3] == "export-analysis" and method == "POST":
         with LOCK, connect() as connection:
             return export_analysis_files(connection, int(parts[2]))
+    if parts == ["api", "workspace", "timers"] and method in {"GET", "PUT"}:
+        with LOCK, connect() as connection:
+            return workspace_service.timers(connection, (body or {}) if method == "PUT" else None)
     if parts == ["api", "workspace", "appearance"] and method in {"GET", "PUT"}:
         with LOCK, closing(connect()) as connection, connection:
             if method == "PUT":

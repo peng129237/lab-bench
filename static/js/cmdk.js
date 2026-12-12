@@ -1,6 +1,6 @@
 /* Ctrl+K 全局检索。输入过程中只更新结果列表。 */
 (function (root) {
-  var timer = 0;
+  var timer = 0, revision = 0;
 
   function panel() { return document.getElementById("cmdk"); }
   function input() { return document.getElementById("cmdk-input"); }
@@ -14,8 +14,9 @@
   function open() {
     var node = panel();
     if (!node || !root.LabBridge) return;
+    var ticket = ++revision;
     node.hidden = false;
-    requestAnimationFrame(function () { requestAnimationFrame(function () { node.classList.add("open"); }); });
+    requestAnimationFrame(function () { requestAnimationFrame(function () { if (ticket === revision) node.classList.add("open"); }); });
     var box = input();
     if (box) {
       box.value = "";
@@ -27,9 +28,11 @@
   function close() {
     var node = panel();
     if (!node) return;
+    var ticket = ++revision;
+    clearTimeout(timer);
     node.classList.remove("open");
     window.setTimeout(function () {
-      if (!node.classList.contains("open")) node.hidden = true;
+      if (revision === ticket) node.hidden = true;
     }, 180);
   }
 
@@ -101,13 +104,13 @@
     var projectId = Number(node.dataset.project);
     close();
     if (kind === "reagent") bridge.openReagent(id);
-    else if (kind === "project") await bridge.openProject(id, "groups");
+    else if (kind === "project") await bridge.openProject(id, "overview");
     else if (kind === "sample") await bridge.openSample(projectId,id,null);
     else if (kind === "lot") await bridge.openSample(projectId,null,id);
     else if (kind === "workflow") await bridge.openWorkflow(projectId, id);
     else if (kind === "record") await bridge.openRecord(projectId, id);
-    else if (kind === "box") { bridge.openView("boxes"); await root.LabBoxes.open(id); }
-    else if (kind === "sop") { bridge.openView("sops"); await root.LabSops.render(id); }
+    else if (kind === "box") bridge.openView("boxes",{boxId:id});
+    else if (kind === "sop") bridge.openView("sops",{sopId:id});
   }
 
   function bind() {

@@ -1,6 +1,7 @@
 /* 离线线性图标。统一 24 视口，描边用 currentColor。 */
 (function (root) {
   var paths = {
+    users: '<circle cx="9" cy="8" r="3.5"/><path d="M2 20v-1a6 5 0 0 1 6-5h2a6 5 0 0 1 6 5v1M16 5a3 3 0 1 1 0 6m1 3q5 0 5 6"/>',
     home: '<path d="M4 10.5 12 4l8 6.5V20a1 1 0 0 1-1 1h-5v-6H10v6H5a1 1 0 0 1-1-1z"/>',
     flask: '<path d="M10 3h4M10 3v5L5.5 19A2 2 0 0 0 7.4 22h9.2a2 2 0 0 0 1.9-3L14 8V3M8 14h8"/>',
     box: '<path d="M3 8l9-4 9 4-9 4-9-4z"/><path d="M3 8v8l9 4 9-4V8"/><path d="M12 12v8"/>',

@@ -109,6 +109,11 @@ try {
     $js = (Invoke-WebRequest -Uri "$script:url/app.js" -UseBasicParsing).Content
     if ($js -notlike '*save-analysis*') { throw 'App resources missing.' }
     $project = (Rest 'demo' @{}).project_id
+    $groupsJs = (Invoke-WebRequest -Uri "$script:url/js/groups.js" -UseBasicParsing).Content
+    if ($groupsJs -notlike '*LabGroups*' -or $html -notlike '*js/groups.js*') { throw 'Missing grouped picker.' }
+    $pool = @(Rest 'lots/unboxed' $null)
+    if (!$pool.Count -or !$pool[0].group_id -or !$pool[0].project_id) { throw 'Unplaced stock missing group or project.' }
+    'PASS: grouped picker and unplaced stock metadata available.'
     $wf = (Rest "projects/$project" $null).workflows[0]
     $plate = $wf.runs | Where-Object step -eq qpcr | Select-Object -First 1
     if ($js -notlike '*irc-placement*' -or $js -notlike '*move-irc*') { throw 'Missing IRC controls in the installed UI.' }

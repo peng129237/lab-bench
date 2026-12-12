@@ -52,7 +52,11 @@
     let selected = coordinates(config)[0], message = "", history = [];
     const option = (value, name, active) => '<option value="'+esc(value)+'" '+(String(value)===String(active)?"selected":"")+'>'+esc(name)+'</option>';
     const button = (name, action, attrs = "") => '<button type="button" class="btn-secondary small" data-grid="'+action+'" '+attrs+'>'+name+'</button>';
-    const findLot = (id) => lots.find((lot) => Number(lot.id) === Number(id));
+    const byId = new Map(lots.map(lot=>[Number(lot.id),lot]));
+    const findLot = id => byId.get(Number(id));
+    const samples = root.LabGroups.projectIndex(root.LabBridge.state.project).sampleMap;
+    const lotOption = (lot,active) => option(lot.id,[lot.lot_code,samples.get(lot.sample_id)?.group_code,lot.location].filter(Boolean).join(" · "),active);
+    const compact = lots.length>24;
     const save = () => {
       history.push(JSON.parse(JSON.stringify(config)));
       if (history.length > 30) history.shift();
@@ -77,14 +81,12 @@
       const current = config.wells[selected] || {};
       const role = current.role || "sample";
       const opt = (caption, key, markup) => '<label>'+caption+'<select data-grid-setting="'+key+'">'+markup+'</select></label>';
-      const project = root.LabBridge.state.project;
-      const sourceOptions = lots.map((lot) => {
-        const sample = project?.samples.find((item) => item.id === lot.sample_id);
-        return option(lot.id,[lot.lot_code,sample?.group_code,lot.location].filter(Boolean).join(" · "),current.lot_id);
-      }).join("");
+      const sourceOptions = (compact?[findLot(current.lot_id)].filter(Boolean):lots).map(lot=>lotOption(lot,current.lot_id)).join("");
       host.innerHTML = '<div class="physical-editor"><div class="card stack">'+
         '<div class="page-head"><div><h2>'+esc(label || "耗材排布")+'</h2><p class="help">'+Object.keys(config.wells).length+
-        ' / '+rows*cols+' 孔已分配</p></div>'+button("撤销","undo",history.length?"":"disabled")+'</div>'+
+        ' / '+rows*cols+' 孔已分配</p></div>'+'<div class="row">'+button("撤销","undo",history.length?"":"disabled")+
+        '<button type="button" class="btn-secondary small" data-act="focus-layout" aria-pressed="'+host.classList.contains("bench-focus")+'">'+
+        (host.classList.contains("bench-focus")?"收起 · Esc":"放大排布")+'</button></div></div>' +
         '<div class="workbench-filter">'+opt("规格","type",choices.map((key) => option(key,presets[key][0],config.type)).join(""))+
         (config.type==="strip8"?'<label>条数<input type="number" min="1" max="12" data-grid-setting="strips" value="'+esc(config.strips)+'"></label>':"")+
         opt("方向","transpose",option("false","列号在上",String(t))+option("true","字母在上",String(t)))+
@@ -94,11 +96,11 @@
         '<div class="physical-case"><div class="physical-grid '+(config.type==="strip8"?"is-strip ":"")+(t?"transposed":"")+'" data-shape="'+esc(config.shape)+
         '" style="--columns:'+h+'">'+grid.join("")+'</div></div>'+
         '<p class="help">样本（绿） · 标准（蓝） · 质控（黄） · 空白（虚线） <span class="mono">'+esc(message)+'</span></p>'+
-        (lots.length?'<details><summary>按批次顺排</summary><div class="stack"><label>勾选批次<select multiple size="4" data-grid-batch>'+sourceOptions+'</select></label>'+
+        (lots.length?'<details><summary>按批次顺排</summary><div class="stack"><label>勾选批次<select multiple size="4" data-grid-batch>'+(compact?"":lots.map(lot=>lotOption(lot,null)).join(""))+'</select></label>'+button("分组多选","choose-many")+
         '<label>每批复孔<input type="number" data-grid-replicates min="1" max="8" value="2"></label>'+button("排入空孔","batch")+'</div></details>':"")+
         '</div><div class="card physical-details"><h3>'+selected+' · '+esc(roles[current.role] || "待分配")+'</h3>'+
         opt("用途","role",Object.entries(roles).map(([key,name]) => option(key,name,role)).join(""))+
-        '<label data-grid-role="sample">批次<select data-grid-lot>'+option("","选择项目批次",current.lot_id)+sourceOptions+'</select></label>'+
+        '<label data-grid-role="sample">批次<select data-grid-lot>'+option("","选择项目批次",current.lot_id)+sourceOptions+'</select></label>'+button("分组选样","choose-one",'data-grid-role="sample"')+
         '<label data-grid-role="sample">稀释倍数<input data-grid-dilution type="number" min="0.000001" step="any" value="'+esc(current.dilution ?? 1)+'"></label>'+
         '<label data-grid-role="standard">浓度<input data-grid-concentration type="number" min="0" step="any" value="'+esc(current.concentration ?? "")+'"></label>'+
         '<div class="row">'+button("应用到此孔","apply")+button("清空此孔","clear",current.role?"":"disabled")+'</div>'+
@@ -170,7 +172,26 @@
       if (!node) return;
       try {
         const action = node.dataset.grid;
-        if (action==="select") {
+        if (action==="choose-one" || action==="choose-many") {
+          const single=action==="choose-one";
+          const select=host.querySelector(single?"[data-grid-lot]":"[data-grid-batch]");
+          root.LabGroups.choose({
+            lots,single,selected:[...select.selectedOptions].map(opt=>Number(opt.value)).filter(Boolean),
+            heading:single ? "选择一个批次" : "按勾选顺序选择批次",
+            button:"确认选择",
+            apply(chosen) {
+              if (!select.isConnected) return;
+              if (single) {
+                if (compact) select.innerHTML=option("","选择项目批次","")+chosen.map(lot=>lotOption(lot,lot.id)).join("");
+                select.value=chosen[0]?.id || "";
+              } else {
+                const marked=new Set(chosen.map(lot=>lot.id));
+                select.innerHTML=chosen.map(lot=>lotOption(lot,lot.id)).join("")+
+                  (compact?"":lots.filter(lot=>!marked.has(lot.id)).map(lot=>lotOption(lot,null)).join(""));
+              }
+            },
+          });
+        } else if (action==="select") {
           selected=node.dataset.pos;
           render('[data-grid="select"][data-pos="'+selected+'"]');
         } else if (action==="export") {

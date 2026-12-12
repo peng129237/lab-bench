@@ -6,7 +6,7 @@
   let selected = null, query = "", filterKind = "";
 
   function render(id) {
-    if (id) selected = Number(id);
+    if (id) { selected = Number(id); query = filterKind = ""; }
     return root.LabWorkspace.screen("SOP 方案库",() => render(),async (current) => {
       const items = await bridge().api("GET", "/api/sops");
       if (!current()) return;
@@ -114,7 +114,7 @@
     const saved = id ? await bridge().api("PUT", `/api/sops/${id}`, body) : await bridge().api("POST", "/api/sops", body);
     selected = saved.id;
     bridge().closeSheet();
-    if (bridge().state.view==="sops") await render();
+    if (bridge().state.view==="sops") await render(saved.id);
     bridge().toast("方案已保存");
   }
 
@@ -129,7 +129,7 @@
     }
     if (!slot.isConnected) return;
     items = items.filter((item) => item.status === "在用" && (!item.kind || item.kind === record?.kind));
-    slot.innerHTML = `<label>从 SOP 套用<select id="sop-pick"><option value="">不套用</option>${items.map((item) => `<option value="${item.id}">${esc(item.title)} · v${esc(item.version)}</option>`).join("")}</select></label><input id="sop-ref" type="hidden" value="${esc(record?.sop_ref || "")}">`;
+    slot.innerHTML = `<label>从 SOP 套用<select id="sop-pick"><option value="">不套用</option>${items.map((item) => `<option value="${item.id}">${esc(item.title)} · v${esc(item.version)}</option>`).join("")}</select></label><input id="sop-ref" type="hidden" value="${esc(bridge().state.recordDraft?.sop_ref || record?.sop_ref || "")}">`;
     document.getElementById("sop-pick").addEventListener("change", () => {
       const chosen = items.find((item) => String(item.id) === document.getElementById("sop-pick").value);
       if (!chosen) return;
@@ -191,7 +191,7 @@
     addReagent() {
       document.getElementById("sop-reagents")?.insertAdjacentHTML("beforeend", reagentRow(null));
     },
-    async copy(id) { await bridge().api("POST", `/api/sops/${id}/copy`, {}); await render(); bridge().toast("已复制新版本"); },
+    async copy(id) { const copy = await bridge().api("POST", `/api/sops/${id}/copy`, {}); await render(copy.id); bridge().toast("已复制新版本"); },
     async remove(id) { if (!confirm("删除这个方案？30 天内可在回收站恢复。")) return; await bridge().api("DELETE", `/api/sops/${id}`); await render(); },
     select(id) { selected=Number(id); paint(); },
     filter(kind) { filterKind=kind; paint(); },

@@ -12,7 +12,7 @@ SCHEMA = {
     "assay_drafts": "workflow_id INTEGER PRIMARY KEY REFERENCES workflows(id) ON DELETE CASCADE, payload TEXT NOT NULL, updated_at TEXT NOT NULL",
     "workspace_operations": "scope TEXT NOT NULL, token TEXT NOT NULL, payload_hash TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(scope, token)",
 }
-THEMES = {"pine", "blue", "clay", "night", "mist", "sea", "slate", "paper"}
+THEMES = {"vector", "ion", "pine", "blue", "clay", "night", "mist", "sea", "slate", "paper"}
 COLOR = re.compile(r"#[0-9a-fA-F]{6}")
 TOKEN = re.compile(r"[a-zA-Z0-9_-]{8,80}")
 
@@ -40,7 +40,7 @@ def get_preferences(connection):
 
 
 def save_preferences(connection, body):
-    theme = body.get("theme", "pine")
+    theme = body.get("theme", "vector")
     density = body.get("density", "normal")
     if theme not in THEMES or density not in {"normal", "compact"}:
         raise ValueError("不支持的主题或密度")
@@ -120,3 +120,32 @@ def once(connection, scope, body, action):
         (scope, token, fingerprint, encode(result)),
     )
     return result
+
+
+def timers(connection, body=None):
+    if body is None:
+        row = connection.execute("SELECT value FROM workspace_preferences WHERE key='timers'").fetchone()
+        return {"items": json.loads(row["value"]) if row else []}
+    items = body.get("items") if isinstance(body, dict) else None
+    if not isinstance(items, list) or len(items) > 8:
+        raise ValueError("同时最多保留 8 个计时器")
+    clean = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("计时器格式错误")
+        label = item.get("label")
+        length, end, left = (item.get(k) for k in ("length", "end", "left"))
+        if not isinstance(label, str) or not 1 <= len(label.strip()) <= 64:
+            raise ValueError("请输入 1 至 64 个字符的计时名称")
+        if type(length) is not int or not 1000 <= length <= 86400000:
+            raise ValueError("计时范围为 1 秒至 24 小时")
+        running = type(end) is int and 0 < end < 10**14 and left is None
+        paused = type(left) is int and 0 < left <= length and end is None
+        if not (running or paused):
+            raise ValueError("计时状态无效")
+        clean.append({"label": label.strip(), "length": length, "end": end, "left": left})
+    connection.execute(
+        "INSERT INTO workspace_preferences(key,value) VALUES ('timers',?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (encode(clean),),
+    )
+    return {"items": clean}

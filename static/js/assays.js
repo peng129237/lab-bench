@@ -51,7 +51,6 @@
     if (hydrated.has(item.id)) return true;
     if (loading.has(item.id)) return false;
     const state=bridge().state;
-    const explicit=state.assayStepExplicit;
     const pending=bridge().api("GET",`/api/workflows/${item.id}/draft`);
     loading.set(item.id,pending);
     bridge().main().innerHTML='<div class="page-head"><h1>'+esc(item.name)+'</h1></div><p class="card">正在读取实验草稿…</p>';
@@ -63,7 +62,7 @@
       }
       hydrated.add(item.id);
       if (workflow()?.id===item.id) {
-        if (!explicit && data.step) state.step=data.step;
+        if (!state.assayStepExplicit && data.step) state.step=data.step;
         render(workflow());
       }
     }).catch((error) => {
@@ -176,9 +175,6 @@
     });
     data.bca.used = read("bca-used", data.bca.used);
     data.bca.out = read("bca-out", data.bca.out);
-    if (document.querySelector("[data-protein-lot]")) {
-      data.bca.lotIds = [...document.querySelectorAll("[data-protein-lot]:checked")].map((node) => Number(node.value));
-    }
     Object.assign(data.bca, {
       signalsText: read("bca-signals", data.bca.signalsText),
       standardsText: read("bca-standards", data.bca.standardsText),
@@ -253,7 +249,7 @@
       <button type="button" class="btn-ghost" data-act="assay-sop">引用 SOP</button>
       <details><summary>更多</summary><button type="button" class="btn-danger" data-act="delete-workflow">删除这个流程</button></details></div></div>
       ${data.sopSnapshot ? `<p class="help">已引用 SOP · ${esc(data.sopSnapshot.title)} v${esc(data.sopSnapshot.version)}</p>` : ""}
-      <div class="steps">${steps.map(([id, label]) => `<button type="button" data-act="assay-step" data-step="${id}" class="${data.step === id ? "active" : ""}">${label}</button>`).join("")}</div>
+      <div class="steps" ${steps.length < 2 ? "hidden" : ""}>${steps.map(([id, label]) => `<button type="button" data-act="assay-step" data-step="${id}" class="${data.step === id ? "active" : ""}">${label}</button>`).join("")}</div>
       <section class="card stack" id="assay-form">${form}</section>
       <div id="assay-result"></div>
       ${historyHtml(item)}`;
@@ -264,6 +260,17 @@
     formNode.addEventListener("input",(e) => { if (!e.isComposing) updateDraftInput(e); });
     formNode.addEventListener("compositionend",updateDraftInput);
     formNode.addEventListener("change",updateDraftInput);
+    field("protein-pick")?.addEventListener("click",()=>{
+      root.LabGroups.choose({
+        lots:proteinLots(),selected:data.bca.lotIds,heading:"选择材料批次",button:"确认选择",
+        apply(chosen) {
+          capture();
+          data.bca.lotIds=chosen.map(lot=>lot.id);
+          field("protein-count").textContent="已选 "+chosen.length+" 个批次";
+          scheduleDraft();
+        },
+      });
+    });
     mountEditor(item,data);
     if (field("elisa-bottle")) loadBottles(field("elisa-bottle"),data.elisa.kitId,data.elisa.bottleId);
     document.querySelectorAll("[data-wb-antibody]").forEach((row) => loadBottles(row.querySelector("[data-ab-bottle]"),row.querySelector("[data-ab-id]").value,
@@ -523,6 +530,9 @@
       <div class="row">${fileButton()}<button type="button" class="btn-secondary" data-act="check-assay-plate">核对孔位</button>
       <button type="button" class="btn-secondary" data-act="save-assay" data-step="elisa_plate">保存孔板</button><span class="help">8×12 矩阵或「孔,信号」「浓度,信号」两种表都能导入。</span></div><div id="assay-import-state" aria-live="polite"></div>`;
   }
+  function proteinLots() {
+    return (bridge().state.project.lots || []).filter(lot=>(lot.status || "在库")==="在库" && ["stock","aliquot","derived"].includes(lot.level));
+  }
   function bcaForm(data) {
     const plate = data.bca;
     if (data.step === "bca_quant") {
@@ -537,9 +547,10 @@
         <div class="grid-3"><label>上样蛋白 μg<input id="wb-target" type="number" value="${esc(plate.target)}"></label><label>终体积 μL<input id="wb-final" type="number" value="${esc(plate.finalUl)}"></label><label>缓冲液倍数<input id="wb-fold" type="number" value="${esc(plate.fold)}"></label></div>
         <div class="row"><button type="button" class="btn" data-act="run-bca">计算浓度</button><button type="button" class="btn-secondary" data-act="write-bca">回填到批次</button><button type="button" class="btn-secondary" data-act="run-balance">配平</button><button type="button" class="btn-secondary" data-act="save-assay" data-step="bca_quant">保存</button></div>`;
     }
-    const lots = (bridge().state.project.lots || []).filter((lot) => ["stock", "aliquot", "derived"].includes(lot.level));
+    const lots = proteinLots();
     return `<p class="help">勾选材料后生成蛋白裂解液批次。若项目还没有短码 pr，会自动补上。</p>
-      <div class="checks">${lots.map((lot) => `<label class="check"><input type="checkbox" data-protein-lot value="${lot.id}" ${plate.lotIds.includes(lot.id) ? "checked" : ""}>${esc(lot.lot_code)}</label>`).join("") || `<span class="help">还没有可派生的材料。</span>`}</div>
+      <div class="row"><button id="protein-pick" type="button" class="btn-secondary">分组选样</button>
+        <strong id="protein-count">已选 ${plate.lotIds.length} 个批次</strong>${lots.length ? "" : '<span class="help">还没有可派生的材料。</span>'}</div>
       <div class="grid-3"><label>每种取用 μL<input id="bca-used" type="number" value="${esc(plate.used)}"></label><label>得到 μL<input id="bca-out" type="number" value="${esc(plate.out)}"></label></div>
       <button type="button" class="btn" data-act="extract-protein">生成蛋白批次</button>`;
   }
@@ -777,6 +788,7 @@
     showResult(payload);
   }
   async function writeBca() {
+    const item=workflow();
     capture();
     const lots = bridge().state.project.lots || [];
     const items = (bag().bca.result?.summary || []).map((row) => {
@@ -790,7 +802,9 @@
     if (!items.length) throw new Error("没有能对上批次号的浓度");
     if (!confirm("回填浓度（μg/μL）？\n"+items.map((item)=>item.label+"："+(item.previous??"未登记")+" → "+num(item.concentration)).join("\n"))) return;
     await bridge().api("POST", "/api/lots/concentrations", { items,project_id:bridge().state.project.project.id });
+    if (workflow()?.id!==item.id) return;
     await bridge().reloadProject();
+    if (workflow()?.id!==item.id) return;
     bridge().toast("浓度已回填到蛋白批次");
     render(workflow());
   }
@@ -866,9 +880,10 @@
     await saveLocal(item.id,data,false);
     const saved=await bridge().api("POST", `/api/workflows/${item.id}/assay`, body);
     data.runIds[runKey]=saved.id;
-    await saveLocal(item.id,data,false);
+    await Promise.all([saveLocal(item.id,data,false), bridge().refreshStockViews()]);
     if (workflow()?.id!==item.id) return;
     await bridge().reloadProject();
+    if (workflow()?.id!==item.id) return;
     bridge().toast("已保存");
     render(workflow());
   }
@@ -882,7 +897,9 @@
     await saveLocal(item.id,data,false);
     const result=await bridge().api("POST",`/api/workflows/${item.id}/extract`,body);
     plate.lotIds=[];
+    if (workflow()?.id!==item.id) return;
     await bridge().reloadProject();
+    if (workflow()?.id!==item.id) return;
     bridge().state.step = "bca_quant";
     bridge().toast(`已生成 ${result.created.length} 个蛋白批次`);
     render(workflow());
@@ -990,6 +1007,7 @@
     await saveLocal(item.id,data,false);
     if (workflow()?.id!==item.id) return;
     await bridge().reloadProject();
+    if (workflow()?.id!==item.id) return;
     render(workflow());
     bridge().toast(`已入库 ${result.created.length} 个样本 · ${outputs.length} 种产物`);
   }
@@ -1144,6 +1162,12 @@
 
   root.LabAssays = {
     render, runElisa, runBca, writeBca, balance, saveAssay, extract, runWb, runAnimal, harvest, importBcaLanes, download, printBalance, pdfBalance, addImagePaths,
+    forget(id) {
+      clearTimeout(draftTimer);
+      hydrated.delete(id);
+      queues.delete(id);
+      delete memory[id];
+    },
     leave, checkPlate, chooseSop, useSop, refreshMatrix, fillRoster, removeImage, bindReadings,
     newPlate() { switchPlate(crypto.randomUUID()); },
     saveDraft() { capture(); return saveLocal(workflow().id,bag(),false); },

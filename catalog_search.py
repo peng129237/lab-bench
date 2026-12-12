@@ -167,7 +167,7 @@ def feed(connection):
                JOIN workflows ON workflows.id = runs.workflow_id
                JOIN projects ON projects.id = workflows.project_id
                WHERE COALESCE(projects.deleted_at, '')=''
-               ORDER BY runs.id DESC LIMIT 12""",
+               ORDER BY runs.run_date DESC, runs.id DESC LIMIT 12""",
         ):
             recent.append({
                 "kind": run.get("kind") or "",
@@ -177,6 +177,7 @@ def feed(connection):
                 "project_id": run["project_id"],
                 "project_title": run.get("project_title") or "",
                 "workflow_id": run["workflow_id"],
+                "run_id": run["id"],
                 "record_id": None,
                 "sort": run["id"],
             })
@@ -186,7 +187,7 @@ def feed(connection):
             """SELECT records.id, records.title, records.kind, records.record_date, records.project_id, projects.title AS project_title
                FROM records JOIN projects ON projects.id = records.project_id
                WHERE COALESCE(records.deleted_at, '')='' AND COALESCE(projects.deleted_at, '')=''
-               ORDER BY records.id DESC LIMIT 12""",
+               ORDER BY records.record_date DESC, records.id DESC LIMIT 12""",
         ):
             recent.append({
                 "kind": record.get("kind") or "",

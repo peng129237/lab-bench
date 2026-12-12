@@ -53,6 +53,47 @@ class WorkspaceUpgradeTests(unittest.TestCase):
                 http.shutdown()
                 worker.join()
 
+    def test_themes_and_timers_survive_reopen_independently(self):
+        path = "/api/workspace/timers"
+        look = "/api/workspace/appearance"
+        self.assertEqual(self.call("GET",path), {"items":[]})
+        for theme in ("pine", "night", "vector", "ion"):
+            body = {"theme":theme, "density":"compact", "accents":{"vector":"#00AACC"}}
+            self.assertEqual(self.call("PUT",look,body),body)
+        timers = {"items":[{"label":"计时 A","end":1760000123456,"length":30000,"left":None},
+                           {"label":"计时 B","end":None,"length":70000,"left":12000}]}
+        self.assertEqual(self.call("PUT",path,timers),timers)
+        server.init_db()
+        self.assertEqual(self.call("GET",path),timers)
+        self.assertEqual(self.call("GET",look),body)
+        self.call("PUT",path,{"items":[]})
+        self.assertEqual(self.call("GET",path),{"items":[]})
+        self.assertEqual(self.call("GET",look),body)
+
+    def test_invalid_timer_payload_cannot_replace_valid_list(self):
+        path = "/api/workspace/timers"
+        valid = {"label":"A", "length":5000, "left":1000, "end":None}
+        self.call("PUT",path,{"items":[valid]})
+        for invalid in ({"left":True},{"label":" "},{"length":86400001},{"length":-1},
+                        {"left":5001},{"end":12345},{"left":None},{"length":3.0}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.call("PUT",path,{"items":[valid,{**valid,**invalid}]})
+        with self.assertRaises(ValueError):
+            self.call("PUT",path,{"items":[valid]*9})
+        self.assertEqual(self.call("GET",path),{"items":[valid]})
+
+    def test_recent_history_has_exact_run_id_and_respects_trash(self):
+        project_id = self.call("POST","/api/demo")["project_id"]
+        flow = self.call("GET",f"/api/projects/{project_id}")["workflows"][0]
+        recent = self.call("GET","/api/dashboard")["recent"]
+        self.assertEqual({r["run_id"] for r in recent},{r["id"] for r in flow["runs"]})
+        for event in recent:
+            self.assertEqual(event["project_id"],project_id)
+            self.assertEqual(event["workflow_id"],flow["id"])
+            self.assertEqual(event["step"],next(r["step"] for r in flow["runs"] if r["id"]==event["run_id"]))
+        self.call("DELETE",f"/api/projects/{project_id}")
+        self.assertFalse(self.call("GET","/api/dashboard")["recent"])
+
     def test_draft_snapshot_and_idempotent_inventory(self):
         project = self.call("POST", "/api/projects", {"title": "Fixture", "project_type": "人群"})["id"]
         workflow = self.call("POST", f"/api/projects/{project}/workflows", {"kind": "elisa", "name": "Plate"})["id"]
