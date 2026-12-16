@@ -105,21 +105,31 @@
       const timer = {label:input.value.trim() || input.placeholder, length, end:Date.now()+length,left:null};
       if (await save([...items, timer])) input.value = "";
     });
-    panel.addEventListener("click", e => {
+    panel.addEventListener("click", async e => {
       const action = e.target.closest("[data-timer]")?.dataset.timer;
       if (!action || busy) return;
       const i = Number(e.target.closest("[data-timer-row]").dataset.timerRow);
       const next = items.slice(), item = next[i], now = Date.now();
       if (action === "remove") {
-        if (left(item,now) && !confirm("移除未结束的计时「"+item.label+"」？")) return;
+        if (left(item,now) && !await root.LabDialogs.ask({
+          title: "移除计时任务？", message: `「${item.label}」尚未结束。移除后将停止计时，无法恢复。`,
+          accept: "移除", destructive: true
+        })) return;
         next.splice(i,1);
       } else if (action === "restart") {
-        if (left(item,now) && !confirm("从头开始「"+item.label+"」？")) return;
+        if (left(item,now) && !await root.LabDialogs.ask({
+          title: "重新计时？", message: `「${item.label}」将从 ${clock(item.length)} 重新开始，当前进度会清零。`,
+          accept: "重新计时", icon: "rotate"
+        })) return;
         next[i] = {...item,end:Date.now()+item.length,left:null};
       } else if (item.left) next[i] = {...item,end:now+item.left,left:null};
       else if (left(item,now)) next[i] = {...item,left:Math.min(item.length,left(item,now)),end:null};
       else return;
-      save(next);
+      if (item !== items[i] || busy) return;
+      if (await save(next) && !panel.hidden) {
+        const row = panel.querySelector(`[data-timer-row="${Math.min(i,items.length-1)}"]`);
+        (row?.querySelector(`[data-timer="${action}"]:not([hidden])`) || panel.querySelector("#timer-label")).focus({preventScroll:true});
+      }
     });
     tick();
     setInterval(tick, 500);

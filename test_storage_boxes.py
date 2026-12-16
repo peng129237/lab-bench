@@ -126,6 +126,23 @@ class StorageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             server.dispatch("POST", f"/api/boxes/{box['id']}/place", {"lot_ids": imported["lot_ids"], "at": "A1"})
 
+    def test_deleted_project_reserves_slot_until_restored(self):
+        project = server.dispatch("POST", "/api/demo", {})["project_id"]
+        lot = server.dispatch("GET", "/api/lots/unboxed", {})[0]
+        box = server.dispatch("POST", "/api/boxes", {"name": "Test", "rows": 1, "cols": 1})
+        url = f"/api/boxes/{box['id']}"
+        server.dispatch("POST", url + "/place", {"lot_ids": [lot["id"]], "at": "A1"})
+        original = server.dispatch("GET", url, {})
+        self.assertFalse(original["lots"][0]["project_in_trash"])
+        server.dispatch("DELETE", f"/api/projects/{project}", {})
+        hidden = server.dispatch("GET", url, {})
+        self.assertEqual(hidden["occupied"], 1)
+        self.assertEqual(hidden["lots"][0]["box_pos"], "A1")
+        self.assertTrue(hidden["lots"][0]["project_in_trash"])
+        entry = next(t for t in server.dispatch("GET", "/api/trash", {}) if t["entity"] == "project")
+        server.dispatch("POST", f"/api/trash/{entry['id']}/restore", {})
+        self.assertEqual(server.dispatch("GET", url, {}), original)
+
     def test_missing_box_table_is_pending(self):
         with server.connect() as connection:
             connection.execute("DROP TABLE storage_boxes")

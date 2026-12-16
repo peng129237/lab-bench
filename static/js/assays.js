@@ -244,12 +244,13 @@
       data.elisa.samplesText = composeElisaSamples(data.elisa);
     }
     const form = item.kind === "bca" ? bcaForm(data) : item.kind === "wb" ? wbForm(data) : item.kind === "animal_study" ? animalForm(data) : item.kind === "cell_culture" ? cellForm(data) : elisaForm(data);
-    bridge().main().innerHTML = `<div class="page-head"><div><h1>${esc(titleOf(item.kind))}</h1><p class="lede">${esc(item.name)}</p></div>
+    const kindTitle = titleOf(item.kind);
+    bridge().main().innerHTML = `<div class="page-head"><div><h1>${esc(item.name || kindTitle)}</h1>${item.name && item.name!==kindTitle ? `<p class="lede">${esc(kindTitle)}</p>` : ""}</div>
       <div class="row"><span id="assay-draft-state" class="help"></span><button type="button" class="btn-secondary" data-act="save-assay-draft">保存草稿</button>
       <button type="button" class="btn-ghost" data-act="assay-sop">引用 SOP</button>
       <details><summary>更多</summary><button type="button" class="btn-danger" data-act="delete-workflow">删除这个流程</button></details></div></div>
       ${data.sopSnapshot ? `<p class="help">已引用 SOP · ${esc(data.sopSnapshot.title)} v${esc(data.sopSnapshot.version)}</p>` : ""}
-      <div class="steps" ${steps.length < 2 ? "hidden" : ""}>${steps.map(([id, label]) => `<button type="button" data-act="assay-step" data-step="${id}" class="${data.step === id ? "active" : ""}">${label}</button>`).join("")}</div>
+      <div class="steps" role="group" aria-label="实验步骤" ${steps.length < 2 ? "hidden" : ""}>${steps.map(([id, label]) => `<button type="button" data-act="assay-step" data-step="${id}" aria-pressed="${data.step===id}" class="${data.step === id ? "active" : ""}">${label}</button>`).join("")}</div>
       <section class="card stack" id="assay-form">${form}</section>
       <div id="assay-result"></div>
       ${historyHtml(item)}`;
@@ -425,7 +426,11 @@
     const item=workflow();
     const selected=await bridge().api("GET",`/api/sops/${id}`);
     if (workflow()?.id!==item.id) return;
-    if (!confirm(`引用 ${selected.title} v${selected.version}？\n${(selected.steps||[]).map((step)=>step.text).join("\n")}`)) return;
+    if (!await root.LabDialogs.ask({
+      title: "引用 SOP？", message: `将在当前实验中引用「${selected.title}」${/^v/i.test(selected.version) ? "" : "v"}${selected.version}。`,
+      details: (selected.steps || []).map(step => step.text).join("\n"), accept: "引用", icon: "book"
+    })) return;
+    if (workflow()?.id !== item.id) return;
     capture();
     const data=bag();
     data.sopId=selected.id;
@@ -491,13 +496,16 @@
     scheduleDraft();
   }
 
-  function bindReadings() {
+  async function bindReadings() {
     const data=bag();
     const plate=data.elisa;
     const index=Number(field("elisa-pending").value);
     const match=plate.pendingFiles?.[index];
     if (!match) throw new Error("选择一份待读数文件");
-    if (plate.rawFile && !confirm("用「"+match.raw.name+"」替换本板原始读数？")) return;
+    if (plate.rawFile && !await root.LabDialogs.ask({
+      title: "替换本板原始读数？", message: `将使用「${match.raw.name}」替换「${plate.rawFile.name}」。`,
+      accept: "替换", icon: "upload"
+    })) return;
     capture();
     plate.rawFile=match.raw;
     plate.pendingFiles.splice(index,1);
@@ -800,7 +808,12 @@
       return { lot_id:lot.id,concentration:row.mean,label:lot.lot_code,previous:lot.concentration };
     }).filter(Boolean);
     if (!items.length) throw new Error("没有能对上批次号的浓度");
-    if (!confirm("回填浓度（μg/μL）？\n"+items.map((item)=>item.label+"："+(item.previous??"未登记")+" → "+num(item.concentration)).join("\n"))) return;
+    if (!await root.LabDialogs.ask({
+      title: "回填浓度？", message: `将更新 ${items.length} 个批次的浓度（μg/μL）。`,
+      details: items.map(item => item.label+"  "+(item.previous??"未登记")+" → "+num(item.concentration)).join("\n"),
+      accept: "回填"
+    })) return;
+    if (workflow()?.id !== item.id) return;
     await bridge().api("POST", "/api/lots/concentrations", { items,project_id:bridge().state.project.project.id });
     if (workflow()?.id!==item.id) return;
     await bridge().reloadProject();
@@ -868,10 +881,15 @@
     if (data.sopSnapshot) calc.sop_snapshot=data.sopSnapshot;
     const item=workflow();
     const uses=reagentUses(current);
-    if (uses.length && !confirm("保存记录并登记以下试剂用量？\n"+uses.map((entry) => {
-      const label=bridge().state.reagents.find((r)=>r.id===entry.reagent_id)?.name || entry.reagent_id;
-      return label+" · "+entry.amount+" "+entry.unit+(entry.bottle_id?" · 指定瓶次":"");
-    }).join("\n"))) return;
+    if (uses.length && !await root.LabDialogs.ask({
+      title: "保存实验记录？", message: "保存时将同时登记以下试剂用量。",
+      details: uses.map(entry => {
+        const label=bridge().state.reagents.find(r=>r.id===entry.reagent_id)?.name || entry.reagent_id;
+        return label+" · "+entry.amount+" "+entry.unit+(entry.bottle_id?" · 指定瓶次":"");
+      }).join("\n"),
+      accept: "保存并登记"
+    })) return;
+    if (workflow()?.id !== item.id) return;
     const runKey=item.kind==="elisa"?current+":"+String(data.elisa.activePlate || "initial"):current;
     const runId=data.runIds[runKey];
     const body = await operation(data,"save-"+runKey,{
@@ -891,7 +909,10 @@
     capture();
     const plate = bag().bca;
     if (!plate.lotIds.length) throw new Error("先勾选要裂解的材料");
-    if (!confirm("从 "+plate.lotIds.length+" 个批次分别扣减 "+plate.used+" μL 并建立蛋白裂解液？")) return;
+    if (!await root.LabDialogs.ask({
+      title: "建立蛋白裂解液？", message: `将从选中的 ${plate.lotIds.length} 个批次各扣减 ${plate.used} μL。`,
+      accept: "扣减并建立"
+    })) return;
     const item=workflow(),data=bag();
     const body=await operation(data,"extract",{lot_ids:plate.lotIds,used:plate.used,out_volume:plate.out});
     await saveLocal(item.id,data,false);
@@ -909,13 +930,16 @@
       .filter((run)=>run.calc?.balance?.length||run.calc?.summary?.length).sort((a,b)=>b.id-a.id);
   }
 
-  function importBcaLanes() {
+  async function importBcaLanes() {
     capture();
     const project = bridge().state.project;
     const plate = bag().wb;
     const latest=availableBca().find((run)=>String(run.id)===String(plate.bcaRun));
     if (!latest) throw new Error("选择一个已保存的 BCA 运行");
-    if (plate.lanesText && !confirm("用所选运行替换当前泳道排布？")) return;
+    if (plate.lanesText && !await root.LabDialogs.ask({
+      title: "替换泳道排布？", message: "将使用所选运行替换当前泳道排布。",
+      accept: "替换", icon: "layers"
+    })) return;
     const source=latest.calc.balance || [];
     const lots = project.lots || [];
     const lines = (source.length ? source : latest.calc.summary).map((row, index) => {
@@ -972,10 +996,13 @@
     bag().export = payload;
     showResult(payload);
   }
-  function fillRoster() {
+  async function fillRoster() {
     capture();
     const plate=bag().cell;
-    if (plate.samplesText && !confirm("用项目样本名册替换收获清单？")) return;
+    if (plate.samplesText && !await root.LabDialogs.ask({
+      title: "替换收获清单？", message: "将使用项目样本名册替换当前清单。",
+      accept: "替换", icon: "layers"
+    })) return;
     plate.samplesText=bridge().state.project.samples.filter((item)=>item.group_code).map((item)=>item.code+","+item.group_code).join("\n");
     render(workflow());
     scheduleDraft();
@@ -995,7 +1022,11 @@
     if (plate.liquid) outputs.push({name:"培养上清",code:"cs",amount:Number(plate.liquidQty),unit:"μL"});
     if (!outputs.length || outputs.some((out)=>!(out.amount>0))) throw new Error("选择收获产物并填写正数用量");
     const description=outputs.map((out)=>out.name+" "+out.amount+" "+out.unit).join("、");
-    if (!confirm("为 "+samples.length+" 个样本各入库 "+description+"？")) return;
+    if (!await root.LabDialogs.ask({
+      title: "确认批量入库？", message: `共 ${samples.length} 个样本，每个样本将入库 ${description}。`,
+      accept: "入库", icon: "box"
+    })) return;
+    if (workflow()?.id !== item.id) return;
     const payload=await operation(data,"harvest",{
       samples,outputs,workflow_id:item.id,box_id:plate.boxId || null,
       received_date:today(),title:plate.cultureLot ? plate.cultureLot+" 收获" : "细胞收获",
@@ -1087,7 +1118,11 @@
         bridge().toast("待指定 "+parsed.length+" 份。选择孔板后逐份绑定。"+(errors.length?" "+errors.join("；"):""),Boolean(errors.length));
         return;
       }
-      if (module.rawFile && !confirm("替换已有读数文件「"+module.rawFile.name+"」？")) return;
+      if (module.rawFile && !await root.LabDialogs.ask({
+        title: "替换读数文件？", message: `将使用「${parsed[0].raw.name}」替换「${module.rawFile.name}」。`,
+        accept: "替换", icon: "upload"
+      })) return;
+      if (workflow()?.id!==current.id || bridge().state.step!==step || bag().elisa.activePlate!==selected) return;
       module.rawFile=parsed[0].raw;
       applyParsed(parsed[0].parsed);
       bridge().toast("已导入 "+files[0].name);

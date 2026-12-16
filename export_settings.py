@@ -58,11 +58,11 @@ def _stored():
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as exc:
-        raise ValueError("无法读取导出设置，请在「选项 → 个人设置」中重新保存。") from exc
+        raise ValueError("无法读取导出设置，请在「选项与数据 → 导出与更新」中重新保存。") from exc
     if not isinstance(parsed, dict) or (
         parsed.get("export_directory") is not None and not isinstance(parsed.get("export_directory"), str)
     ):
-        raise ValueError("导出设置格式有误，请在「选项 → 个人设置」中重新保存。")
+        raise ValueError("导出设置格式有误，请在「选项与数据 → 导出与更新」中重新保存。")
     return parsed.get("export_directory")
 
 
@@ -113,9 +113,9 @@ def destination():
         if custom is None:
             folder.mkdir(exist_ok=True)
         if not folder.is_dir():
-            raise ValueError("导出文件夹已不存在，请在「选项 → 个人设置」中重新选择。")
+            raise ValueError("导出文件夹已不存在，请在「选项与数据 → 导出与更新」中重新选择。")
     except OSError as exc:
-        raise ValueError("无法使用默认导出文件夹，请在「选项 → 个人设置」中选择可写文件夹。") from exc
+        raise ValueError("无法使用默认导出文件夹，请在「选项与数据 → 导出与更新」中选择可写文件夹。") from exc
     return folder
 
 
@@ -139,5 +139,5 @@ def write_files(folder: Path, stem, contents):
                     pass
             if isinstance(exc, FileExistsError):
                 continue
-            raise ValueError("导出失败：无法写入指定文件夹。请在「选项 → 个人设置」中检查保存路径。") from exc
+            raise ValueError("导出失败：无法写入指定文件夹。请在「选项与数据 → 导出与更新」中检查保存路径。") from exc
     raise ValueError("同名文件太多，请修改记录名称后重试。")

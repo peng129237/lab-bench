@@ -1,0 +1,118 @@
+@media screen {
+  #lab-confirm {
+    --decision-fill: #bc344c;
+    --decision-fg: #fff;
+    --decision-mark: #b23048;
+    position: fixed;
+    inset: 0;
+    margin: auto;
+    padding: 0;
+    border: 0;
+    border-radius: 22px;
+    width: min(402px, calc(100vw - 28px));
+    max-width: none;
+    max-height: none;
+    background: linear-gradient(135deg,#fff2,transparent 48%),color-mix(in srgb,var(--bg-surface) 94%,transparent);
+    backdrop-filter: blur(18px);
+    color: var(--ink);
+    box-shadow: 0 22px 74px #10111738, 0 4px 14px #1011170f, inset 0 0 0 1px #ffffff66;
+    overflow: hidden;
+    text-align: left;
+    animation: decision-in 230ms var(--ease-drawer) both;
+  }
+  [data-theme=graphite-dark] #lab-confirm {
+    --decision-fill: #ff92a4;
+    --decision-fg: #33121a;
+    --decision-mark: #ff92a4;
+    background: linear-gradient(135deg,#ffffff08,transparent 48%),color-mix(in srgb,var(--bg-surface) 94%,transparent);
+    box-shadow: 0 22px 76px #0505096b, inset 0 0 0 1px #ffffff24;
+  }
+  #lab-confirm::backdrop {
+    background-color: #14161d40;
+    backdrop-filter: blur(5px);
+    animation: decision-shade 180ms ease both;
+  }
+  [data-theme=graphite-dark] #lab-confirm::backdrop {background-color:#0a0a105c}
+  #lab-confirm.leaving {animation:decision-out 136ms ease-in both}
+  #lab-confirm.leaving::backdrop {animation:decision-fade 136ms ease-in both}
+  .decision-content {
+    max-height: calc(100dvh - 28px);
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: clamp(16px, 4vw, 24px);
+    overflow: auto;
+    overscroll-behavior: contain;
+  }
+  .decision-heading, .decision-actions {display:flex;align-items:center;gap:12px}
+  #lab-confirm .decision-heading h2 {
+    font: 500 18px/1.4 var(--font-sans);
+    letter-spacing: -.02em;
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+  .decision-symbol {
+    width: 36px;
+    height: 36px;
+    display: grid;
+    place-items: center;
+    flex: none;
+    border-radius: 50%;
+    color: var(--ink);
+    background: color-mix(in srgb,currentColor 7%,transparent);
+  }
+  .is-destructive .decision-symbol {
+    color: var(--decision-mark);
+    background: color-mix(in srgb,currentColor 11%,transparent);
+  }
+  #lab-confirm .decision-text {
+    overflow: auto;
+    overscroll-behavior: contain;
+    min-height: 24px;
+    overflow-wrap: anywhere;
+    color: var(--ink-2);
+    font-size: 14px;
+    line-height: 1.7;
+  }
+  #decision-message {margin:0;color:inherit;font:inherit;white-space:pre-wrap}
+  .decision-details {
+    margin-top: 10px;
+    padding: 10px 13px;
+    border-radius: 13px;
+    background: color-mix(in srgb,var(--ink) 5%,transparent);
+    font: 13px/1.7 var(--font-mono);
+    color: var(--ink);
+    white-space: pre-wrap;
+  }
+  .decision-actions {margin-top:6px;justify-content:flex-end;gap:9px;flex-wrap:wrap}
+  #lab-confirm button {
+    padding: 8px 17px;
+    border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    background: transparent;
+    min-width: 76px;
+    font: 500 14px/1.35 var(--font-sans);
+    transition: background-color 170ms, filter 170ms, transform 170ms var(--ease-drawer);
+  }
+  #lab-confirm button:hover {background:color-mix(in srgb,var(--ink) 6%,transparent)}
+  #lab-confirm [data-decision=accept] {background:var(--ink);color:var(--bg-surface);border-color:transparent}
+  #lab-confirm.is-destructive [data-decision=accept] {background:var(--decision-fill);color:var(--decision-fg)}
+  #lab-confirm [data-decision=accept]:hover {filter:brightness(1.09)}
+  #lab-confirm button:active {transform:scale(.96)}
+  #lab-confirm :focus-visible {outline:2px solid var(--ink);outline-offset:2px}
+  @keyframes decision-in {
+    from {opacity:0;transform:translateY(8px) scale(.954)}
+    to {opacity:1;transform:none}
+  }
+  @keyframes decision-out {to {opacity:0;transform:translateY(5px) scale(.972)}}
+  @keyframes decision-shade {from {opacity:0} to {opacity:1}}
+  @keyframes decision-fade {to {opacity:0}}
+}
+@media screen and (max-height: 360px) {
+  .decision-content {padding:14px 18px;gap:8px}
+  .decision-actions {margin-top:0}
+}
+@media (prefers-reduced-motion: reduce) {
+  #lab-confirm, #lab-confirm::backdrop, #lab-confirm button {animation:none!important;transition:none!important}
+}
+@media print {#lab-confirm, #lab-confirm::backdrop {display:none!important}}

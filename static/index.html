@@ -1,43 +1,72 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="vector">
+<html lang="zh-CN" data-theme="graphite">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>实验登记本</title>
   <link rel="icon" href="app.ico">
-  <script>
-    try {
-      document.documentElement.dataset.theme = localStorage.getItem("lab-bench-theme") || "vector";
-    } catch (error) {}
-  </script>
   <link rel="stylesheet" href="tokens.css">
   <link rel="stylesheet" href="app.css">
   <link rel="stylesheet" href="workspace.css">
   <link rel="stylesheet" href="instrument.css">
+  <link rel="stylesheet" href="shell.css">
+  <link rel="stylesheet" href="dashboard.css">
+  <link rel="stylesheet" href="project.css">
+  <link rel="stylesheet" href="resources.css">
+  <link rel="stylesheet" href="ledger.css">
+  <link rel="stylesheet" href="desktop.css">
+  <link rel="stylesheet" href="motion.css">
+  <link rel="stylesheet" href="dialogs.css">
 </head>
 <body>
-  <header class="app-header">
-      <div class="brand">
+  <header class="app-header pywebview-drag-region">
+      <div class="brand pywebview-drag-region" title="LabBench v2.2.0">
         <svg class="bench-logo" viewBox="0 0 36 36" aria-hidden="true"><path fill="currentColor" d="m2 10 16-9 16 9v7l-16-9-10 6v9l10 6 10-6v-2l-10-6-5 3v-6l5-3 16 9v8l-16 9L2 26Z"/><path fill="var(--signal)" d="m12 20 6-3.5 6 3.5-6 3.5Z"/></svg>
         <div class="brand-text">
           <strong>LabBench</strong>
-          <span class="version-pill">v2.1.1</span>
         </div>
       </div>
+      <nav id="main-nav" aria-label="工作区">
+        <button type="button" data-nav="dashboard">工作台</button>
+        <button type="button" data-nav="ledger">试剂台账</button>
+        <button type="button" data-nav="boxes">冻存盒</button>
+        <button type="button" data-nav="sops">SOP 方案库</button>
+      </nav>
+      <div id="topbar" hidden></div>
       <div class="app-header-tools">
-        <button type="button" id="cmdk-open" class="cmdk-launch"><svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><span>全局搜索</span><kbd>Ctrl K</kbd></button>
+        <a id="release-update-hint" target="_blank" rel="noopener noreferrer" hidden></a>
+        <button type="button" id="cmdk-open" class="cmdk-launch" title="全局搜索与切换项目 (Ctrl+K)" aria-label="全局搜索与切换项目" aria-keyshortcuts="Control+k"><svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><span>搜索</span><kbd>Ctrl K</kbd></button>
         <button type="button" class="btn-secondary" id="timer-open" aria-controls="timer-panel" aria-expanded="false">
           <svg viewBox="0 0 24 24" width="17" height="17" stroke="currentColor" stroke-width="1.8" fill="none" aria-hidden="true"><circle cx="12" cy="14" r="8"/><path d="M9 2h6m-3 0v4m0 8 4-4m2-2 2-2"/></svg><span id="timer-readout">计时器</span>
         </button>
         <section class="card appearance-panel" id="timer-panel" hidden></section>
-        <button type="button" class="btn-secondary" id="appearance-open" aria-controls="appearance-panel" aria-expanded="false"><svg width="16" height="16" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M10 2a8 8 0 0 1 0 16Z" fill="currentColor"/></svg>主题</button>
-        <section class="card appearance-panel" id="appearance-panel" hidden></section>
+        <button type="button" class="tool-round" id="appearance-open" title="外观" aria-label="外观" aria-controls="appearance-panel" aria-expanded="false"><svg width="17" height="17" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M10 2a8 8 0 0 1 0 16Z" fill="currentColor"/></svg></button>
+        <section class="appearance-panel" id="appearance-panel" aria-label="外观" hidden>
+          <div class="theme-options" role="group" aria-label="明暗模式">
+            <button type="button" data-look="graphite" aria-pressed="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></svg>浅色
+            </button>
+            <button type="button" data-look="graphite-dark" aria-pressed="false">
+              <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.7 14.7a9 9 0 0 1-11.4-11.4 9 9 0 1 0 11.4 11.4Z"/></svg>深色
+            </button>
+          </div>
+        </section>
+        <button type="button" class="tool-round" data-nav="settings" title="选项与数据" aria-label="选项与数据"><svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" fill="none" aria-hidden="true"><path d="M3 6h4m5 0h9M3 12h10m5 0h3M3 18h4m5 0h9"/><circle cx="9.5" cy="6" r="2.3"/><circle cx="15.5" cy="12" r="2.3"/><circle cx="9.5" cy="18" r="2.3"/></svg></button>
       </div>
   </header>
+  <div id="window-controls" role="group" aria-label="窗口控制" hidden>
+    <button type="button" data-window="minimize" title="最小化" aria-label="最小化">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8.5h12"/></svg>
+    </button>
+    <button type="button" data-window="maximize" title="最大化" aria-label="最大化">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="2.5" width="11" height="11" rx="1.5"/></svg>
+    </button>
+    <button type="button" data-window="close" title="关闭 LabBench" aria-label="关闭 LabBench">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2l12 12M14 2 2 14"/></svg>
+    </button>
+  </div>
   <div class="app">
-    <aside><nav id="side-nav" aria-label="工作区"></nav><div class="local-note"><i></i>本地台账<span>LOCAL</span></div></aside>
     <div class="workspace">
-      <header id="topbar" class="topbar" hidden></header>
       <main id="main"></main>
     </div>
   </div>
@@ -61,7 +90,7 @@
   <div id="cmdk" class="modal" hidden>
     <button type="button" class="sheet-backdrop" data-act="close-cmdk" aria-label="关闭"></button>
     <div class="card modal-card cmdk-card">
-      <label class="cmdk-search">搜索<input id="cmdk-input" placeholder="试剂、样本、批次、冻存盒、方案或记录" autocomplete="off"></label>
+      <label class="cmdk-search"><svg width="20" height="20" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><input id="cmdk-input" aria-label="全局搜索" placeholder="查找项目、试剂、样本、批次、冻存盒、方案或实验" autocomplete="off"><button type="button" class="btn-ghost small" data-act="close-cmdk">Esc</button></label>
       <div id="cmdk-results"></div>
     </div>
   </div>
@@ -71,13 +100,17 @@
   </div>
   <div id="toast" hidden></div>
   <div id="print-root"></div>
+  <script src="js/desktop.js"></script>
+  <script src="js/motion.js"></script>
   <script src="js/icons.js"></script>
+  <script src="js/dialogs.js"></script>
   <script src="js/file_match.js"></script>
   <script src="js/workspace.js"></script>
   <script src="js/timers.js"></script>
   <script src="js/groups.js"></script>
   <script src="js/inventory.js"></script>
   <script src="js/layout_editor.js"></script>
+  <script src="js/plate_preview.js"></script>
   <script src="js/dashboard.js"></script>
   <script src="js/cmdk.js"></script>
   <script src="app.js"></script>

@@ -30,6 +30,7 @@
     if (!node) return;
     var ticket = ++revision;
     clearTimeout(timer);
+    timer = 0;
     node.classList.remove("open");
     window.setTimeout(function () {
       if (revision === ticket) node.hidden = true;
@@ -68,10 +69,10 @@
     var reagents = bridge.visibleReagents().slice(0, 6).map(function (item) {
       return { kind: "reagent", id: item.id, title: item.name, meta: [item.category, item.catalog_no, item.lot].filter(Boolean).join(" · ") };
     });
-    var projects = (bridge.state.projects || []).slice(0, 5).map(function (item) {
+    var projects = (bridge.state.projects || []).map(function (item) {
       return { kind: "project", id: item.id, title: item.title, meta: item.project_type || "" };
     });
-    return groupHtml("试剂", reagents) + groupHtml("项目", projects);
+    return groupHtml("切换项目", projects) + groupHtml("试剂", reagents);
   }
 
   function paint(query) {
@@ -83,18 +84,19 @@
       return;
     }
     box.innerHTML = '<p class="help">正在查找…</p>';
+    const ticket = revision;
     root.LabBridge.api("POST", "/api/search", { q: needle }).then(function (payload) {
-      if (input() && input().value.trim() !== needle) return;
+      if (ticket !== revision || input().value.trim() !== needle) return;
       var html = (payload.groups || []).map(function (group) { return groupHtml(group.label, group.items); }).join("");
       box.innerHTML = html || '<p class="help">没有找到「' + esc(needle) + '」。</p>';
     }).catch(function (error) {
-      box.innerHTML = '<p class="help">' + esc(error.message) + '</p>';
+      if (ticket === revision && input().value.trim() === needle) box.innerHTML = '<p class="help">' + esc(error.message) + '</p>';
     });
   }
 
   function schedule(value) {
     clearTimeout(timer);
-    timer = window.setTimeout(function () { paint(value); }, 120);
+    timer = window.setTimeout(function () { timer = 0; paint(value); }, 120);
   }
 
   async function go(node) {
@@ -122,6 +124,18 @@
       schedule(box.value);
     });
     box.addEventListener("compositionend", function () { schedule(box.value); });
+    panel().addEventListener("keydown", function (event) {
+      if (event.isComposing) return;
+      const hits = Array.from(results().querySelectorAll("button"));
+      if (event.key === "Enter" && event.target === box && hits.length && !timer) {
+        event.preventDefault();
+        hits[0].click();
+      } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const index = hits.indexOf(event.target);
+        (hits[index + (event.key === "ArrowDown" ? 1 : -1)] || box).focus();
+      }
+    });
     document.getElementById("cmdk-open")?.addEventListener("click", open);
   }
 

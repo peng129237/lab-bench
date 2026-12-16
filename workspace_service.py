@@ -12,8 +12,7 @@ SCHEMA = {
     "assay_drafts": "workflow_id INTEGER PRIMARY KEY REFERENCES workflows(id) ON DELETE CASCADE, payload TEXT NOT NULL, updated_at TEXT NOT NULL",
     "workspace_operations": "scope TEXT NOT NULL, token TEXT NOT NULL, payload_hash TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(scope, token)",
 }
-THEMES = {"vector", "ion", "pine", "blue", "clay", "night", "mist", "sea", "slate", "paper"}
-COLOR = re.compile(r"#[0-9a-fA-F]{6}")
+THEMES = ("graphite", "graphite-dark")
 TOKEN = re.compile(r"[a-zA-Z0-9_-]{8,80}")
 
 
@@ -36,26 +35,55 @@ def encode(value):
 
 def get_preferences(connection):
     row = connection.execute("SELECT value FROM workspace_preferences WHERE key='appearance'").fetchone()
-    return json.loads(row["value"]) if row else {}
+    if not row:
+        return {}
+    # Respect the brightness of old profiles. A read never rewrites an existing notebook.
+    try:
+        stored = json.loads(row["value"])
+    except (ValueError, TypeError):
+        return {}
+    previous = stored.get("theme") if isinstance(stored, dict) else None
+    return {"theme": "graphite-dark" if previous in ("graphite-dark", "ion", "night") else "graphite"}
 
 
 def save_preferences(connection, body):
-    theme = body.get("theme", "vector")
-    density = body.get("density", "normal")
-    if theme not in THEMES or density not in {"normal", "compact"}:
-        raise ValueError("不支持的主题或密度")
-    accents = body.get("accents") or {}
-    if not isinstance(accents, dict) or any(
-        key not in THEMES or not isinstance(value, str) or not COLOR.fullmatch(value)
-        for key, value in accents.items()
-    ):
-        raise ValueError("主按钮颜色必须为六位颜色值")
-    result = {"theme": theme, "density": density, "accents": accents}
+    if not isinstance(body, dict):
+        raise ValueError("外观设置格式无效")
+    theme = body.get("theme", "graphite")
+    if theme not in THEMES:
+        raise ValueError("外观仅支持浅色和深色")
+    result = {"theme": theme}
     connection.execute(
         "INSERT INTO workspace_preferences(key,value) VALUES ('appearance',?) "
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         (encode(result),),
     )
+    return result
+
+
+def dashboard_options(connection, body=None):
+    """Remember the view and recent event count, never a specific record or search."""
+    defaults = {"mode": "auto", "limit": 8}
+    if body is None:
+        row = connection.execute("SELECT value FROM workspace_preferences WHERE key='dashboard'").fetchone()
+        if not row:
+            return defaults
+        try:
+            data = json.loads(row["value"])
+        except (ValueError, TypeError):
+            return defaults
+    else:
+        data = body
+    if (not isinstance(data, dict) or data.get("mode") not in ("auto","plate","calendar","box")
+            or type(data.get("limit")) is not int or data["limit"] not in (8,24,48)):
+        if body is None:
+            return defaults
+        raise ValueError("请检查工作台视图与最近记录范围")
+    result = {"mode": data["mode"], "limit": data["limit"]}
+    if body is not None:
+        connection.execute(
+            "INSERT INTO workspace_preferences(key,value) VALUES ('dashboard',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (encode(result),))
     return result
 
 

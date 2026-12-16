@@ -18,11 +18,13 @@ matplotlib.use("Agg")
 import desktop_storage
 import server
 import webview
+from webview.window import FixPoint
 from webview_runtime import ensure_runtime, WebViewRuntimeError
 
 TITLE = "实验登记本"
 FOLDER = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 RESOURCES = Path(getattr(sys, "_MEIPASS", FOLDER))
+MIN_SIZE = (680, 460)
 
 
 def message(text: str, style: int = 0x10) -> int:
@@ -113,6 +115,48 @@ class DesktopDialogs:
     def _same_window(self):
         return bool(self._window) and self._window.get_current_url().rstrip("/") == self._url
 
+    def window_control(self, action):
+        """Only the notebook in this window can request its native controls."""
+        if not self._same_window():
+            return None
+        window = self._window
+        if action == "close":
+            window.destroy()
+            return None
+        if action == "minimize":
+            window.minimize()
+            return None
+        if action == "maximize":
+            if str(window.native.WindowState) == "Maximized":
+                window.restore()
+            else:
+                # A borderless Form otherwise covers the taskbar. Determine the
+                # current screen at the point of use, including secondary displays.
+                from System import Action
+                from System.Drawing import Rectangle
+                from System.Windows.Forms import Screen
+
+                def fit():
+                    screen = Screen.FromControl(window.native)
+                    area = screen.WorkingArea
+                    window.native.MaximizedBounds = Rectangle(
+                        area.X - screen.Bounds.X, area.Y - screen.Bounds.Y, area.Width, area.Height
+                    )
+
+                window.native.Invoke(Action(fit))
+                window.maximize()
+        elif action != "state":
+            return None
+        return str(window.native.WindowState) == "Maximized"
+
+    def resize_edge(self, edge, width, height):
+        if not self._same_window() or edge not in ("n","s","e","w","ne","nw","se","sw"):
+            return
+        if type(width) is not int or type(height) is not int or str(self._window.native.WindowState) != "Normal":
+            return
+        fixed = (FixPoint.EAST if "w" in edge else FixPoint.WEST) | (FixPoint.SOUTH if "n" in edge else FixPoint.NORTH)
+        self._window.resize(max(MIN_SIZE[0], min(width, 16384)), max(MIN_SIZE[1], min(height, 16384)), fixed)
+
     def pick_export_directory(self):
         if not self._same_window():
             return None
@@ -141,6 +185,16 @@ class DesktopDialogs:
             file_types=("所有文件 (*.*)",),
         )
         return [str(path) for path in chosen] if chosen else []
+
+
+def create_desktop_window(url, title=TITLE, *, hidden=False, width=1280, height=860):
+    webview.settings["DRAG_REGION_DIRECT_TARGET_ONLY"] = True
+    dialogs = DesktopDialogs(url)
+    dialogs._window = webview.create_window(
+        title, url, width=width, height=height, min_size=MIN_SIZE, js_api=dialogs, hidden=hidden,
+        frameless=True, easy_drag=False, background_color="#111216" if server.initial_theme()=="graphite-dark" else "#ECECEE",
+    )
+    return dialogs._window
 
 
 def configure_data(data_dir):
@@ -193,8 +247,7 @@ def main() -> None:
                     thread.start()
                     try:
                         print(f"Lab Bench listening at {url}", flush=True)
-                        dialogs = DesktopDialogs(url)
-                        dialogs._window = webview.create_window(TITLE, url, width=1280, height=860, js_api=dialogs)
+                        create_desktop_window(url)
                         webview.start(gui="edgechromium", icon=str(server.STATIC / "app.ico"))
                     finally:
                         httpd.shutdown()

@@ -14,8 +14,8 @@ const COLUMNS = [
   ["arrival_date", "到货", false],
   ["open_date", "开封", false],
   ["quantity_note", "数量", false],
-  ["expiry_date", "有效期", false],
-  ["stock", "库存", false],
+  ["expiry_date", "有效期", true],
+  ["stock", "库存", true],
   ["supplier", "供应商", false],
   ["cas_no", "CAS", false],
 ];
@@ -152,10 +152,6 @@ function pill(value) {
   const tone = ok.includes(value) ? "ok" : warn.includes(value) ? "warn" : bad.includes(value) ? "bad" : "";
   return `<span class="pill ${tone}">${esc(value || "—")}</span>`;
 }
-function reagentExpired(item) {
-  const expiry = String(item?.expiry_date || "").slice(0, 10);
-  return expiry.length === 10 && expiry < today();
-}
 function statusChoices() {
   return state.reagentStatus?.length ? state.reagentStatus : STATUSES;
 }
@@ -234,9 +230,12 @@ const BUSY_ACTS = new Set([
   "save-assay", "save-assay-draft", "run-elisa", "run-bca", "run-wb", "run-animal",
   "write-bca", "run-balance", "extract-protein", "harvest-cells", "save-sop",
   "save-box", "commit-box-move", "clear-box-lot", "bind-elisa-readings",
+  "delete-project", "delete-group", "delete-material", "delete-workflow", "delete-run",
+  "delete-record", "delete-reagent", "delete-bottle", "delete-sop",
 ]);
 async function withBusy(node, work) {
   if (!node || node.dataset.busy === "1") return;
+  const restoreFocus = document.activeElement === node;
   node.dataset.busy = "1";
   node.disabled = true;
   const spinner = document.createElement("span");
@@ -249,6 +248,7 @@ async function withBusy(node, work) {
       spinner.remove();
       node.disabled = false;
       delete node.dataset.busy;
+      if (restoreFocus && document.activeElement === document.body) node.focus({preventScroll:true});
     }
   }
 }
@@ -281,22 +281,17 @@ function navIcon(name) {
   return window.LabIcons?.icon(name, 16) || "";
 }
 function syncNav() {
-  const projectId = state.project?.project.id;
-  $("#side-nav").innerHTML = `
-    <div class="nav-label">工作区</div>
-    <button type="button" data-nav="dashboard" class="${state.view === "dashboard" ? "active" : ""}">${navIcon("grid")}<span>项目工作台</span></button>
-    <div class="nav-label">实验室资产</div>
-    <button type="button" data-nav="ledger" class="${state.view === "ledger" ? "active" : ""}">${navIcon("flask")}<span>试剂台账</span>${attentionCount() ? `<span class="nav-badge">${attentionCount()}</span>` : ""}</button>
-    <button type="button" data-nav="boxes" class="${state.view === "boxes" ? "active" : ""}">${navIcon("box")}<span>冻存盒位置</span></button>
-    <button type="button" data-nav="sops" class="${state.view === "sops" ? "active" : ""}">${navIcon("book")}<span>SOP 方案库</span></button>
-    ${state.view !== "dashboard" && state.projects.length ? `<div class="nav-label">项目快切</div>
-    <div class="nav-sub">${state.projects.map(item => `<button type="button" data-act="open-project" data-id="${item.id}" class="${item.id===projectId?"active":""}" title="${esc(item.title)}">${navIcon("folder")}<span>${esc(item.title)}</span></button>`).join("")}</div>` : ""}
-    <div class="nav-label">系统</div>
-    <button type="button" data-nav="settings" class="${state.view === "settings" ? "active" : ""}">${navIcon("sliders")}<span>选项与数据</span></button>
-    <a id="release-update-hint" href="${RELEASES_PAGE}" target="_blank" rel="noopener noreferrer" hidden></a>`;
+  const active = state.project ? "dashboard" : state.view;
+  document.body.dataset.view = state.view;
+  document.querySelectorAll(".app-header [data-nav]").forEach(button => {
+    const current = button.dataset.nav === active;
+    button.classList.toggle("active", current);
+    if (current) button.setAttribute("aria-current", state.project ? "location" : "page");
+    else button.removeAttribute("aria-current");
+  });
+  updateNavBadge();
+  $("#release-update-hint").href = RELEASES_PAGE;
   refreshReleaseWidgets();
-  const active = $("#side-nav .nav-sub .active");
-  if (active) active.parentElement.scrollTop = active.offsetTop - active.parentElement.offsetTop;
 }
 async function refreshStockViews() {
   await refreshLists();
@@ -341,41 +336,83 @@ function saveLedgerFilters() {
   if (!$("#ledger-search")) return;
   state.ledgerFilters = Object.fromEntries(["ledger-search","filter-category","filter-storage","filter-status"].map((id) => [id, $("#"+id)?.value || ""]));
 }
+const ledgerWarnings = {
+  expired:"已过期", expiring:"30 天内到期", low:"低库存", opened:"开封超期",
+};
+function closeLedgerMenuOutside(event) {
+  if (state.view !== "ledger") return;
+  const menu = $(".ledger-menu[open]");
+  if (menu && !menu.contains(event.target)) menu.open = false;
+}
 function renderLedger() {
   const saved = columnState();
+  if (!COLUMNS.some(([id]) => saved[id])) saved.name = true;
+  const expanded = Boolean(state.ledgerQuery || Object.values(state.ledgerFilters || {}).some(Boolean));
   main().innerHTML = `
-    <div class="page-head">
-      <div>
-        <h1>试剂台账</h1>
-      </div>
+    <div class="page-head ledger-title">
+      <div class="ledger-heading"><h1>试剂台账</h1><span id="ledger-total" aria-live="polite"></span></div>
       <div class="row">
-        <button type="button" class="btn-ghost small" data-act="ledger-template">下载模板</button>
-        <button type="button" class="btn-secondary small" data-act="ledger-import">批量导入</button>
-        <button type="button" class="btn-secondary small" data-act="ledger-export" data-format="csv">全表 CSV</button>
-        <button type="button" class="btn-secondary small" data-act="ledger-export" data-format="xlsx">全表 Excel</button>
+        <details class="ledger-menu" name="ledger-tools">
+          <summary class="btn-secondary">导入与导出 ${navIcon("chevron-right")}</summary>
+          <div class="ledger-popup card">
+            <button type="button" data-act="ledger-import">${navIcon("upload")} 批量导入</button>
+            <button type="button" data-act="ledger-template">${navIcon("download")} 下载导入模板</button>
+            <hr>
+            <button type="button" data-act="ledger-export" data-format="csv">${navIcon("download")} 导出全表 CSV</button>
+            <button type="button" data-act="ledger-export" data-format="xlsx">${navIcon("download")} 导出全表 Excel</button>
+          </div>
+        </details>
+        <button type="button" class="btn" data-act="new-reagent">${navIcon("plus")} 登记试剂</button>
       </div>
     </div>
     <section class="card stack" id="ledger-card">
-      <div class="filters">
-        <details class="col-menu">
-          <summary>显示</summary>
-          <div class="col-panel">
-            ${COLUMNS.map(([id, label]) => `<label><input type="checkbox" data-col="${id}" ${saved[id] ? "checked" : ""}>${label}</label>`).join("")}
-          </div>
-        </details>
+      <div class="ledger-controls">
+        <div class="ledger-alerts" role="group" aria-label="按库存与效期预警筛选">
+          <span class="ledger-quiet" hidden></span>
+          ${Object.entries({"":"全部",attention:"需关注",...ledgerWarnings}).map(([id, label]) =>
+            `<button type="button" data-act="ledger-alert" data-alert="${id}" aria-pressed="${state.ledgerAlert === id}">${label}${id ? ` <span data-alert-count="${id}">0</span>` : ""}</button>`).join("")}
+        </div>
+        <div class="row">
+          <button type="button" class="btn-ghost small" id="ledger-refine" aria-expanded="${expanded}" aria-controls="ledger-filters">${navIcon("sliders")} 筛选<span id="ledger-filter-count"></span></button>
+          <details class="ledger-menu" name="ledger-tools">
+            <summary class="btn-ghost small">${navIcon("layers")} 显示列</summary>
+            <div class="ledger-popup ledger-columns card">
+              ${COLUMNS.map(([id, label]) => `<label><input type="checkbox" data-col="${id}" ${saved[id] ? "checked" : ""}>${label}</label>`).join("")}
+            </div>
+          </details>
+        </div>
+      </div>
+      <div id="ledger-filters" ${expanded ? "" : "hidden"}>
+        <label>关键词<input id="ledger-search" type="search" value="${esc(state.ledgerQuery)}" placeholder="名称、货号、批号、基因、CAS、位置" autocomplete="off"></label>
         <label>分类<select id="filter-category">${options([{ value: "", label: "全部" }, ...optLabels("reagent_categories", CATEGORIES).map((item) => ({ value: item, label: item }))], "")}</select></label>
         <label>保存条件<select id="filter-storage">${options([{ value: "", label: "全部" }, ...optLabels("storage_conditions", STORAGES).map((item) => ({ value: item, label: item }))], "")}</select></label>
         <label>状态<select id="filter-status">${options([{ value: "", label: "全部" }, ...statusChoices().map((item) => ({ value: item, label: item }))], "")}</select></label>
-        <label class="search-label">搜索<input id="ledger-search" value="${esc(state.ledgerQuery)}" placeholder="名称、货号、批号、基因、CAS、位置" autocomplete="off"></label>
-        <button type="button" class="btn-ghost" data-act="clear-ledger">清空筛选</button>
+        <button type="button" class="btn-ghost" data-act="clear-ledger">重置筛选</button>
       </div>
-      <div class="row ledger-alerts">
-        ${[["attention", "需关注"], ["expiring", "30 天内过期"], ["expired", "已过期"], ["low", "低于最低库存"], ["opened", "开封超期"]].map(([id, label]) =>
-          `<button type="button" class="btn-ghost small ${state.ledgerAlert === id ? "active" : ""}" data-act="ledger-alert" data-alert="${id}">${label} <span data-alert-count="${id}">0</span></button>`).join("")}
-        <span class="right help" id="ledger-total"></span>
-      </div>
-      <div class="table-wrap"><table><thead id="ledger-head"></thead><tbody id="ledger-body"></tbody></table></div>
+      <div class="table-wrap"><table aria-label="试剂明细"><thead id="ledger-head"></thead><tbody id="ledger-body"></tbody></table></div>
     </section>`;
+  const filters = $("#ledger-filters");
+  const refine = $("#ledger-refine");
+  refine.addEventListener("click", () => {
+    filters.hidden = !filters.hidden;
+    refine.setAttribute("aria-expanded", String(!filters.hidden));
+    if (!filters.hidden) $("#ledger-search").focus();
+  });
+  // A label loses focus on pointer-down, before its checkbox receives the click.
+  // A single shared listener on the persistent document handles outside presses and tabs.
+  document.addEventListener("pointerdown", closeLedgerMenuOutside);
+  document.addEventListener("focusin", closeLedgerMenuOutside);
+  main().querySelectorAll(".ledger-menu").forEach(menu => {
+    menu.addEventListener("keydown", event => {
+      if (event.key === "Escape" && menu.open) {
+        menu.open = false;
+        menu.querySelector("summary").focus();
+      }
+    });
+    menu.addEventListener("click", event => {
+      if (event.target.closest("[data-act]")) menu.open = false;
+    });
+  });
   renderLedgerHead();
   Object.entries(state.ledgerFilters || {}).forEach(([id,value]) => { if ($("#"+id)) $("#"+id).value = value; });
   renderLedgerRows();
@@ -383,10 +420,9 @@ function renderLedger() {
 function attentionCount() {
   return visibleReagents().filter((item) => reagentAlerts(item).length).length;
 }
-function updateNavBadge() {
+function updateNavBadge(count = attentionCount()) {
   const button = document.querySelector("[data-nav=ledger]");
   if (!button) return;
-  const count = attentionCount();
   let badge = button.querySelector(".nav-badge");
   if (!count) {
     if (badge) badge.remove();
@@ -398,19 +434,6 @@ function updateNavBadge() {
     button.append(badge);
   }
   badge.textContent = String(count);
-}
-function refreshAlertCounts() {
-  const counts = { attention: 0, expiring: 0, expired: 0, low: 0, opened: 0 };
-  for (const item of visibleReagents()) {
-    const flags = reagentAlerts(item);
-    if (flags.length) counts.attention += 1;
-    for (const flag of flags) counts[flag] += 1;
-  }
-  for (const [key, count] of Object.entries(counts)) {
-    const node = document.querySelector(`[data-alert-count="${key}"]`);
-    if (node) node.textContent = String(count);
-  }
-  updateNavBadge();
 }
 function fieldsForCategory(label) {
   const schema = state.reagentSchema || {};
@@ -437,40 +460,48 @@ function reagentFormHtml() {
   const storageLabels = optLabels("storage_conditions", STORAGES);
   const units = optLabels("quantity_units", UNITS);
   return `<form class="stack" id="reagent-form">
-        <div class="row">
-          <h2 id="reagent-title" style="margin:0">新试剂</h2>
+        <div class="sheet-head row">
+          <h2 id="reagent-title">新试剂</h2>
           <button type="button" class="btn small right" data-act="save-reagent">登记</button>
+          <button type="button" class="icon-close" data-act="close-sheet" aria-label="关闭">×</button>
         </div>
-        <label>名称<input name="name" required></label>
         <div class="grid-2">
+          <label>名称<input name="name" required></label>
           <label>分类<select name="category" id="reagent-category">${options(optLabels("reagent_categories", CATEGORIES).map((item) => ({ value: item, label: item })), optLabels("reagent_categories", CATEGORIES)[0])}</select></label>
-          <label>保存条件<select name="storage">${options(storageLabels.map((item) => ({ value: item, label: item })), storageLabels.includes("-20℃") ? "-20℃" : storageLabels[0])}</select></label>
+        </div>
+        <div class="grid-3">
+          <label>品牌<input name="brand"></label>
+          <label>货号<input name="catalog_no"></label>
+          <label>批号<input name="lot"></label>
         </div>
         <div id="reagent-kind-fields"></div>
-        <div>
-          <span class="help">实验用途，可多选</span>
+        <div class="row reagent-section"><h3>库存与效期</h3>
+          <label class="check right"><input type="checkbox" name="light_protect" value="1">避光</label>
+        </div>
+        <div class="grid-2">
+          <label>保存条件<select name="storage">${options(storageLabels.map((item) => ({ value: item, label: item })), storageLabels.includes("-20℃") ? "-20℃" : storageLabels[0])}</select></label>
+          <label>位置<input name="location"></label>
+          <label>库存<span class="qty-pair"><input name="stock_qty" type="number" min="0" step="any"><select name="stock_unit" aria-label="库存单位">${unitOptions(units.includes("μL") ? "μL" : units[0], units)}</select></span></label>
+          <label>最低库存<input name="min_qty" type="number" min="0" step="any"></label>
+          <label>数量备注<input name="quantity_note" placeholder="1 盒"></label>
+          <label>状态<select name="status">${options(statusChoices().map((item) => ({ value: item, label: item })), "未开封")}</select></label>
+          <label>到货日期<input type="date" name="arrival_date"></label>
+          <label>有效期<input name="expiry_date" type="date"></label>
+          <label>开封日期<input type="date" name="open_date"></label>
+          <label>开封后有效天数<input name="open_shelf_days" type="number" min="0" step="1"></label>
+        </div>
+        <div id="bottle-slot"></div>
+        <div class="reagent-section">
+          <h3>实验用途 <span class="help">可多选</span></h3>
           <div class="use-chips">${useChoices().map((item) => `<button type="button" class="use-chip" data-act="toggle-use" data-use="${esc(item.value)}" aria-pressed="false">${esc(item.label)}</button><input type="checkbox" name="uses" value="${esc(item.value)}" hidden>`).join("")}</div>
         </div>
         <div class="grid-2">
-          <label>品牌<input name="brand"></label>
-          <label>货号<input name="catalog_no"></label>
+          <label>使用效果<select name="effect">${options(EFFECTS.map((item) => ({ value: item, label: item })), "尚未使用")}</select></label>
+          <label>效果备注<input name="effect_note"></label>
         </div>
-        <div class="grid-2">
-          <label>批号<input name="lot"></label>
-          <label>位置<input name="location"></label>
-        </div>
-        <div class="grid-3">
-          <label>库存<span class="qty-pair"><input name="stock_qty" type="number" min="0" step="any"><select name="stock_unit">${unitOptions(units.includes("μL") ? "μL" : units[0], units)}</select></span></label>
-          <label>最低库存<input name="min_qty" type="number" min="0" step="any"></label>
-          <label>有效期<input name="expiry_date" type="date"></label>
-        </div>
-        <div class="grid-2">
-          <label>到货<input type="date" name="arrival_date"></label>
-          <label>开封<input type="date" name="open_date"></label>
-        </div>
-        <label class="check"><input type="checkbox" name="light_protect" value="1">避光</label>
+        <label>其他信息<textarea name="extra_info"></textarea></label>
         <details class="form-more">
-          <summary>更多信息（采购 / 安全 / 附件）</summary>
+          <summary>采购、安全与附件</summary>
           <div class="stack">
             <div class="grid-2">
               <label>供应商<input name="supplier"></label>
@@ -482,27 +513,16 @@ function reagentFormHtml() {
             </div>
             <div class="grid-2">
               <label>CAS<input name="cas_no"></label>
-              <label>开封后有效天数<input name="open_shelf_days" type="number" min="0" step="1"></label>
+              <label>危险性<input name="hazard" placeholder="易燃、腐蚀"></label>
             </div>
-            <label>危险性<input name="hazard" placeholder="易燃、腐蚀"></label>
             <label>附件路径，每行一个<textarea name="attachments_text" placeholder="D:\\lab\\coa.pdf"></textarea></label>
           </div>
         </details>
-        <div class="grid-2">
-          <label>数量备注<input name="quantity_note" placeholder="1 盒"></label>
-          <label>状态<select name="status">${options(statusChoices().map((item) => ({ value: item, label: item })), "未开封")}</select></label>
-        </div>
-        <div class="grid-2">
-          <label>使用效果<select name="effect">${options(EFFECTS.map((item) => ({ value: item, label: item })), "尚未使用")}</select></label>
-          <label>效果备注<input name="effect_note"></label>
-        </div>
-        <label>其他信息<textarea name="extra_info"></textarea></label>
-        <div id="bottle-slot"></div>
         <div id="reagent-usage"></div>
-        <div class="row">
-          <button type="button" class="btn-ghost" data-act="new-reagent">清空</button>
+        <div class="row reagent-section">
+          <button type="button" class="btn-ghost" data-act="clear-reagent">清空表单</button>
           <button type="button" class="btn-ghost" id="copy-reagent" data-act="copy-reagent" hidden>复制为新试剂</button>
-          <button type="button" class="btn-danger" id="delete-reagent" data-act="delete-reagent" hidden>删除</button>
+          <button type="button" class="btn-danger right" id="delete-reagent" data-act="delete-reagent" hidden>删除</button>
         </div>
       </form>`;
 }
@@ -561,8 +581,9 @@ function assignField(name, value) {
   const input = field(name);
   if (input) input.value = value ?? "";
 }
-function fillReagent(item) {
+function fillReagent(item, copying = false) {
   $("#reagent-form").reset();
+  $("#sheet-body").scrollTop = 0;
   $("#reagent-title").textContent = item ? "编辑试剂" : "新试剂";
   $("#delete-reagent").hidden = !item;
   $("#copy-reagent").hidden = !item;
@@ -583,10 +604,10 @@ function fillReagent(item) {
   field("light_protect").checked = Boolean(item.light_protect);
   assignField("attachments_text", (item.attachments || []).join("\n"));
   const more = $("#reagent-form")?.querySelector(".form-more");
-  if (more) more.open = ["supplier", "price", "purchaser", "owner", "cas_no", "hazard", "open_shelf_days"].some((name) => item[name]) || (item.attachments || []).length > 0;
+  if (more) more.open = ["supplier", "price", "purchaser", "owner", "cas_no", "hazard"].some((name) => item[name]) || (item.attachments || []).length > 0;
   const extra = item.extra || {};
   for (const def of fieldsForCategory(item.category)) assignField(def.name, item[def.name] ?? extra[def.name]);
-  window.LabLedger?.paint(item);
+  window.LabLedger?.paint(copying ? null : item);
 }
 async function loadReagentUsage(id) {
   const box = $("#reagent-usage");
@@ -616,15 +637,7 @@ function cellOf(item, id) {
     if (item.stock_qty === null || item.stock_qty === undefined || item.stock_qty === "") return "—";
     return esc(`${num(item.stock_qty)} ${item.stock_unit || ""}`.trim());
   }
-  if (id === "expiry_date") {
-    if (!item.expiry_date) return "—";
-    return `${esc(item.expiry_date)}${reagentExpired(item) ? ` ${pill("已过期")}` : ""}`;
-  }
-  if (id === "status") {
-    const marker = reagentExpired(item) && item.status !== "已过期" ? pill("已过期") : "";
-    return pill(item.status) + marker;
-  }
-  if (id === "effect") return pill(item[id]);
+  if (id === "status" || id === "effect") return pill(item[id]);
   return esc(item[id] || "—");
 }
 const SORTABLE_COLUMNS = new Set(["name", "category", "storage", "expiry_date", "stock", "arrival_date"]);
@@ -636,32 +649,69 @@ function ledgerSortValue(item, key) {
   }
   return String(item[key] || "");
 }
-function renderLedgerHead() {
+function ledgerColumns() {
+  // Older preferences could hide every column. Keep the table operable in that case.
   const columns = visibleColumns();
+  return columns.length ? columns : [COLUMNS[0]];
+}
+function renderLedgerHead() {
+  const columns = ledgerColumns();
   const head = $("#ledger-head");
   if (!head) return;
+  const checkboxes = document.querySelectorAll(".ledger-columns [data-col]");
+  checkboxes.forEach(node => {
+    node.checked = columns.some(([id]) => id === node.dataset.col);
+    node.disabled = node.checked && columns.length === 1;
+  });
   head.innerHTML = `<tr>${columns.map(([id, label]) => {
-    if (!SORTABLE_COLUMNS.has(id)) return `<th>${label}</th>`;
+    if (!SORTABLE_COLUMNS.has(id)) return `<th scope="col">${label}</th>`;
     const active = state.ledgerSort?.key === id;
-    const mark = active ? (state.ledgerSort.dir === "asc" ? " ↑" : " ↓") : "";
-    return `<th><button type="button" class="th-sort" data-act="sort-ledger" data-sort="${id}">${label}${mark}</button></th>`;
+    const asc = state.ledgerSort?.dir === "asc";
+    const order = active ? (asc ? "ascending" : "descending") : "none";
+    return `<th scope="col" aria-sort="${order}"><button type="button" class="th-sort" data-act="sort-ledger" data-sort="${id}">${label}<span aria-hidden="true">${active ? (asc ? "↑" : "↓") : "↕"}</span></button></th>`;
   }).join("")}</tr>`;
 }
 function renderLedgerRows() {
   const body = $("#ledger-body");
   if (!body) return;
-  const columns = visibleColumns();
+  const columns = ledgerColumns();
   const category = $("#filter-category")?.value || "";
   const storage = $("#filter-storage")?.value || "";
   const status = $("#filter-status")?.value || "";
   const query = $("#ledger-search")?.value ?? state.ledgerQuery;
   state.ledgerQuery = query;
-  const list = visibleReagents().filter((item) =>
-    (!category || item.category === category)
-    && (!storage || item.storage === storage)
-    && (!status || item.status === status)
-    && reagentMatches(item, query)
-    && (!state.ledgerAlert || (state.ledgerAlert === "attention" ? reagentAlerts(item).length > 0 : reagentAlerts(item).includes(state.ledgerAlert))));
+  saveLedgerFilters();
+  const activeFilters = [query.trim(), category, storage, status].filter(Boolean).length;
+  $("#ledger-filter-count").textContent = activeFilters ? String(activeFilters) : "";
+  const all = visibleReagents();
+  const list = [];
+  const alerts = new Map();
+  const counts = {attention:0, expired:0, expiring:0, low:0, opened:0};
+  const day = new Date();
+  // A reagent can match multiple warnings. Count it once for the combined view.
+  for (const item of all) {
+    const flags = reagentAlerts(item, day);
+    if (flags.length) alerts.set(item.id, flags);
+    if ((category && item.category !== category) || (storage && item.storage !== storage) ||
+        (status && item.status !== status) || !reagentMatches(item, query)) continue;
+    if (flags.length) counts.attention++;
+    for (const flag of flags) counts[flag]++;
+    if (!state.ledgerAlert || (state.ledgerAlert === "attention" ? flags.length : flags.includes(state.ledgerAlert))) {
+      list.push(item);
+    }
+  }
+  const quiet = !counts.attention && !state.ledgerAlert;
+  const note = $("#ledger-card .ledger-quiet");
+  note.hidden = !quiet || !list.length;
+  note.textContent = activeFilters ? "筛选范围内暂无预警" : "暂无预警";
+  document.querySelectorAll("#ledger-card [data-alert]").forEach(button => {
+    const key = button.dataset.alert;
+    const selected = state.ledgerAlert === key;
+    button.setAttribute("aria-pressed", String(selected));
+    button.hidden = quiet || (Boolean(key) && !selected && !counts[key]);
+    if (!key) return;
+    button.querySelector("[data-alert-count]").textContent = String(counts[key]);
+  });
   if (state.ledgerSort) {
     const { key, dir } = state.ledgerSort;
     list.sort((a, b) => {
@@ -674,31 +724,44 @@ function renderLedgerRows() {
       return dir === "asc" ? order : -order;
     });
   }
-  body.innerHTML = list.map((item) => `<tr class="clickable ${reagentAlerts(item).length ? "attention" : ""} ${item.id === state.reagentId ? "active" : ""}" data-act="edit-reagent" data-id="${item.id}">
-    ${columns.map(([id]) => `<td>${cellOf(item, id)}</td>`).join("")}
-  </tr>`).join("") || `<tr><td colspan="${columns.length}">没有符合筛选的试剂。</td></tr>`;
-  if ($("#ledger-total")) $("#ledger-total").textContent = `${list.length} / ${visibleReagents().length} 项`;
-  refreshAlertCounts();
+  const showsStatus = columns.some(([id]) => id === "status");
+  const empty = all.length ? "没有符合筛选的试剂。" : "还没有试剂。可以登记第一支试剂或批量导入台账。";
+  body.innerHTML = list.map(item => {
+    const flags = alerts.get(item.id) || [];
+    const warnings = flags.map(flag => ledgerWarnings[flag]).filter(label => !showsStatus || item.status !== label);
+    const warning = warnings.length ? `<span class="ledger-warning">${warnings.join(" · ")}</span>` : "";
+    return `<tr class="clickable ${flags.length ? "attention" : ""} ${item.id === state.reagentId ? "active" : ""}" data-act="edit-reagent" data-id="${item.id}">
+      ${columns.map(([id], index) => {
+        const cell = cellOf(item, id);
+        const value = index ? cell : `<button type="button" class="ledger-open" aria-label="编辑试剂 ${esc(item.name)}">${cell}</button>${warning}`;
+        return `<td data-field="${id}">${value}</td>`;
+      }).join("")}
+    </tr>`;
+  }).join("") || `<tr><td class="ledger-empty" colspan="${columns.length}">${empty}</td></tr>`;
+  $("#ledger-total").textContent = activeFilters || state.ledgerAlert ? `${list.length} / ${all.length} 项` : `${all.length} 项`;
+  updateNavBadge(alerts.size);
 }
 
 function renderProject() {
   const project = state.project.project;
   main().innerHTML = `
-    <div class="project-hero">
-      <div>
-        <div class="instrument-code">PROJECT　/　${String(project.id).padStart(3,"0")}</div>
+    <div class="project-heading">
+      <div class="project-identity">
+        <div class="project-meta"><span class="mono">#${String(project.id).padStart(3,"0")}</span> ${esc(project.project_type)}</div>
         <h1>${esc(project.title)}</h1>
-        <p class="help">${esc([project.project_type, project.note].filter(Boolean).join(" · "))}</p>
+        ${project.note ? `<p class="help">${esc(project.note)}</p>` : ""}
       </div>
-      <button type="button" class="hero-more" data-act="project-options">项目管理</button>
-    </div>
-    <div class="steps">
-      ${[["overview", "总览"], ["groups", "分组"], ["samples", "材料与冻存"], ["studies", "实验记录"]].map(([id, label]) =>
-        `<button type="button" data-act="section" data-section="${id}" class="${state.section === id ? "active" : ""}">${label}</button>`).join("")}
+      <nav class="project-sections" aria-label="项目分区">
+        ${[["overview", "概览"], ["groups", "分组"], ["samples", "样本与材料"], ["studies", "实验记录"]].map(([id, label]) =>
+          `<button type="button" data-act="section" data-section="${id}" ${state.section === id ? 'class="active" aria-current="page"' : ""}>${label}</button>`).join("")}
+      </nav>
+      <button type="button" class="project-options" data-act="project-options" aria-label="项目管理" title="项目管理">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg>
+      </button>
     </div>
     <div id="section"></div>`;
   const node = $("#section");
-  if (state.section === "overview") node.innerHTML = `<div id="overview-root"><p class="help">正在整理时间线…</p></div>`;
+  if (state.section === "overview") node.innerHTML = '<div id="overview-root"></div>';
   else if (state.section === "groups") node.innerHTML = groupsSection();
   else if (state.section === "samples") node.innerHTML = samplesSection();
   else node.innerHTML = studiesSection();
@@ -709,57 +772,70 @@ function renderProject() {
 }
 function groupsSection() {
   const {groups} = window.LabGroups.projectIndex(state.project);
-  return `<section class="card stack">
-    <h2>项目分组</h2>
-    <div class="cards group-hub">${Array.from(groups,([key,g])=>`<article class="card stack">
-      <strong>${esc(g.label)}</strong>
-      <div class="row">${[["board","样本",g.samples],["inventory","在库",g.lots],["studies","实验",g.studies]].map(([mode,label,items])=>
-        `<button type="button" class="btn-secondary" data-act="group-jump" data-group="${key}" data-mode="${mode}"><b>${items.length}</b> ${label}</button>`).join("")}</div>
-      </article>`).join("") || '<p class="help">添加分组后，可从这里查看每组的样本、库存和实验。</p>'}</div>
-    <h2>分组设置</h2>
-    <p class="help">样本入库前先定分组。短码会写在样本上，例如 T、C。</p>
-    <div class="row">
-      <label>名称<input id="group-name" placeholder="处理"></label>
-      <label>短码<input id="group-code" placeholder="T"></label>
-      <label>因子<input id="factor-key-1" placeholder="处理"></label>
-      <label>值<input id="factor-val-1" placeholder="HFD"></label>
-      <label>因子<input id="factor-key-2" placeholder="剂量"></label>
-      <label>值<input id="factor-val-2" placeholder="50mg/kg"></label>
-      <label>因子<input id="factor-key-3" placeholder="时间点"></label>
-      <label>值<input id="factor-val-3" placeholder="12w"></label>
-      <button type="button" class="btn" data-act="add-group">添加分组</button>
-    </div>
-    <table><thead><tr><th>短码</th><th>名称</th><th>因子</th><th></th></tr></thead>
-    <tbody>${state.project.groups.map((item) => `<tr><td>${esc(item.code || "—")}</td><td>${esc(item.name)}</td><td>${esc(Object.entries(item.factors || {}).map(([key, value]) => `${key}:${value}`).join("；") || "—")}</td>
-      <td><button type="button" class="btn-danger small" data-act="delete-group" data-id="${item.id}">删除</button></td></tr>`).join("")
-      || `<tr><td colspan="4">还没有分组。</td></tr>`}</tbody></table>
+  const saved = new Map(state.project.groups.map(g=>[String(g.id),g]));
+  const factors = [["处理","HFD"],["剂量","50 mg/kg"],["时间点","12 周"]];
+  return `<section class="card stack project-groups">
+    <details class="group-create" ${saved.size ? "" : "open"}>
+      <summary>新建分组</summary>
+      <div class="group-fields">
+        <label>名称<input id="group-name" placeholder="处理组"></label>
+        <label>短码<input id="group-code" placeholder="T"></label>
+        <p class="help">短码用于生成样本编号，例如 T1、T2。分组因子可选填。</p>
+      </div>
+      <div class="group-factors">${factors.map(([key,value],i)=>`
+        <div>
+          <label>因子 ${i+1}<input id="factor-key-${i+1}" placeholder="${key}"></label>
+          <label>取值<input id="factor-val-${i+1}" placeholder="${value}"></label>
+        </div>`).join("")}
+      </div>
+      <button type="button" class="btn" data-act="add-group">保存分组</button>
+    </details>
+    ${groups.size ? `<div class="cards group-hub">${Array.from(groups,([key,g])=>{
+      const item = saved.get(key);
+      const values = Object.entries(item?.factors || {}).map(([name,value])=>`${name} ${value}`).join(" · ");
+      return `<article class="stack">
+        <div class="group-heading"><h2>${esc(g.label)}</h2>
+          ${item ? `<button type="button" class="btn-ghost small" data-act="delete-group" data-id="${item.id}" aria-label="删除分组 ${esc(g.label)}"
+            ${g.samples.length ? 'disabled title="已关联样本，无法删除"' : 'title="删除分组"'}>${window.LabIcons.icon("trash")}</button>` : ""}
+        </div>
+        ${values ? `<p class="help">${esc(values)}</p>` : ""}
+        <div class="group-links">${[["board","样本",g.samples],["inventory","在库批次",g.lots],["studies","实验",g.studies]].map(([mode,label,items])=>
+          `<button type="button" data-act="group-jump" data-group="${esc(key)}" data-mode="${mode}"><b>${items.length}</b> ${label}</button>`).join("")}</div>
+      </article>`;
+    }).join("")}</div>` : ""}
   </section>`;
 }
 function samplesSection() {
   const types = state.project.material_types;
-  return `<div class="stack" id="stock-workspace">
+  const assigned = new Set(types.map(item=>String(item.code || "").toLowerCase()));
+  const templates = (state.options?.material_templates || []).filter(item=>!assigned.has(String(item.code || "").toLowerCase()));
+  return `<div class="card stack" id="stock-workspace">
     <div class="row stock-switch" role="group" aria-label="样本视图">
       ${[["inventory","批次清单"],["board","样本卡片"],["batch","批量入库"],["single","单个入库"],["import","导入清单"],["types","材料种类"]].map(([id,text]) =>
         `<button type="button" class="btn-ghost small" data-stock-mode="${id}">${text}</button>`).join("")}
     </div>
-    <section class="card stack" data-stock-page="inventory" id="inventory-slot"></section>
-    <section class="card stack" data-stock-page="import" id="sample-import-slot" hidden></section>
-    <section class="card stack" data-stock-page="types" hidden>
-      <h2>生物材料种类</h2>
-      <p class="help">短码接在样本编号后面。全血用 b，则 T1 的全血编号是 T1b。同一种材料再次入库会变成 T1b-2。</p>
-      <div class="checks">${(state.options?.material_templates || []).map((item) => `<label class="check"><input type="checkbox" data-template data-name="${esc(item.name)}" data-code="${esc(item.code)}">${esc(item.name)} · ${esc(item.code)}</label>`).join("")}</div>
-      <div class="row"><button type="button" class="btn-ghost" data-act="add-templates">从模板添加</button></div>
-      <div class="row">
-        <label>名称<input id="material-name" placeholder="全血"></label>
+    <section class="stack" data-stock-page="inventory" id="inventory-slot"></section>
+    <section class="stack" data-stock-page="import" id="sample-import-slot" hidden></section>
+    <section class="stack" data-stock-page="types" hidden>
+      <div class="row assigned-materials">
+        <h2>已添加</h2>
+        ${types.map((item) => `<span class="pill">${esc(item.name)} · ${esc(item.code)}
+          <button type="button" data-act="delete-material" data-id="${item.id}" title="移除种类" aria-label="移除 ${esc(item.name)}">×</button></span>`).join("") || '<span class="help">从下方模板选择，或自定义材料种类。</span>'}
+      </div>
+      <div class="row custom-material">
+        <label>自定义名称<input id="material-name" placeholder="全血"></label>
         <label>短码<input id="material-code" placeholder="b"></label>
         <button type="button" class="btn" data-act="add-material">添加种类</button>
+        <p class="help">短码接在样本编号后面。例如 T1 的全血是 T1b，再次入库为 T1b-2。</p>
       </div>
-      <div class="row">${types.map((item) => `<span class="pill">${esc(item.name)} · ${esc(item.code)}
-        <button type="button" data-act="delete-material" data-id="${item.id}" style="border:0;background:transparent;color:inherit">×</button></span>`).join("") || `<span class="help">先添加全血、血清这类材料。</span>`}</div>
+      ${templates.length ? `<details class="material-templates" open>
+        <summary>可用模板 · ${templates.length}</summary>
+        <div class="checks">${templates.map((item) => `<label class="check"><input type="checkbox" data-template data-name="${esc(item.name)}" data-code="${esc(item.code)}">${esc(item.name)} · ${esc(item.code)}</label>`).join("")}</div>
+        <button type="button" class="btn-secondary" data-act="add-templates">添加所选模板</button>
+      </details>` : ""}
     </section>
-    <section class="card stack" data-stock-page="batch" hidden>
-      <h2>批量入库</h2>
-      <p class="help">同一分组、同一种材料一次入库。起止编号会写成 T1、T2 这样的列表，也可以直接粘贴 T1-T40。已有编号只会追加材料。</p>
+    <section class="stack" data-stock-page="batch" hidden>
+      <p class="help">填写起止编号并生成列表，或直接粘贴 T1-T40。同批样本使用相同的分组和材料。</p>
       <div class="grid-3">
         <label>分组<select id="batch-group">${options(state.project.groups.map((item) => ({ value: item.id, label: `${item.code || ""} ${item.name}`.trim() })), "", "选择")}</select></label>
         <label>前缀<input id="batch-prefix" placeholder="T"></label>
@@ -770,15 +846,16 @@ function samplesSection() {
       </div>
       <label>编号<textarea id="batch-codes" placeholder="T1-T40&#10;或每行一个编号"></textarea></label>
       <p class="help" id="batch-count">还没有编号</p>
-      <p class="help">下面的个体信息会写到这次新建的每个样本上。已经在库的编号只追加材料，除非这里填了内容。</p>
-      <div id="batch-profile">${profileFields()}</div>
+      <details class="profile-extra"><summary>统一填写个体信息（选填）</summary>
+        <p class="help">以下信息将用于本批所有样本。已有编号在留空时只追加材料。</p>
+        <div id="batch-profile">${profileFields()}</div>
+      </details>
       <div id="batch-lines">${stockLine().replace("stock-line", "batch-line")}</div>
       <label>放入冻存盒（空位顺排）<select id="batch-box"><option value="">不放</option></select></label>
       <div class="row"><button type="button" class="btn-ghost" data-act="add-batch-line">再加一种材料</button>
         <button type="button" class="btn" data-act="save-batch">批量入库</button></div>
     </section>
-    <section class="card stack" data-stock-page="single" hidden>
-      <h2>单个入库</h2>
+    <section class="stack" data-stock-page="single" hidden>
       <div class="grid-3">
         <label>样本编号<input id="stock-code" placeholder="T1"></label>
         <label>分组<select id="stock-group">${options(state.project.groups.map((item) => ({ value: item.id, label: `${item.code || ""} ${item.name}`.trim() })), "", "选择")}</select></label>
@@ -789,8 +866,7 @@ function samplesSection() {
       <div class="row"><button type="button" class="btn-ghost" data-act="add-stock-line">再加一种材料</button>
         <button type="button" class="btn" data-act="save-stock">入库</button></div>
     </section>
-    <section class="card" data-stock-page="board" hidden>
-      <h2>样本与材料</h2>
+    <section data-stock-page="board" hidden>
       <div class="stack" id="sample-deck"></div>
     </section>
   </div>`;
@@ -909,12 +985,14 @@ function sampleSheet(sample) {
 }
 const STRUCTURED_WORKFLOWS = new Set(["qpcr","elisa","bca","wb","animal_study","cell_culture"]);
 function studiesSection() {
-  return `<section class="card stack">
-    <h2>实验记录</h2>
-    <p class="help">选择实验类型后可修改名称。已有实验从下方继续。</p>
-    <div class="row"><label>名称<input id="workflow-name" value="${esc(state.options?.workflow_types?.[0]?.label || "qPCR")}" data-auto-name="${esc(state.options?.workflow_types?.[0]?.label || "qPCR")}"></label>
-      <label>类型<select id="workflow-kind">${(state.options?.workflow_types || [{ id: "qpcr", label: "qPCR" }]).map((item) => `<option value="${esc(item.id)}">${esc(item.label)}${STRUCTURED_WORKFLOWS.has(item.id) ? "" : " · 通用记录"}</option>`).join("")}</select></label>
-      <button type="button" class="btn" data-act="add-workflow">新建实验</button></div>
+  const kinds = state.options?.workflow_types || [{ id: "qpcr", label: "qPCR" }];
+  const name = esc(kinds[0]?.label || "qPCR");
+  return `<section class="card stack" id="project-studies">
+    <div id="study-create" class="row">
+      <label>实验类型<select id="workflow-kind">${kinds.map((item) => `<option value="${esc(item.id)}">${esc(item.label)}${STRUCTURED_WORKFLOWS.has(item.id) ? "" : " · 通用记录"}</option>`).join("")}</select></label>
+      <label>名称<input id="workflow-name" value="${name}" data-auto-name="${name}"></label>
+      <button type="button" class="btn" data-act="add-workflow">创建并打开</button>
+    </div>
     <div class="stack" id="study-deck"></div>
   </section>`;
 }
@@ -937,11 +1015,37 @@ function mountStudyCards() {
     item.labels=Array.from(item.groups,key=>index.groups.get(key)?.label || "未关联样本").join(" / ");
     item.search=[item.title,item.kind,item.meta,item.labels,item.date,...(item.tags||[])].join(" ").toLowerCase();
   }
-  window.LabGroups.deck($("#study-deck"),"studies",items,rows=>rows.map((item) => `<button type="button" class="card project-card" data-act="open-study" data-entity="${item.entity}" data-id="${item.id}">
-    <em>${esc(item.date || "未填日期")}</em><strong>${esc(item.title)}</strong>
-    <div class="row" style="margin-top:6px">${pill(item.status)}<span class="pill teal">${esc(item.kind)}</span>${(item.tags || []).map((tag) => `<span class="pill">${esc(tag)}</span>`).join("")}</div>
+  const deck = $("#study-deck");
+  const form = $("#study-create");
+  if (!items.length) {
+    deck.innerHTML = '<p class="help">还没有实验。选择类型后可修改名称，创建后即可开始记录。</p>';
+    return;
+  }
+  window.LabGroups.deck(deck,"studies",items,rows=>rows.map((item) => `<button type="button" class="project-card" data-act="open-study" data-entity="${item.entity}" data-id="${item.id}">
+    <span class="study-meta"><time title="${esc(item.date)}">${esc(item.date.slice(0,10) || "未填日期")}</time>${pill(item.status)}</span>
+    <strong>${esc(item.title || item.kind)}</strong>
     <span class="help" title="${esc(item.labels)}">${esc(item.labels)}</span>
-    <span class="help">${esc(item.meta)}</span></button>`).join(""),[...new Set(items.map(item=>item.kind))]);
+    ${item.meta ? `<span class="help" title="${esc(item.meta)}">${esc(item.meta)}</span>` : ""}
+    <span class="row study-tags">
+      ${item.kind && item.title !== item.kind ? `<span class="pill">${esc(item.kind)}</span>` : ""}
+      ${(item.tags || []).map((tag) => `<span class="pill">${esc(tag)}</span>`).join("")}
+      ${window.LabIcons.icon("chevron-right")}
+    </span></button>`).join(""),[...new Set(items.map(item=>item.kind))]);
+  const filters = deck.querySelector("[data-deck-query]").parentElement;
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.className = "btn small";
+  toggle.setAttribute("aria-controls",form.id);
+  filters.append(toggle);
+  filters.after(form);
+  function compose(open) {
+    form.hidden = !open;
+    toggle.setAttribute("aria-expanded",String(open));
+    toggle.innerHTML = open ? "收起" : `${window.LabIcons.icon("plus",14)} 新建实验`;
+    if (open) $("#workflow-kind").focus();
+  }
+  compose(false);
+  toggle.addEventListener("click",()=>compose(form.hidden));
 }
 function ensureRecordDraft(record) {
   if (state.recordDraft?.id === record.id) return;
@@ -961,13 +1065,12 @@ function ensureRecordDraft(record) {
 }
 function recordStepsHtml() {
   const steps = state.recordDraft?.steps || [];
-  if (!steps.length) return `<p class="help">还没有步骤。</p>`;
-  return steps.map((step, index) => `<div class="added-row" data-step-row><label class="check"><input data-step-done type="checkbox" ${step.done ? "checked" : ""}>完成</label><input data-step-text value="${esc(step.text)}"><button type="button" class="btn-ghost small" data-act="remove-step" data-index="${index}">移除</button></div>`).join("");
+  return steps.map((step, index) => `<div class="added-row" data-step-row><label class="check"><input data-step-done type="checkbox" ${step.done ? "checked" : ""}>完成</label><input data-step-text aria-label="步骤 ${index+1}" value="${esc(step.text)}"><button type="button" class="btn-ghost small" data-act="remove-step" data-index="${index}">移除</button></div>`).join("");
 }
 function recordTableHtml() {
   const draft = state.recordDraft;
-  const head = draft.columns.map((column, index) => `<th><input data-column-index="${index}" value="${esc(column)}"></th>`).join("");
-  const body = draft.rows.map((row, rowIndex) => `<tr>${draft.columns.map((_, colIndex) => `<td><input data-cell="${rowIndex}:${colIndex}" value="${esc(row[colIndex] || "")}"></td>`).join("")}<td><button type="button" class="btn-ghost small" data-act="remove-result-row" data-index="${rowIndex}">移除</button></td></tr>`).join("");
+  const head = draft.columns.map((column, index) => `<th><input data-column-index="${index}" aria-label="第 ${index+1} 列标题" value="${esc(column)}"></th>`).join("");
+  const body = draft.rows.map((row, rowIndex) => `<tr>${draft.columns.map((_, colIndex) => `<td><input data-cell="${rowIndex}:${colIndex}" aria-label="第 ${rowIndex+1} 行第 ${colIndex+1} 列" value="${esc(row[colIndex] ?? "")}"></td>`).join("")}<td><button type="button" class="btn-ghost small" data-act="remove-result-row" data-index="${rowIndex}">移除</button></td></tr>`).join("");
   return `<table><thead><tr>${head}<th></th></tr></thead><tbody>${body}</tbody></table>`;
 }
 function attachmentListHtml(value) {
@@ -1013,29 +1116,50 @@ function renderRecord() {
         <h1>${esc(record.title)}</h1>
         <p class="help">${esc(workflowLabel(record.kind))} · ${esc(moduleNote)}</p>
       </div>
-      <div class="row"><button type="button" class="btn-secondary" data-act="sop-from-record">提取为 SOP 草稿</button>
-      <button type="button" class="btn-danger" data-act="delete-record">删除记录</button></div>
-    </div>
-    <form class="card stack" id="record-form">
-      <div id="sop-slot"></div>
-      <div class="grid-3">
-        <label>标题<input id="record-title" name="title" value="${esc(record.title)}"></label>
-        <label>日期<input id="record-date" name="record_date" type="date" value="${esc(record.record_date || today())}"></label>
-        <label>状态<select id="record-status" name="status">${options(["计划中", "进行中", "已完成", "失败需重做"].map((item) => ({ value: item, label: item })), record.status || "计划中")}</select></label>
+      <div class="row">
+        <button type="button" class="btn-secondary" data-act="sop-from-record" title="使用已保存的内容">提取为 SOP 草稿</button>
+        <button type="button" class="btn-secondary" data-act="export-record" title="导出已保存的内容">导出 PDF</button>
+        <button type="button" class="btn" data-act="save-record">保存记录</button>
       </div>
-      <label>目的<textarea id="record-objective" name="objective">${esc(record.objective || "")}</textarea></label>
-      <label>方案<textarea id="record-protocol" name="protocol">${esc(record.protocol || "")}</textarea></label>
-      <div><strong>步骤</strong><div id="record-steps">${recordStepsHtml()}</div><button type="button" class="btn-ghost small" data-act="add-step">添加步骤</button></div>
-      <div><strong>样本</strong>${pickerHtml("record")}<div id="picked-record">${addedRows("record")}</div></div>
-      <div><strong>试剂</strong><label>从台账搜索<input id="reagent-query" placeholder="名称、货号、CAS" autocomplete="off"></label><div id="reagent-hits"></div><div id="record-reagents">${recordReagentHtml()}</div></div>
-      <label>结果<textarea id="record-results" name="results">${esc(record.results || "")}</textarea></label>
-      <div><strong>结果表</strong><div id="record-table">${recordTableHtml()}</div><div class="row"><button type="button" class="btn-ghost small" data-act="add-result-column">加一列</button><button type="button" class="btn-ghost small" data-act="add-result-row">加一行</button></div></div>
-      <label>结论<textarea id="record-conclusion" name="conclusion">${esc(record.conclusion || "")}</textarea></label>
-      <label>标签<input id="record-tags" value="${esc(record.tags || "")}" placeholder="用逗号或空格分开，例如 预实验 标准曲线"></label>
-      <label>附件路径，每行一个<textarea id="record-attachments">${esc((record.attachments || []).join("\n"))}</textarea></label>
-      <div class="row"><button type="button" class="btn-ghost" data-act="pick-attachment-files" data-desktop-pick hidden>选择文件</button></div>
-      <div id="record-attachment-list">${attachmentListHtml((record.attachments || []).join("\n"))}</div>
-      <div class="row"><button type="button" class="btn" data-act="save-record">保存</button><button type="button" class="btn-ghost" data-act="export-record">导出 PDF</button></div>
+    </div>
+    <form id="record-form">
+      <section class="card stack">
+        <div class="record-meta">
+          <label>标题<input id="record-title" name="title" value="${esc(record.title)}"></label>
+          <label>日期<input id="record-date" name="record_date" type="date" value="${esc(record.record_date || today())}"></label>
+          <label>状态<select id="record-status" name="status">${options(["计划中", "进行中", "已完成", "失败需重做"].map((item) => ({ value: item, label: item })), record.status || "计划中")}</select></label>
+        </div>
+        <div id="sop-slot"></div>
+        <div class="grid-2">
+          <label>目的<textarea id="record-objective" name="objective">${esc(record.objective || "")}</textarea></label>
+          <label>方案<textarea id="record-protocol" name="protocol">${esc(record.protocol || "")}</textarea></label>
+        </div>
+        <div>
+          <div class="row"><h2>步骤</h2><button type="button" class="btn-secondary small right" data-act="add-step">添加步骤</button></div>
+          <div id="record-steps">${recordStepsHtml()}</div>
+        </div>
+        <label>结果<textarea id="record-results" name="results">${esc(record.results || "")}</textarea></label>
+        <div class="row">
+          <h2>结果表</h2>
+          <button type="button" class="btn-secondary small right" data-act="add-result-column">加一列</button>
+          <button type="button" class="btn-secondary small" data-act="add-result-row">加一行</button>
+        </div>
+        <div id="record-table" class="table-wrap">${recordTableHtml()}</div>
+        <label>结论<textarea id="record-conclusion" name="conclusion">${esc(record.conclusion || "")}</textarea></label>
+      </section>
+      <section class="card stack record-links">
+        <h2>样本与试剂</h2>
+        <div>${pickerHtml("record")}<div id="picked-record">${addedRows("record")}</div></div>
+        <div>
+          <label>从台账添加试剂<input id="reagent-query" placeholder="名称、货号、CAS" autocomplete="off"></label>
+          <div id="reagent-hits"></div><div id="record-reagents">${recordReagentHtml()}</div>
+        </div>
+        <div class="row"><h2>归档</h2><button type="button" class="btn-secondary small right" data-act="pick-attachment-files" data-desktop-pick hidden>选择文件</button></div>
+        <label>标签<input id="record-tags" value="${esc(record.tags || "")}" placeholder="用逗号或空格分开"></label>
+        <label>附件路径，每行一个<textarea id="record-attachments">${esc((record.attachments || []).join("\n"))}</textarea></label>
+        <div id="record-attachment-list">${attachmentListHtml((record.attachments || []).join("\n"))}</div>
+        <div class="row"><button type="button" class="btn-danger small" data-act="delete-record">删除记录</button></div>
+      </section>
     </form>`;
   window.LabSops?.mountRecord(record);
 }
@@ -1046,16 +1170,13 @@ function renderWorkflow() {
     return;
   }
   main().innerHTML = `
-    <div class="detail-head">
-      <div>
-        <h1>${esc(workflow.name)}</h1>
-        <p class="help">提取、反转录和孔板按日期各记一次，材料编号前后衔接。</p>
+    <div class="detail-head workflow-heading">
+      <h1>${esc(workflow.name)}</h1>
+      <div class="steps" role="group" aria-label="实验步骤">
+        ${[["rna", "RNA 提取"], ["rt", "反转录"], ["qpcr", "孔板设计"], ["analysis", "表达分析"]].map(([id, label]) =>
+          `<button type="button" data-act="step" data-step="${id}" class="${state.step === id ? "active" : ""}" aria-pressed="${state.step===id}">${label}</button>`).join("")}
       </div>
       <details><summary>更多</summary><button type="button" class="btn-danger" data-act="delete-workflow">删除这个流程</button></details>
-    </div>
-    <div class="steps">
-      ${[["rna", "RNA 提取"], ["rt", "反转录"], ["qpcr", "qPCR"], ["analysis", "分析"]].map(([id, label]) =>
-        `<button type="button" data-act="step" data-step="${id}" class="${state.step === id ? "active" : ""}">${label}</button>`).join("")}
     </div>
     <div id="step"></div>`;
   $("#step").innerHTML = state.step === "rna" ? rnaStep() : state.step === "rt" ? rtStep() : state.step === "qpcr" ? qpcrStep() : analysisStep();
@@ -1277,10 +1398,10 @@ function pickerHtml(kind) {
 }
 function addedRows(kind) {
   const items = selectedItems(kind);
-  if (!items.length) return `<p class="help">点「选择样本」，在窗口里点选这次要做的材料。</p>`;
+  if (!items.length) return "";
   if (kind === "qpcr") {
     const names = items.map((item) => sampleOf(item.sample_id)?.code || item.label).filter(Boolean);
-    return `<p class="help">已选 ${items.length} 个：${esc(names.join("、"))}。9 μL 稀释后加样不扣库存。</p>`;
+    return `<p class="help">${esc(names.join("、"))}</p>`;
   }
   return items.map((item, index) => {
     const lot = state.project.lots.find((entry) => entry.id === item.lot_id);
@@ -1668,18 +1789,19 @@ function qpcrStep() {
   const run = editing("qpcr");
   return `<div class="stack">
     <div class="split">
-      <section class="card stack">
-        <h2>${run ? "修改这块孔板" : "今天的孔板"}</h2>
-        <label>名称<input id="plate-title" value="${esc(draft.title)}"></label>
-        <label>日期<input id="plate-date" type="date" value="${esc(draft.date)}"></label>
-        <div class="grid-2">
+      <section class="card stack plate-settings">
+        <h2>${run ? "修改孔板" : "新建孔板"}</h2>
+        <div class="plate-identity">
+          <label>名称<input id="plate-title" value="${esc(draft.title)}"></label>
+          <label>日期<input id="plate-date" type="date" value="${esc(draft.date)}"></label>
+        </div>
+        <div class="plate-geometry">
           <label>方向<select id="plate-orientation"><option value="sample_row" ${draft.orientation === "sample_row" ? "selected" : ""}>样本按行</option><option value="gene_row" ${draft.orientation === "gene_row" ? "selected" : ""}>基因按行</option><option value="strip8" ${draft.orientation === "strip8" ? "selected" : ""}>八联排</option></select></label>
           <label>换行<select id="plate-block"><option value="dilution" ${draft.blockOrder !== "sample" ? "selected" : ""}>稀释优先</option><option value="sample" ${draft.blockOrder === "sample" ? "selected" : ""}>样本优先</option></select></label>
           <label>重复<input id="plate-reps" type="number" min="1" value="${esc(draft.replicates)}"></label>
         </div>
-        <p class="help">稀释优先时，先排完一种稀释的各个样本，再换下一种。样本按行或基因按行时，一组孔放不进同一行，复孔会改成同一列上下相邻。选八联排时，每一列就是一排 8 管，复孔在这一列里上下相邻，加样顺着一排往下走。</p>
-        <strong>cDNA</strong>
-        ${pickerHtml("qpcr")}
+        <details class="help"><summary>排布与换行规则</summary><p>稀释优先时，同一稀释倍数的样本排完再切换倍数。按行排布时，一行放不下的一组复孔在同一列上下相邻。八联排每列 8 管，复孔上下相邻，按列从上往下加样。</p></details>
+        <div class="row plate-source"><h2>cDNA</h2>${pickerHtml("qpcr")}</div>
         <div id="picked-qpcr">${addedRows("qpcr")}</div>
         <label>跨板对照 IRC<select id="plate-irc">${options([{ value: POOLED_IRC, label: "混合样本（独立 IRC）" }, ...candidateLots("qpcr").map((lot) => ({ value: lot.id, label: `单一样本 · ${sampleOf(lot.sample_id)?.code || lot.lot_code} · ${lot.lot_code}` }))], draft.ircLotId, "本板不加")}</select></label>
         <div id="irc-options" class="stack" ${draft.ircLotId ? "" : "hidden"}>
@@ -1705,9 +1827,12 @@ function qpcrStep() {
       </section>
       <section id="plate-design">
         <div class="card">
-          <div class="row"><h2 style="margin:0">8 × 12</h2><span class="help" id="plate-warning"></span><button class="btn-secondary small right" type="button" data-act="focus-layout" aria-pressed="false">放大排布</button></div>
-          <div class="row">${[["edit", "点选"], ["paint", "连续填写"], ["erase", "橡皮"]].map(([id, label]) =>
-            `<button type="button" class="btn-ghost small ${draft.tool === id ? "active" : ""}" data-act="tool" data-tool="${id}">${label}</button>`).join("")}</div>
+          <div class="row plate-actions">
+            <h2 class="mono">8 × 12</h2><span class="help" id="plate-warning"></span>
+            <div class="row right" role="group" aria-label="孔位编辑工具">${[["edit", "点选"], ["paint", "连续填写"], ["erase", "橡皮"]].map(([id, label]) =>
+              `<button type="button" class="btn-ghost small ${draft.tool === id ? "active" : ""}" data-act="tool" data-tool="${id}">${label}</button>`).join("")}</div>
+            <button class="btn-secondary small" type="button" data-act="focus-layout" aria-pressed="false">放大排布</button>
+          </div>
           <div id="plate-grid"></div>
           <div id="plate-inspector"></div>
         </div>
@@ -1935,26 +2060,28 @@ function printRt(meta, plan) {
   return html;
 }
 
+function optionRow(key, paired, item) {
+  const value = item == null ? "" : paired ? item.label : item;
+  const extra = paired ? ` data-id="${esc(item?.id ?? "custom-" + Date.now())}"` : "";
+  return `<div class="row option-row"><input aria-label="选项名称" data-option="${key}" data-previous="${esc(value)}"${extra} value="${esc(value)}"><button type="button" class="btn-ghost small" data-act="remove-option">移除</button></div>`;
+}
 function optionEditor(title, help, key, paired = false) {
   const items = state.options[key] || [];
-  const rows = items.map((item) => {
-    const value = paired ? item.label : item;
-    const extra = paired ? ` data-id="${esc(item.id)}"` : "";
-    return `<div class="row option-row"><input data-option="${key}" data-previous="${esc(value)}"${extra} value="${esc(value)}"><button type="button" class="btn-ghost small" data-act="remove-option">移除</button></div>`;
-  }).join("");
-  return `<section class="card stack"><h2>${title}</h2><p class="help">${help}</p><div data-option-list="${key}">${rows}</div>
-    <button type="button" class="btn-ghost small" data-act="add-option" data-key="${key}" data-paired="${paired ? "1" : ""}">加一项</button></section>`;
+  return `<section class="card stack" data-setting-panel="${key}" hidden>
+    <div class="row"><h2>${title}</h2><button type="button" class="btn-secondary small right" data-act="add-option" data-key="${key}" data-paired="${paired ? "1" : ""}">${navIcon("plus")} 添加选项</button></div>
+    <p class="help">${help}</p>
+    <div data-option-list="${key}">${items.map(item => optionRow(key, paired, item)).join("")}</div>
+  </section>`;
 }
 function exportSettingsCard() {
   const exportSettings = state.exportSettings || {};
   const usePicker = !!window.pywebview?.api?.pick_export_directory;
-  return `<h2>个人设置</h2>
-    <label for="export-directory"><strong>导出文件保存位置</strong></label>
-    <p class="help">PDF、PNG、CSV 会保存在同一文件夹。更改位置不会移动既有文件，也不影响实验记录。</p>
-    <p id="export-current" class="help" aria-live="polite">${exportSettings.export_warning ? esc(exportSettings.export_warning) : `当前位置${exportSettings.is_default ? "（默认）" : ""}：${esc(exportSettings.directory || "—")}`}</p>
+  return `<h2>${navIcon("folder")} 导出位置</h2>
+    <p class="help">更改 PDF、PNG 和 CSV 的保存位置。已导出的文件会留在原文件夹。</p>
+    <label for="export-directory" id="export-current" aria-live="polite">${esc(exportSettings.export_warning || (exportSettings.is_default ? "默认文件夹" : "自定义文件夹"))}</label>
     <div class="export-folder-controls">
       <input id="export-directory" type="text" value="${esc(exportSettings.directory || "")}" autocomplete="off" spellcheck="false">
-      <button type="button" class="btn-ghost" data-act="pick-export-directory" data-desktop-pick ${usePicker ? "" : "hidden"}>选择文件夹</button>
+      <button type="button" class="btn-secondary" data-act="pick-export-directory" data-desktop-pick ${usePicker ? "" : "hidden"}>选择文件夹</button>
     </div>
     <div class="row"><button type="button" class="btn" data-act="save-export-directory">保存路径</button>
       <button type="button" class="btn-ghost" data-act="reset-export-directory">恢复默认</button></div>`;
@@ -1970,20 +2097,17 @@ function updateStatusText(result) {
   if (result.status === "checking") return "正在检查…";
   if (result.status === "update") return "有新版本：" + result.latest;
   if (result.status === "current") return "已是最新版本。";
-  if (result.status === "unavailable") return "暂时无法检查。你仍可正常使用实验登记本，稍后再试。";
+  if (result.status === "unavailable") return "暂时无法检查，请稍后再试。";
   return "尚未检查。";
 }
 function releaseSettingsCard() {
   const result = state.releaseUpdate || {};
-  return '<h2>软件更新</h2>' +
-    '<p class="help">当前版本：' + esc(result.version || "—") + '</p>' +
-    '<label><input id="update-auto-check" type="checkbox" data-act="toggle-release-check"' +
-    (result.enabled ? " checked" : "") + '> 启动时检查新版本</label>' +
-    '<p class="help">仅向公开的 GitHub 仓库查询版本号，不会上传实验数据、下载或安装更新。</p>' +
-    '<p class="help" aria-live="polite">' + esc(updateStatusText(result)) + '</p>' +
-    '<div class="row"><button type="button" class="btn-ghost" data-act="check-release"' +
-    (result.status === "checking" ? " disabled" : "") + '>检查新版本</button> ' +
-    '<a href="' + RELEASES_PAGE + '" target="_blank" rel="noopener noreferrer">打开 GitHub 下载页</a></div>';
+  return `<h2>${navIcon("rotate")} 软件更新 <span class="mono">${esc(result.version || "—")}</span></h2>
+    <p class="help">仅向 GitHub 查询版本号。不会上传实验数据，也不会自动下载或安装更新。</p>
+    <label class="check"><input id="update-auto-check" type="checkbox" data-act="toggle-release-check" ${result.enabled ? "checked" : ""}>启动时检查新版本</label>
+    <p class="help" aria-live="polite">${esc(updateStatusText(result))}</p>
+    <div class="row"><button type="button" class="btn-secondary" data-act="check-release" ${result.status === "checking" ? "disabled" : ""}>检查更新</button>
+      <a href="${RELEASES_PAGE}" target="_blank" rel="noopener noreferrer">GitHub 下载页 ↗</a></div>`;
 }
 function refreshReleaseWidgets() {
   const result = state.releaseUpdate || {};
@@ -2010,15 +2134,26 @@ async function checkRelease(manual) {
 }
 
 function dataToolsCard() {
-  return `<section class="card stack" id="data-tools"><h2>数据</h2>
-    <p class="help">立即备份会把数据库和选项写到导出文件夹里的「备份」目录。恢复前会先自动备份当前数据。</p>
-    <div class="row"><button type="button" class="btn" data-act="backup-now">立即备份</button></div>
-    <label>从备份恢复<input id="restore-path" placeholder="lab-日期.sqlite 或同名 zip 的完整路径"></label>
-    <div class="row"><button type="button" class="btn-ghost" data-act="pick-backup-file" data-desktop-pick hidden>选择文件</button><button type="button" class="btn-ghost" data-act="restore-backup">从备份恢复</button></div>
-    <h3>回收站</h3>
-    <p class="help">试剂、项目和通用记录可以在 30 天内恢复。qPCR 的单次记录删除后只保留查看。</p>
+  const canChoose = !!window.pywebview?.api?.pick_backup_file;
+  return `<div class="settings-panels" id="data-tools" data-setting-panel="backup" hidden>
+    <section class="card stack"><h2>${navIcon("download")} 备份台账</h2>
+      <p class="help">数据库和选项将保存到导出文件夹下的「备份」目录。</p>
+      <div class="row"><button type="button" class="btn" data-act="backup-now">立即备份</button></div>
+    </section>
+    <section class="card stack"><h2>${navIcon("rotate")} 恢复台账</h2>
+      <p class="help">恢复会覆盖当前台账。程序会先自动备份现有数据。</p>
+      <div class="export-folder-controls"><input id="restore-path" aria-label="备份文件路径" placeholder="填写 .sqlite 或配套 .zip 文件的完整路径">
+        <button type="button" class="btn-secondary" data-act="pick-backup-file" data-desktop-pick ${canChoose ? "" : "hidden"}>选择文件</button></div>
+      <div class="row"><button type="button" class="btn-secondary" data-act="restore-backup">从备份恢复</button></div>
+    </section>
+  </div>
+  <section class="card stack" data-setting-panel="trash" hidden>
+    <h2>${navIcon("trash")} 回收站</h2>
+    <p class="help">试剂、项目和通用记录可在 30 天内恢复。已删除的单次 qPCR 记录仅供查看。</p>
     <div id="trash-list"><p class="help">正在读取…</p></div>
-    <h3>修改日志</h3>
+  </section>
+  <section class="card stack" data-setting-panel="audit" hidden>
+    <h2>${navIcon("book")} 修改日志</h2>
     <div id="audit-list"><p class="help">正在读取…</p></div>
   </section>`;
 }
@@ -2026,37 +2161,109 @@ async function loadDataTools() {
   const trashBox = $("#trash-list");
   const auditBox = $("#audit-list");
   if (!trashBox || !auditBox) return;
-  const trash = await api("GET", "/api/trash");
-  const audit = await api("GET", "/api/audit");
+  let trash, audit;
+  try { [trash, audit] = await Promise.all([api("GET", "/api/trash"), api("GET", "/api/audit")]); }
+  catch (error) {
+    for (const box of [trashBox, auditBox]) {
+      box.innerHTML = `<p role="alert">${esc(error.message)}</p><button type="button" class="btn-secondary">重试</button>`;
+      box.querySelector("button").addEventListener("click", loadDataTools);
+    }
+    return;
+  }
+  if (!trashBox.isConnected || !auditBox.isConnected) return;
   trashBox.innerHTML = trash.length ? `<div class="scroll-pane"><table><thead><tr><th>时间</th><th>类型</th><th>内容</th><th></th></tr></thead><tbody>${trash.map((item) => `<tr><td>${esc(item.deleted_at)}</td><td>${esc(entityLabel(item.entity))}</td><td>${esc(item.summary)}</td><td>${item.restorable ? `<button type="button" class="btn-ghost small" data-act="restore-trash" data-id="${item.id}">恢复</button>` : "仅查看"}</td></tr>`).join("")}</tbody></table></div>` : `<p class="help">回收站是空的。</p>`;
   auditBox.innerHTML = audit.length ? `<div class="scroll-pane"><table><thead><tr><th>时间</th><th>对象</th><th>动作</th></tr></thead><tbody>${audit.slice(0, 200).map((item) => `<tr><td>${esc(item.at)}</td><td>${esc(entityLabel(item.entity))} ${esc(item.entity_id ?? "")}</td><td>${esc(actionLabel(item.action))}</td></tr>`).join("")}</tbody></table></div>` : `<p class="help">还没有修改日志。</p>`;
 }
+function templateRow(item = {}) {
+  return `<div class="row option-row">
+    <input aria-label="材料名称" placeholder="材料名称" data-template-name value="${esc(item.name)}">
+    <input aria-label="材料短码" placeholder="短码" data-template-code value="${esc(item.code)}" maxlength="6">
+    <button type="button" class="btn-ghost small" data-act="remove-option">移除</button>
+  </div>`;
+}
 function templateEditor() {
   const items = state.options.material_templates || [];
-  const rows = items.map((item) => `<div class="row option-row"><input data-template-name value="${esc(item.name)}"><input data-template-code value="${esc(item.code)}" maxlength="6"><button type="button" class="btn-ghost small" data-act="remove-option">移除</button></div>`).join("");
-  return `<section class="card stack"><h2>材料模板</h2><p class="help">在项目里可以一次勾选这些材料。短码会接到样本编号后面。</p><div id="template-list">${rows}</div>
-    <button type="button" class="btn-ghost small" data-act="add-template">加一种材料</button></section>`;
+  return `<section class="card stack" data-setting-panel="material_templates" hidden>
+    <div class="row"><h2>材料模板</h2><button type="button" class="btn-secondary small right" data-act="add-template">${navIcon("plus")} 添加材料</button></div>
+    <p class="help">左侧填写材料名称，右侧填写短码。批量入库时，短码会附在样本编号后。</p>
+    <div id="template-list">${items.map(templateRow).join("")}</div>
+  </section>`;
+}
+const settingGroups = [
+  ["应用", {general:"导出与更新", backup:"备份与恢复", trash:"回收站", audit:"修改日志"}],
+  ["项目", {project_types:"项目类型", material_templates:"材料模板", workflow_types:"实验流程类型"}],
+  ["试剂", {reagent_categories:"试剂分类", storage_conditions:"保存条件", kit_uses:"实验用途", quantity_units:"数量单位"}],
+];
+function settingsOptions() {
+  return `${optionEditor("项目类型", "内置类型决定样本的个体字段，改名不会影响字段。", "project_types", true)}
+    ${templateEditor()}
+    ${optionEditor("实验流程类型", "新增的流程类型使用通用记录。内置流程保留原有步骤。", "workflow_types", true)}
+    ${optionEditor("试剂分类", "内置分类有各自的填写项。新增分类使用一般试剂的字段。", "reagent_categories", true)}
+    ${optionEditor("保存条件", "这里的选项用于试剂台账筛选。避光要求可在登记试剂时单独勾选。", "storage_conditions")}
+    ${optionEditor("实验用途", "每支试剂可选多项用途。更名不影响实验步骤中的试剂筛选。", "kit_uses", true)}
+    ${optionEditor("数量单位", "可以添加单位。系统保留 μL、mL、g 和份。", "quantity_units")}
+    <p class="help">更名会同步到已有记录。正在使用的选项无法移除。</p>`;
+}
+// Keep every editor mounted so changing sections never discards pending edits.
+function showSetting(key) {
+  state.setting = key;
+  document.querySelectorAll("[data-setting]").forEach(button => {
+    button.setAttribute("aria-pressed", String(button.dataset.setting === key));
+  });
+  const nav = $(".settings-nav");
+  if (nav.scrollWidth > nav.clientWidth) {
+    const current = nav.querySelector('[aria-pressed="true"]').getBoundingClientRect();
+    const bounds = nav.getBoundingClientRect();
+    if (current.left < bounds.left || current.right > bounds.right) {
+      nav.scrollLeft += current.left - bounds.left - (bounds.width - current.width) / 2;
+    }
+  }
+  document.querySelectorAll("[data-setting-panel]").forEach(panel => {
+    panel.hidden = panel.dataset.settingPanel !== key;
+  });
+  const appSetting = !$("#settings-options [data-setting-panel]:not([hidden])");
+  $("#settings-options").hidden = appSetting;
+  $("#settings-actions").hidden = appSetting;
 }
 function renderSettings() {
   main().innerHTML = `
-    <div class="page-head"><div><h1>选项</h1>
-      <p class="lede">这里的名称可以随时改，已有记录会跟着改。删除某一项时，如果还有记录在用，会停下来。新的实验流程可以先写上名字，标准步骤要之后再加进程序。</p></div></div>
-    <div class="stack">
-      <section class="card stack" id="export-settings-card">${exportSettingsCard()}</section>
-      <section class="card stack" id="release-settings-card">${releaseSettingsCard()}</section>
-      ${optionEditor("试剂分类", "内置分类有各自的填写项。自己新加的分类先按一般试剂来记。", "reagent_categories", true)}
-      ${optionEditor("保存条件", "试剂台账的筛选项。避光是试剂上的单独勾选，不写在这里。", "storage_conditions")}
-      ${optionEditor("实验用途", "所有分类都可以多选。改显示名不会影响步骤里按用途挑选试剂盒。", "kit_uses", true)}
-      ${optionEditor("项目类型", "人群、动物、细胞决定样本面板上的个体字段。改显示名不会改变字段。", "project_types", true)}
-      ${templateEditor()}
-      ${optionEditor("实验流程类型", "qPCR 已有标准流程。其它名称可以先加上。", "workflow_types", true)}
-      ${optionEditor("数量单位", "μL、mL、g、份要保留。可以再加单位。", "quantity_units")}
-      ${dataToolsCard()}
-      <div class="row"><button type="button" class="btn" data-act="save-options">保存选项</button>
-        <button type="button" class="btn-ghost" data-act="fill-defaults">补全默认项</button></div>
-      <p class="help">补全默认项只追加当前没有的分类、保存条件、实验用途和流程类型，不会改你已经写过的名称。</p>
+    <div class="page-head">
+      <h1>选项与数据</h1>
+      <div class="row" id="settings-actions" hidden>
+        <button type="button" class="btn-ghost" title="追加缺少的试剂分类、保存条件、实验用途和流程类型" data-act="fill-defaults">补全默认项</button>
+        <button type="button" class="btn" data-act="save-options">保存全部选项</button>
+      </div>
+    </div>
+    <div class="settings-layout">
+      <nav class="settings-nav" aria-label="设置分区">
+        ${settingGroups.map(([group, entries]) => `<div role="group" aria-label="${group}">
+          <h3>${group}</h3>
+          ${Object.entries(entries).map(([id, label]) => `<button type="button" data-setting="${id}">${label}</button>`).join("")}
+        </div>`).join("")}
+      </nav>
+      <div class="settings-content">
+        <div class="settings-panels" data-setting-panel="general" hidden>
+          <section class="card stack" id="export-settings-card">${exportSettingsCard()}</section>
+          <section class="card stack" id="release-settings-card">${releaseSettingsCard()}</section>
+        </div>
+        ${dataToolsCard()}
+        <div class="stack" id="settings-options" hidden>${settingsOptions()}</div>
+      </div>
     </div>`;
-  loadDataTools().catch((error) => toast(error.message, true));
+  $(".settings-nav").addEventListener("click", event => {
+    const button = event.target.closest("[data-setting]");
+    if (button) showSetting(button.dataset.setting);
+  });
+  $("#settings-options").addEventListener("input", () => { $("#settings-options").dataset.dirty = "true"; });
+  showSetting(state.setting || "general");
+  void loadDataTools();
+}
+function refreshOptionEditors() {
+  const editors = $("#settings-options");
+  if (!editors) return;
+  editors.innerHTML = settingsOptions();
+  delete editors.dataset.dirty;
+  showSetting(state.setting);
 }
 const transitions = new WeakMap();
 function reveal(node) {
@@ -2087,42 +2294,16 @@ function closeSheet() {
 function closePicker() {
   conceal($("#picker"));
 }
+// One contextual return action, in the existing navigation row.
 function renderTopbar() {
   const bar = $("#topbar");
-  if (!bar) return;
-  const project = state.project?.project;
-  if (!project && state.view === "dashboard") {
-    bar.hidden = true;
-    bar.innerHTML = "";
-    return;
-  }
-  const parts = [];
-  let extra = "";
-  if (project) {
-    parts.push(["工作台", "back-projects"]);
-    parts.push([project.title, state.workflowId || state.recordId ? "back-project" : ""]);
-    if (state.workflowId) parts.push([currentWorkflow()?.name || "实验", ""]);
-    else if (state.recordId) parts.push(["实验记录", ""]);
-  } else if (state.view === "ledger") {
-    parts.push(["实验室资产", ""]);
-    parts.push(["试剂台账", ""]);
-    extra = `<button type="button" class="btn small" data-act="new-reagent">登记试剂</button>`;
-  } else if (state.view === "settings") {
-    parts.push(["系统", ""]);
-    parts.push(["选项与数据", ""]);
-  } else if (state.view === "boxes") {
-    parts.push(["实验室资产", ""]);
-    parts.push(["冻存盒位置", ""]);
-  } else if (state.view === "sops") {
-    parts.push(["实验室资产", ""]);
-    parts.push(["SOP 方案库", ""]);
-  }
-  const sep = window.LabIcons?.icon("chevron-right", 14) || "›";
-  if (!project && state.lastProject && ["ledger","boxes","sops"].includes(state.view)) {
-    extra += `<button type="button" class="btn-secondary small return-context" data-act="return-context" title="${esc(state.lastProject.title)}">← 返回 ${esc(state.lastProject.title)}</button>`;
-  }
-  bar.hidden = false;
-  bar.innerHTML = `<nav class="crumbs">${parts.map((part, index) => `${index ? `<span class="crumb-sep">${sep}</span>` : ""}${part[1] ? `<button type="button" class="crumb" data-act="${part[1]}">${esc(part[0])}</button>` : `<span class="crumb current">${esc(part[0])}</span>`}`).join("")}</nav><div class="topbar-actions">${extra}</div>`;
+  const study = state.project && (state.workflowId || state.recordId);
+  const context = study ? state.project.project : !state.project && state.lastProject;
+  bar.hidden = !context;
+  bar.innerHTML = context ? `<button class="return-context" type="button"
+    data-act="${study ? "back-project" : "return-context"}" title="返回 ${esc(context.title)}">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20 12H4m7-7-7 7 7 7"/></svg>
+    <span>返回 ${esc(context.title)}</span></button>` : "";
 }
 function show(target={}) {
   syncNav();
@@ -2184,8 +2365,8 @@ const actions = {
     openSheet(reagentFormHtml());
     fillReagent(null);
     loadReagentUsage(null);
-    window.LabLedger?.paint(null);
   },
+  "clear-reagent"() { actions["new-reagent"](); },
   "ledger-template"() { return window.LabLedger?.downloadTemplate(); },
   "ledger-export"(node) { return window.LabLedger?.exportLedger(node.dataset.format); },
   "ledger-import"() { return window.LabLedger?.openImport(); },
@@ -2209,7 +2390,10 @@ const actions = {
   "new-box"() { window.LabBoxes?.openForm(); },
   "save-box"() { return window.LabBoxes?.save(); },
   async "clear-box-lot"(node) {
-    if (!confirm("将该批次移出冻存盒并保留库存记录？")) return;
+    if (!await window.LabDialogs.ask({
+      title: "移出冻存盒？", message: "当前孔位将腾空，批次的库存记录会保留。",
+      accept: "移出", icon: "box"
+    })) return;
     await api("POST", `/api/lots/${node.dataset.id}/unbox`, {});
     closeSheet();
     await window.LabBoxes?.refresh();
@@ -2248,7 +2432,7 @@ const actions = {
   "download-assay"(node) { window.LabAssays?.download(node); },
   "print-balance"(node) { window.LabAssays?.printBalance(node); },
   "pdf-balance"(node) { return window.LabAssays?.pdfBalance(node); },
-  "import-bca-lanes"() { window.LabAssays?.importBcaLanes(); },
+  "import-bca-lanes"() { return window.LabAssays?.importBcaLanes(); },
   "add-wb-antibody"() { window.LabAssays?.addAntibody(); },
   async "pick-blot-files"() {
     const chosen = await window.pywebview?.api?.pick_attachment_files?.();
@@ -2267,7 +2451,7 @@ const actions = {
     const source = state.reagents.find((item) => item.id === state.reagentId);
     if (!source) return;
     state.reagentId = null;
-    fillReagent(source);
+    fillReagent(source, true);
     $("#reagent-title").textContent = "复制为新试剂";
     $("#delete-reagent").hidden = true;
     $("#copy-reagent").hidden = true;
@@ -2299,8 +2483,13 @@ const actions = {
     toast("试剂已保存");
   },
   async "delete-reagent"() {
-    if (!state.reagentId || !confirm("删除这支试剂？")) return;
-    await api("DELETE", `/api/reagents/${state.reagentId}`);
+    const item = state.reagents.find(row => row.id === state.reagentId);
+    if (!item || !await window.LabDialogs.ask({
+      title: "删除试剂？", message: `「${item.name}」将移入回收站，30 天内可恢复。`,
+      accept: "删除", destructive: true
+    })) return;
+    if (state.reagentId !== item.id) return;
+    await api("DELETE", `/api/reagents/${item.id}`);
     state.reagentId = null;
     closeSheet();
     await refreshLists();
@@ -2332,6 +2521,11 @@ const actions = {
     state.ledgerFilters = {};
     state.ledgerQuery = "";
     state.ledgerAlert = node.dataset.alert || "attention";
+    window.LabBridge.openView("ledger");
+  },
+  "dash-category"(node) {
+    state.ledgerFilters = {"filter-category": node.dataset.category};
+    state.ledgerQuery = state.ledgerAlert = "";
     window.LabBridge.openView("ledger");
   },
   "project-task"(node) {
@@ -2381,15 +2575,19 @@ const actions = {
     if (run) openSheet(runSheet(run));
   },
   "add-template"() {
-    $("#template-list").insertAdjacentHTML("beforeend", `<div class="row option-row"><input data-template-name value=""><input data-template-code value="" maxlength="6"><button type="button" class="btn-ghost small" data-act="remove-option">移除</button></div>`);
+    $("#template-list").insertAdjacentHTML("beforeend", templateRow());
+    $("#template-list").lastElementChild.querySelector("input").focus();
   },
   "add-option"(node) {
     const key = node.dataset.key;
-    const paired = node.dataset.paired === "1";
-    const extra = paired ? ` data-id="custom-${Date.now()}"` : "";
-    node.previousElementSibling.insertAdjacentHTML("beforeend", `<div class="row option-row"><input data-option="${key}" data-previous=""${extra} value=""><button type="button" class="btn-ghost small" data-act="remove-option">移除</button></div>`);
+    const list = $(`[data-option-list="${key}"]`);
+    list.insertAdjacentHTML("beforeend", optionRow(key, node.dataset.paired === "1"));
+    list.lastElementChild.querySelector("input").focus();
   },
-  "remove-option"(node) { node.closest(".option-row").remove(); },
+  "remove-option"(node) {
+    node.closest(".option-row").remove();
+    $("#settings-options").dataset.dirty = "true";
+  },
   async "pick-export-directory"(node) {
     const pick = window.pywebview?.api?.pick_export_directory;
     if (!pick) return;
@@ -2416,9 +2614,6 @@ const actions = {
   "ledger-alert"(node) {
     const key = node.dataset.alert;
     state.ledgerAlert = state.ledgerAlert === key ? "" : key;
-    document.querySelectorAll("[data-alert]").forEach((button) => {
-      button.classList.toggle("active", button.dataset.alert === state.ledgerAlert);
-    });
     renderLedgerRows();
   },
   async "backup-now"() {
@@ -2428,7 +2623,10 @@ const actions = {
   async "restore-backup"() {
     const path = $("#restore-path").value.trim();
     if (!path) throw new Error("填写备份文件的完整路径");
-    if (!confirm("恢复会覆盖当前台账。程序会先自动备份现在的数据。继续？")) return;
+    if (!await window.LabDialogs.ask({
+      title: "用备份覆盖当前台账？", message: "程序会先自动备份当前数据，再从下方文件恢复台账。",
+      details: path, accept: "覆盖并恢复", destructive: true, icon: "alert"
+    })) return;
     await api("POST", "/api/restore", { path });
     // The restored notebook may reuse IDs from a different set of records.
     location.reload();
@@ -2440,8 +2638,12 @@ const actions = {
     toast("已恢复");
   },
   async "fill-defaults"() {
+    if ($("#settings-options").dataset.dirty && !await window.LabDialogs.ask({
+      title: "补全默认项？", message: "选项会重新加载，未保存的修改将丢失。",
+      accept: "继续补全", destructive: true, icon: "alert"
+    })) return;
     state.options = await api("POST", "/api/options/fill-defaults", {});
-    show();
+    refreshOptionEditors();
     toast("已补上缺少的默认项");
   },
   async "save-options"() {
@@ -2469,7 +2671,8 @@ const actions = {
       code: row.querySelector("[data-template-code]").value.trim(),
     })).filter((item) => item.name && item.code);
     state.options = await api("PUT", "/api/options", payload);
-    show();
+    refreshOptionEditors();
+    await refreshLists();
     toast("选项已保存");
   },
   "close-project-dialog"() { conceal($("#project-dialog")); },
@@ -2489,8 +2692,13 @@ const actions = {
   },
   "back-projects"() { window.LabBridge.openView("dashboard"); },
   async "delete-project"() {
-    if (!confirm("删除整个项目、样本和流程？")) return;
-    await api("DELETE", `/api/projects/${state.project.project.id}`);
+    const project = state.project.project;
+    if (!await window.LabDialogs.ask({
+      title: "删除整个项目？", message: `「${project.title}」及其样本、流程和记录将一并移入回收站，30 天内可恢复。`,
+      accept: "删除项目", destructive: true
+    })) return;
+    if (state.project?.project.id !== project.id) return;
+    await api("DELETE", `/api/projects/${project.id}`);
     closeSheet();
     state.project = null;
     state.lastProject = null;
@@ -2498,6 +2706,7 @@ const actions = {
     window.LabBridge.openView("dashboard");
   },
   section(node) {
+    if (state.section === node.dataset.section && !state.workflowId && !state.recordId) return;
     window.LabAssays?.leave();
     state.recordId = null;
     state.workflowId = null;
@@ -2527,6 +2736,11 @@ const actions = {
     show();
   },
   async "delete-group"(node) {
+    const group = state.project.groups.find(g=>g.id===Number(node.dataset.id));
+    if (!group || !await window.LabDialogs.ask({
+      title: "删除分组？", message: `「${group.name}」将从当前项目中删除，无法从回收站恢复。`,
+      accept: "删除", destructive: true
+    })) return;
     await api("DELETE", `/api/groups/${node.dataset.id}`);
     await reloadProject();
     show();
@@ -2548,6 +2762,11 @@ const actions = {
     show();
   },
   async "delete-material"(node) {
+    const type = state.project.material_types.find(item => item.id === Number(node.dataset.id));
+    if (!type || !await window.LabDialogs.ask({
+      title: "移除材料种类？", message: `将从本项目移除「${type.name}」。已用于入库的种类无法移除。`,
+      accept: "移除", destructive: true
+    })) return;
     await api("DELETE", `/api/material-types/${node.dataset.id}`);
     await reloadProject();
     show();
@@ -2590,7 +2809,10 @@ const actions = {
       payload.box_id = Number(boxId);
       const preview=await api("POST",`/api/boxes/${boxId}/preview`,{count:codes.length*materials.length});
       if (state.project?.project.id !== projectId || !$("#batch-box")) return;
-      if (!confirm(`确认将 ${codes.length} 个样本顺排入 ${preview.name}？\n${preview.positions.join("、")}`)) return;
+      if (!await window.LabDialogs.ask({
+        title: "确认批量入库？", message: `将按顺序把 ${codes.length} 个样本放入「${preview.name}」。`,
+        details: preview.positions.join("、"), accept: "入库", icon: "box"
+      })) return;
     }
     const result = await api("POST", `/api/projects/${projectId}/stock-batch`, payload);
     await reloadProject();
@@ -2708,8 +2930,13 @@ const actions = {
     toast("实验记录已保存");
   },
   async "delete-record"() {
-    if (!confirm("删除这条记录，并退回扣掉的样本和试剂？")) return;
-    await api("DELETE", `/api/records/${state.recordId}`);
+    const record = state.project.records.find(item => item.id === state.recordId);
+    if (!record || !await window.LabDialogs.ask({
+      title: "删除实验记录？", message: `「${record.title}」将移入回收站，已扣减的样本和试剂将退回。`,
+      accept: "删除记录", destructive: true
+    })) return;
+    if (state.recordId !== record.id) return;
+    await api("DELETE", `/api/records/${record.id}`);
     state.recordId = null;
     state.recordDraft = null;
     await reloadProject();
@@ -2745,8 +2972,13 @@ const actions = {
     if (list) list.innerHTML = attachmentListHtml(box.value);
   },
   async "delete-workflow"() {
-    if (!confirm("删除这个流程及其提取、反转录和孔板，并退回已扣体积？")) return;
-    await api("DELETE", `/api/workflows/${state.workflowId}`);
+    const workflow = currentWorkflow();
+    if (!workflow || !await window.LabDialogs.ask({
+      title: "删除整个流程？", message: `「${workflow.name}」及其全部实验步骤和孔板将一并删除，已扣用量将退回。此操作无法从回收站恢复。`,
+      accept: "删除流程", destructive: true
+    })) return;
+    if (state.workflowId !== workflow.id) return;
+    await api("DELETE", `/api/workflows/${workflow.id}`);
     window.LabAssays?.forget(state.workflowId);
     state.workflowId = null;
     leaveStudy();
@@ -2976,7 +3208,10 @@ const actions = {
     if (!dilutions.length) throw new Error("先添加至少一种稀释倍数");
     const sampleLines = expandPlateLines(draft);
     if (!sampleLines.length) throw new Error("先选择样本，或手动点选孔位填写 IRC");
-    if (draft.wells.length && !confirm("重新生成会替换当前草稿孔位，包括手动调整。确定重新排布？")) return;
+    if (draft.wells.length && !await window.LabDialogs.ask({
+      title: "重新生成排布？", message: "当前草稿的孔位将被替换，手动调整也会丢失。",
+      accept: "重新生成", destructive: true, icon: "grid"
+    })) return;
     const laid = await api("POST", "/api/layout", {
       orientation: draft.orientation,
       replicates: draft.replicates,
@@ -3019,12 +3254,15 @@ const actions = {
     renderGrid();
     renderMix();
   },
-  "convert-irc-pool"() {
+  async "convert-irc-pool"() {
     syncDraft();
     const draft = state.qpcrDraft;
     const pool = draft.ircLotId === POOLED_IRC && ircFields(draft);
     if (!pool || !draft.wells.some((well) => well.role === "irc")) return;
-    if (!confirm(`将本板所有已有 IRC 孔改为「${pool.label}」？基因、稀释、孔位和普通样本不变。`)) return;
+    if (!await window.LabDialogs.ask({
+      title: "替换本板的 IRC？", message: `所有已有 IRC 孔将改为「${pool.label}」。基因、稀释、孔位和普通样本保持不变。`,
+      accept: "替换", icon: "grid"
+    })) return;
     draft.wells = draft.wells.map((well) => well.role === "irc" ? { ...well, ...pool } : well);
     renderGrid();
     renderMix();
@@ -3190,7 +3428,11 @@ const actions = {
     await savePdf(`孔板_${run.run_date || "未填日期"}_${run.title || "孔板"}`, "landscape", html);
   },
   async "delete-run"(node) {
-    if (!confirm("删除这次记录，并退回扣掉的体积？")) return;
+    const run = currentWorkflow()?.runs.find(item => item.id === Number(node.dataset.id));
+    if (!run || !await window.LabDialogs.ask({
+      title: "删除这次记录？", message: `「${run.title || run.run_date || "本次记录"}」删除后，已扣用量将退回。此操作无法从回收站恢复。`,
+      accept: "删除记录", destructive: true
+    })) return;
     closeSheet();
     await api("DELETE", `/api/runs/${node.dataset.id}`);
     await reloadProject();
@@ -3519,10 +3761,12 @@ window.LabBridge = {
     loadReagentUsage(state.reagentId);
   },
 };
-refreshLists().then(() => {
+Promise.all([
+  refreshLists(),
+  window.LabWorkspace?.initialize().catch((error) => toast(error.message, true)),
+]).then(() => {
   show();
   window.LabTimers?.initialize().catch((error) => toast(error.message, true));
-  window.LabWorkspace?.initialize().catch((error) => toast(error.message, true));
   if (state.releaseUpdate?.enabled) void checkRelease(false).catch(() => {});
 }).catch((error) => {
   main().innerHTML = `<div class="card">页面没有连上本地服务。${esc(error.message)}</div>`;

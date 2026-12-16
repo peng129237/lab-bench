@@ -1,0 +1,49 @@
+@media screen {
+  .desktop {--controls:132px}
+  .desktop .app-header {padding-right:max(var(--controls),calc((100vw - var(--page-limit))/2 + var(--gutter)));user-select:none}
+  .desktop .brand>* {pointer-events:none}
+  #window-controls {display:flex;position:fixed;z-index:45;right:9px;top:calc((var(--app-header-height) - 36px) / 2);align-items:center;gap:1px}
+  #window-controls button {display:grid;place-items:center;border:none;background:none;color:var(--ink);width:36px;height:36px;border-radius:50%}
+  #window-controls button:hover {background:var(--accent-soft)}
+  #window-controls [data-window=close]:hover {background:#bd384e;color:white}
+  #window-controls svg {width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.2}
+  .maximized [data-window=maximize] svg {width:12px;height:12px;transform:translate(-1px,1px)}
+  .maximized [data-window=maximize] {position:relative}
+  .maximized [data-window=maximize]::before {content:"";position:absolute;top:11px;left:15px;width:8px;height:8px;box-shadow:1px -1px currentColor;border-radius:1px}
+  .desktop :is(.modal,.sheet) {top:var(--app-header-height)}
+  .desktop .modal-card,.desktop #picker-body {max-height:calc(100dvh - var(--app-header-height) - 52px)}
+  .desktop:has(:is(.modal,.sheet):not([hidden])) .app-header :is(.app-header-tools,#main-nav,#topbar) {pointer-events:none;opacity:.55}
+  .desktop:has(:is(.modal,.sheet):not([hidden])) body {overflow:hidden}
+  .window-edge {position:fixed;z-index:60;touch-action:none}
+  .maximized .window-edge {display:none}
+  .edge-n,.edge-s {left:6px;right:6px;height:5px;cursor:ns-resize}
+  .edge-e,.edge-w {top:6px;bottom:6px;width:4px;cursor:ew-resize}
+  .edge-ne,.edge-se,.edge-nw,.edge-sw {width:9px;height:9px;cursor:nwse-resize}
+  .edge-ne,.edge-sw {cursor:nesw-resize}
+  .edge-n,.edge-ne,.edge-nw {top:0}
+  .edge-e,.edge-ne,.edge-se {right:0}
+  .edge-s,.edge-se,.edge-sw {bottom:0}
+  .edge-w,.edge-nw,.edge-sw {left:0}
+}
+@media screen and (max-width:1190px) {
+  .desktop .app-header {gap:12px}
+  .desktop .app-header .brand {margin-right:0}
+  .desktop .cmdk-launch kbd {display:none}
+  .desktop .app-header:has(#topbar:not([hidden])) .cmdk-launch span {display:none}
+  .desktop .app-header:has(#topbar:not([hidden])) .cmdk-launch {width:36px;padding:0}
+}
+@media screen and (max-width:1040px) {
+  .desktop .brand-text {display:none}
+  .desktop .cmdk-launch {width:36px;padding:0}
+  .desktop .cmdk-launch span {display:none}
+}
+@media screen and (max-width:925px) {
+  .desktop {--app-header-height:103px;--controls:120px}
+  .desktop .app-header {flex-wrap:wrap;padding:10px var(--gutter);gap:8px}
+  .desktop .brand-text {display:flex}
+  .desktop .app-header-tools {margin-right:calc(var(--controls) - var(--gutter))}
+  .desktop #main-nav {order:4;width:100%;justify-content:start}
+  .desktop #window-controls {top:10px;right:6px}
+  .desktop .return-context {max-width:24vw}
+}
+@media print {#window-controls,.window-edge {display:none!important}}

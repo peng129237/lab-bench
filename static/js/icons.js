@@ -1,6 +1,8 @@
 /* 离线线性图标。统一 24 视口，描边用 currentColor。 */
 (function (root) {
   var paths = {
+    paw: '<ellipse cx="4" cy="10" rx="1.65" ry="2.3"/><ellipse cx="20" cy="10" rx="1.65" ry="2.3"/><ellipse cx="9" cy="5" rx="1.6" ry="2.4"/><ellipse cx="15" cy="5" rx="1.6" ry="2.4"/><path d="M6 16q6-11 12 0c2 5-2 6-6 4-4 2-8 1-6-4z"/>',
+    cell: '<path d="M21 12c0 5-3 9-8 9S3 18 3 13q0-6 5-9c5-3 13 1 13 8Z"/><circle cx="10" cy="11" r="3"/><path d="M16 14v.4M12 17v.4M16 8v.4"/>',
     users: '<circle cx="9" cy="8" r="3.5"/><path d="M2 20v-1a6 5 0 0 1 6-5h2a6 5 0 0 1 6 5v1M16 5a3 3 0 1 1 0 6m1 3q5 0 5 6"/>',
     home: '<path d="M4 10.5 12 4l8 6.5V20a1 1 0 0 1-1 1h-5v-6H10v6H5a1 1 0 0 1-1-1z"/>',
     flask: '<path d="M10 3h4M10 3v5L5.5 19A2 2 0 0 0 7.4 22h9.2a2 2 0 0 0 1.9-3L14 8V3M8 14h8"/>',

@@ -132,7 +132,8 @@ def box_detail(connection, box_id):
         """SELECT lots.id, lots.lot_code, lots.box_pos, lots.box_id, lots.project_id, lots.sample_id, lots.status,
                   lots.concentration, lots.location, lots.received_date, lots.remaining_ul, lots.unit,
                   samples.code AS sample_code, groups.code AS group_code, groups.name AS group_name,
-                  material_types.name AS material_name, projects.title AS project_title
+                  material_types.name AS material_name, projects.title AS project_title,
+                  COALESCE(projects.deleted_at, '') != '' AS project_in_trash
            FROM lots
            LEFT JOIN samples ON samples.id = lots.sample_id
            LEFT JOIN groups ON groups.id = samples.group_id

@@ -1,0 +1,205 @@
+/* Projects share a single title and section selector across all four views. */
+.project-heading {
+  display:grid; grid-template-columns:minmax(0,1fr) auto auto; align-items:center;
+  gap:14px; margin-bottom:20px;
+}
+.project-identity {overflow-wrap:anywhere}
+.project-identity h1 {font-size:clamp(22px,2.1vw,30px); line-height:1.4; font-weight:500}
+.project-meta {color:var(--muted); font-size:12px; margin-bottom:3px}
+.project-meta .mono {margin-right:8px}
+.project-sections, .project-options {
+  display:flex; align-items:center; background:var(--bg-surface); color:var(--ink);
+  border:1px solid var(--line); border-radius:9999px; padding:4px; gap:3px;
+}
+.project-options {width:42px; height:42px; justify-content:center}
+.project-sections button {
+  background:transparent; border:0; border-radius:9999px; padding:8px clamp(12px,1.2vw,20px);
+  font-size:14px; line-height:1.4; color:var(--ink-2); white-space:nowrap;
+}
+.project-sections button.active {background:var(--ink); color:var(--bg-surface)}
+.project-options:hover, .project-sections button:not(.active):hover {background:var(--accent-soft)}
+
+/* Counts describe the entire project. Only timeline events open details. */
+.project-overview, #record-form {
+  display:grid; gap:18px; align-items:start;
+  grid-template-columns:minmax(310px,1fr) minmax(0,2fr);
+}
+.project-overview > *, #record-form > * {min-width:0}
+.project-overview .kpi-grid {grid-template-columns:1fr 1fr; gap:22px 12px; margin:26px 0}
+.project-overview .kpi {padding:0; border:0; border-radius:0; background:none; box-shadow:none; min-width:0}
+.project-overview .kpi b {
+  font:400 clamp(24px,2.5vw,36px)/1.12 var(--font-mono); font-variant-numeric:tabular-nums;
+  letter-spacing:-.04em; overflow-wrap:anywhere;
+}
+.project-overview .kpi span {font-size:13px; color:var(--muted)}
+.project-summary > p {padding-top:14px; border-top:1px solid var(--line)}
+[data-theme^=graphite] .project-summary.card {
+  background:var(--lb-frosted,rgba(42,44,50,.88)); backdrop-filter:blur(18px);
+  border-color:rgba(255,255,255,.22); box-shadow:inset 0 1px 0 #ffffff16,0 8px 22px #16171a0f;
+  --muted:#d1d1d6;
+}
+[data-theme^=graphite] .project-summary .kpi {--muted:inherit}
+.project-timeline > .row:first-child {margin-bottom:16px}
+.timeline-filters {gap:2px}
+.project-timeline [aria-pressed=true], #stock-workspace .stock-switch [aria-pressed=true] {
+  color:var(--ink); background:color-mix(in srgb,var(--ink) 12%,transparent);
+}
+.project-timeline .dash-row {
+  gap:16px; padding:calc(var(--row-padding) + 3px) 6px;
+  border-top:1px solid var(--line); font-size:14px;
+}
+.project-timeline time {flex:none; font:13px var(--font-mono); color:var(--muted); min-width:10ch}
+.project-timeline .event-title {flex:1; min-width:0; overflow-wrap:anywhere}
+.project-timeline .event-title strong {font-size:14px; font-weight:500; color:var(--ink)}
+.event-title span {margin-top:2px}
+.project-timeline .icon {color:var(--muted); flex:none}
+.project-timeline [data-pages] {justify-content:flex-end; margin-top:14px}
+
+/* One group tile contains its factors and the three filtered destinations. */
+.project-groups .group-hub {
+  grid-template-columns:repeat(auto-fit,minmax(min(275px,100%),1fr));
+  max-height:none; overflow:visible;
+}
+.group-hub article, #study-deck .project-card, #section .sample-tile {
+  border:1px solid var(--line); border-radius:16px;
+  background:var(--bg-elevated); color:var(--ink);
+}
+.group-heading {display:flex; align-items:center; justify-content:space-between; gap:10px}
+.group-heading h2 {font-size:16px; font-weight:500; margin:0; min-width:0}
+.group-heading [data-act=delete-group] {flex:none; line-height:1; color:var(--muted)}
+.group-heading [data-act=delete-group]:enabled:hover {color:var(--danger)}
+.group-links {display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; margin-top:auto}
+.group-links button {
+  display:grid; justify-items:center; gap:3px; color:var(--muted); background:var(--bg-surface);
+  border:1px solid var(--line); border-radius:12px; font-size:12px; padding:9px 2px;
+}
+.group-links b {color:var(--ink); font:400 21px var(--font-mono)}
+.group-fields, .group-factors, .group-factors > div {
+  display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin-block:14px;
+}
+.group-fields > *, .group-factors label, #study-create label {min-width:0}
+.group-fields p {align-self:center}
+.group-factors > div {grid-template-columns:repeat(2,minmax(0,1fr)); margin:0; gap:8px}
+.group-create summary, .profile-extra summary, .material-templates summary {font-size:14px; width:fit-content; padding:5px 0}
+.group-create summary {padding:7px 14px; border:1px solid var(--line-strong); border-radius:999px; list-style:none}
+.group-create summary::before {content:"+ "; margin-right:5px}
+.group-create[open] summary::before {content:"− "}
+.group-create[open]:has(+ .group-hub) {border-bottom:1px solid var(--line); padding-bottom:16px}
+
+/* Durable group selection on the left, local filters and results on the right. */
+#stock-workspace .stock-switch {border-bottom:1px solid var(--line); padding-bottom:14px; margin-bottom:4px}
+.stock-switch [data-stock-mode=batch] {margin-left:auto}
+#inventory-slot .filters {align-items:center}
+#inventory-slot .filters select, #study-deck [data-deck-type] {max-width:min(210px,100%)}
+#lot-query, #section [data-deck-query] {flex:1 1 180px; width:auto; min-width:0}
+#section [data-deck-type] + button {margin-right:auto}
+#section .group-tiles {padding:0; align-content:start; gap:8px}
+#section .group-tiles:not(:has(button:nth-child(2))) {display:none}
+#section .group-tiles button {border-radius:14px; padding:10px 12px}
+#section .group-tiles [aria-pressed=true] {
+  color:var(--ink); background:color-mix(in srgb,var(--ink) 15%,var(--bg-surface));
+  border-color:color-mix(in srgb,var(--ink) 60%,transparent);
+}
+#section .group-tiles b {font:400 16px var(--font-mono)}
+#section .group-tiles button:focus-visible {outline-offset:-3px}
+#study-create {align-items:end; padding-bottom:15px; border-bottom:1px solid var(--line)}
+#study-create label {flex:1 1 150px}
+#study-create label:nth-child(2) {flex-grow:1.6}
+#study-deck [aria-controls=study-create][aria-expanded=true] {
+  background:transparent; color:var(--ink); border:1px solid var(--line-strong);
+}
+#sample-deck .sample-tile, #inventory-slot .lot-tile {aspect-ratio:auto; min-height:143px}
+#section .sample-tile strong {font:500 19px var(--font-mono)}
+#sample-deck .sample-tile span:first-of-type, #stock-code, #batch-codes {font-family:var(--font-mono)}
+#section .sample-tile:has(input:checked), #section .sample-tile:hover,
+#study-deck .project-card:hover, .group-links button:hover {
+  border-color:color-mix(in srgb,var(--ink) 42%,transparent);
+  background:color-mix(in srgb,var(--ink) 8%,var(--bg-elevated));
+}
+#section .lot-tile:has(input:checked) {box-shadow:inset 0 0 0 1px var(--ink)}
+#study-deck .project-card {padding:16px; gap:7px; min-height:160px}
+.study-meta, .study-tags {display:flex; align-items:center; justify-content:space-between; gap:8px; width:100%}
+.study-meta time {font:13px var(--font-mono); color:var(--muted)}
+.study-tags.row {margin-top:auto; justify-content:start}
+.study-tags .icon {margin-left:auto; color:var(--muted)}
+.study-deck .pill {background:var(--bg-surface)}
+.study-deck strong {font-size:17px; font-weight:500}
+#stock-workspace :is(.batch-line,.stock-line) {
+  display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px;
+}
+#stock-workspace label {min-width:0}
+.profile-extra > p {margin:6px 0 10px}
+.assigned-materials h2 {font-size:15px; margin-right:6px}
+.assigned-materials .pill {padding:3px 5px 3px 12px; font-size:13px; color:var(--ink)}
+.assigned-materials button {
+  border:0; background:none; color:var(--muted); font-size:17px; line-height:1.4; margin-left:4px;
+}
+.assigned-materials button:hover {color:var(--danger)}
+.custom-material {align-items:end; margin-block:5px 8px}
+.custom-material p {align-self:center; flex:1 1 250px}
+.material-templates {border-top:1px solid var(--line); padding-top:10px}
+.material-templates .checks {
+  display:grid; grid-template-columns:repeat(auto-fill,minmax(min(165px,100%),1fr));
+  gap:6px 10px; margin:12px 0 16px;
+}
+.material-templates .check {
+  background:var(--bg-elevated); border:1px solid var(--line); padding:7px;
+  border-radius:12px; font-size:13px; cursor:pointer; overflow-wrap:anywhere;
+}
+.material-templates .check:has(:checked) {border-color:var(--ink)}
+
+/* The record editor separates the experiment from its supporting material. */
+#record-form {grid-template-columns:minmax(0,1.8fr) minmax(300px,1fr)}
+.record-meta {display:grid; grid-template-columns:minmax(0,2fr) minmax(140px,1fr) minmax(110px,1fr); gap:10px}
+.record-meta label, #record-form .added-row > * {min-width:0; overflow-wrap:anywhere}
+#record-form [data-step-text], #record-form .qty-pair {flex:1 1 130px}
+#record-form h2 {font-size:16px; margin:0}
+#record-table input {min-width:8em; width:100%}
+#record-table td:last-child {width:78px; white-space:nowrap}
+#record-form .attachment-row {justify-content:space-between; padding:5px 0}
+.record-links > .row:has(h2) {
+  padding-top:16px; border-top:1px solid var(--line);
+}
+#record-form :is(#record-reagents,#record-steps,#reagent-hits):not(:empty) {margin-top:8px}
+#picked-record > p.help {display:none}
+#sample-profile {padding-bottom:16px}
+#sample-profile .btn {align-self:start}
+#sample-profile ~ .branch .branch-head strong {font-family:var(--font-mono)}
+
+@media (min-width:920px) {
+  :is(#inventory-slot,#sample-deck,#study-deck):has(> .group-tiles:not([hidden]) > button:nth-child(2)) {
+    display:grid; grid-template-columns:clamp(154px,15vw,218px) minmax(0,1fr);
+    grid-template-rows:var(--project-rows, min-content minmax(0,1fr));
+    align-items:start; column-gap:20px; row-gap:15px;
+  }
+  #inventory-slot {--project-rows:auto}
+  #study-deck:has(> #study-create:not([hidden])) {--project-rows:min-content min-content minmax(0,1fr)}
+  :is(#inventory-slot,#sample-deck,#study-deck) > .group-tiles {
+    grid-column:1; grid-row:1 / -1; grid-template-columns:minmax(0,1fr);
+    max-height:55vh; overflow:auto; padding-right:2px;
+  }
+  :is(#inventory-slot,#sample-deck,#study-deck) > :not(.group-tiles) {grid-column:2}
+}
+@media (max-width:919px) {
+  .project-overview, #record-form {grid-template-columns:minmax(0,1fr)}
+  .project-overview .kpi-grid {grid-template-columns:repeat(4,minmax(0,1fr)); margin:15px 0}
+  .group-factors, .group-fields {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .project-heading {grid-template-columns:minmax(0,1fr) auto}
+  .project-sections {grid-row:2; grid-column:1 / -1; justify-self:start; max-width:100%}
+  .project-options {grid-column:2; grid-row:1}
+}
+@media (max-width:680px) {
+  .project-heading {margin-bottom:14px}
+  .project-sections button {font-size:13px; padding:7px 9px}
+  .project-overview .kpi-grid {grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px}
+  .project-timeline .dash-row {gap:8px; flex-wrap:wrap; padding-inline:0}
+  .project-timeline time {font-size:12px}
+  .group-factors, .record-meta, #stock-workspace :is(.batch-line,.stock-line) {grid-template-columns:minmax(0,1fr)}
+  .group-fields p {grid-column:1/-1}
+  .stock-switch [data-stock-mode=batch] {margin-left:0}
+  #stock-workspace .stock-switch {display:grid; grid-template-columns:repeat(3,minmax(0,1fr))}
+  #stock-workspace .stock-switch button {padding-inline:4px}
+  #study-deck .study-deck {grid-template-columns:minmax(0,1fr)}
+  #section .sample-grid {grid-template-columns:repeat(auto-fill,minmax(min(132px,100%),1fr))}
+  #section .lot-scroll table {min-width:570px}
+}

@@ -141,7 +141,11 @@
             next.wells[position]=source.role==="standard"?{role:"standard",concentration:source.concentration}:{role:source.role};
           }
           if (!host.isConnected) return;
-          if (Object.keys(config.wells).length && !confirm("用模板替换当前排布？可撤销。")) return;
+          if (Object.keys(config.wells).length && !await root.LabDialogs.ask({
+            title: "替换当前排布？", message: `将套用模板「${file.name}」。替换后可以撤销。`,
+            accept: "替换", icon: "grid"
+          })) return;
+          if (!host.isConnected) return;
           save();
           Object.assign(config,next);
           selected=coordinates(next)[0];
@@ -155,7 +159,10 @@
       const next = {...config,[key]:key==="transpose"?event.target.value==="true":event.target.value};
       const valid = new Set(coordinates(next));
       const invalid = Object.keys(config.wells).filter((pos) => !valid.has(pos));
-      if (invalid.length && !confirm("改规格将移除 "+invalid.length+" 个超出范围的孔位（"+invalid.join("、")+"），是否继续？")) {
+      if (invalid.length && !await root.LabDialogs.ask({
+        title: "更改规格？", message: `切换后将移除 ${invalid.length} 个超出范围的孔位。`,
+        details: invalid.join("、"), accept: "更改规格", destructive: true, icon: "grid"
+      })) {
         render('[data-grid-setting="'+key+'"]');
         return;
       }

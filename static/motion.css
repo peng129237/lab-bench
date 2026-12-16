@@ -1,0 +1,129 @@
+/* All motion is optional. With reduced motion or no script the native
+   active, open, hidden and pressed styles are sufficient on their own. */
+@media screen and (prefers-reduced-motion:no-preference) {
+  :root {--ease-out-quiet:cubic-bezier(.2,.75,.25,1);--ease-in-quiet:cubic-bezier(.4,0,.5,1)}
+
+  /* A single moving surface under the text, including when tabs are rebuilt. */
+  [data-rail] {position:relative;isolation:isolate}
+  [data-rail]::before {
+    content:"";position:absolute;z-index:-1;pointer-events:none;top:0;left:0;
+    width:var(--pill-w);height:var(--pill-h);background:var(--ink);border-radius:999px;
+    transform:translate3d(var(--pill-x),var(--pill-y),0);
+  }
+  #main-nav[data-rail]::before {
+    background:var(--nav-color);
+    box-shadow:inset 0 1px 0 #ffffff26,0 3px 9px color-mix(in srgb,var(--nav-color) 16%,transparent);
+  }
+  [data-rail=slide]::before {
+    transition:transform 285ms var(--ease-drawer),width 285ms var(--ease-drawer),height 220ms var(--ease-drawer)
+  }
+  #main-nav[data-rail] button.active,
+  #main [data-rail] > button:is(.active,[aria-pressed=true]) {
+    background:transparent;box-shadow:none;transition:color 140ms ease-out 45ms
+  }
+  #main [data-rail=restore] > button:is(.active,[aria-pressed=true]) {color:var(--ink)}
+  #main [data-rail=restore] > button[data-rail-origin] {color:var(--bg-surface)}
+  #main [data-rail] > button:active {transform:none}
+  [data-rail] > button {transition:color 95ms ease-out,background-color 105ms ease-out}
+  [data-rail] > button:active {opacity:.72}
+  #main-nav .nav-badge {animation:badge-in 230ms var(--ease-drawer)}
+  @keyframes badge-in {from{opacity:0;scale:.8}}
+
+  /* Native button press and keyboard activation share one small displacement. */
+  :is(.btn,.btn-ghost,.btn-secondary,.btn-danger,.tool-round,.icon-close,
+      .cmdk-launch,.project-options,.return-context,.use-chip,.pick-lot,
+      .project-card,.sample-tile,.group-tiles button,.group-links button,
+      .settings-nav button,.stock-switch button,.timeline-filters button,summary) {
+    transition:transform 185ms var(--ease-drawer),background-color 175ms ease,
+      border-color 175ms ease,box-shadow 185ms ease,color 155ms ease,opacity 155ms ease
+  }
+  :is(.btn,.btn-ghost,.btn-secondary,.btn-danger,.tool-round,.icon-close,
+      .cmdk-launch,.project-options,.return-context,.use-chip,.pick-lot,
+      .group-tiles button,.group-links button,.settings-nav button,
+      .stock-switch button,.timeline-filters button):enabled:active,
+  :is(.ledger-menu,.group-create) > summary:active {
+    transform:scale(.96);transition-duration:70ms
+  }
+  :is(button.sample-tile,.project-card):enabled:active {transform:scale(.985);transition-duration:75ms}
+  #window-controls button svg,input:is([type=radio],[type=checkbox]) {
+    transition:scale 145ms var(--ease-drawer)
+  }
+  #window-controls button:active svg,input:is([type=radio],[type=checkbox]):enabled:active {
+    scale:.88;transition-duration:70ms
+  }
+  .well.selected,.physical-well[aria-pressed=true] {animation:press-in 200ms var(--ease-drawer)}
+  @keyframes press-in {from{scale:.94}}
+  :is(.return-context,.resource-entry,.dash-row,.study-tags) > :is(svg,.icon) {
+    transition:translate var(--motion)
+  }
+  @media (hover:hover) and (pointer:fine) {
+    :is(button.btn,.project-options,button.sample-tile,.project-card):enabled:hover:not(:active) {
+      transform:translateY(-1px);box-shadow:var(--shadow-sm)
+    }
+    :is(.resource-entry,.dash-row,.project-card .study-tags):hover > .icon:last-child {translate:2px}
+    .return-context:hover > svg {translate:-2px}
+  }
+
+  /* app.js and cmdk.js retain closing layers for 230 ms and 180 ms
+     respectively. Finish the exit before hidden removes them from layout. */
+  :is(.modal,.sheet):not([hidden]) {
+    background:#1414184a;backdrop-filter:blur(5px);opacity:0;
+    transition:opacity 155ms var(--ease-in-quiet)
+  }
+  :is(.modal,.sheet).open:not([hidden]) {opacity:1;transition:opacity 180ms ease-out}
+  .modal .modal-card {
+    opacity:1;transform:translateY(7px) scale(.925);transition:transform 150ms var(--ease-in-quiet)
+  }
+  .modal.open .modal-card {transform:none;transition:transform 265ms var(--ease-drawer)}
+  .sheet .sheet-card {
+    transform-origin:right center;transform:translateX(52px) scale(.975);
+    transition:transform 175ms var(--ease-in-quiet)
+  }
+  .sheet.open .sheet-card {transform:none;transition:transform 280ms var(--ease-drawer)}
+  #toast {transform:translate(-50%,9px) scale(.965);transition:opacity 140ms ease-out,transform 185ms var(--ease-drawer)}
+  #toast.show {transform:translate(-50%,0)}
+
+  /* Floating menus fold towards their trigger. Older WebView2 engines
+     without discrete display transitions keep the standard opening effect. */
+  .appearance-panel,details[open]>.ledger-popup,.workflow-heading details[open]>.btn-danger {
+    transform-origin:top right;animation:tool-in var(--motion)
+  }
+  #timer-panel {transform-origin:calc(100% - 122px) top}
+  #appearance-panel {transform-origin:calc(100% - 55px) top}
+  @keyframes tool-in {from{opacity:0;transform:translateY(-5px) scale(.94)}}
+  @supports (transition-behavior:allow-discrete) {
+    .app-header .appearance-panel {
+      animation:none;transition:transform var(--motion),opacity 160ms ease-out,display 155ms allow-discrete
+    }
+    .app-header .appearance-panel[hidden] {
+      opacity:0;transform:translateY(-4px) scale(.95);pointer-events:none;interactivity:inert;
+      transition-duration:150ms;transition-timing-function:var(--ease-in-quiet)
+    }
+    @starting-style {
+      .app-header .appearance-panel:not([hidden]) {opacity:0;transform:translateY(-5px) scale(.94)}
+    }
+  }
+  @supports (interpolate-size:allow-keywords) and selector(details::details-content) {
+    :is(.ledger-menu,.workflow-heading details)::details-content {
+      opacity:0;transition:opacity 135ms ease,content-visibility 135ms allow-discrete
+    }
+    :is(.ledger-menu,.workflow-heading details)[open]::details-content {opacity:1}
+    :is(.ledger-menu,.workflow-heading details):not([open])::details-content {pointer-events:none;interactivity:inert}
+    :is(.form-more,.profile-extra,.material-templates,.group-create,.plate-settings details)::details-content {
+      interpolate-size:allow-keywords;block-size:0;opacity:0;overflow:clip;overflow-clip-margin:4px;
+      transition:block-size 215ms var(--ease-out-quiet),opacity 165ms ease,content-visibility 215ms allow-discrete
+    }
+    :is(.form-more,.profile-extra,.material-templates,.group-create,.plate-settings details)[open]::details-content {
+      block-size:auto;opacity:1
+    }
+  }
+
+  /* Animate views when they enter, never a row per keystroke or timer tick. */
+  #main > :is(#ledger-card,.resource-columns,.resource-empty,#record-form),.settings-layout>.settings-nav,
+  :is(#ledger-filters,#study-create,[data-stock-page],[data-setting-panel]):not([hidden]) {
+    animation:panel-in var(--motion)
+  }
+  @keyframes panel-in {from{opacity:.58;transform:translateY(5px)}}
+  .bench-focus {animation:focus-in var(--motion)}
+  @keyframes focus-in {from{opacity:.76;scale:.988}}
+}

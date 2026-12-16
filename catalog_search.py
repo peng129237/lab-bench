@@ -119,8 +119,10 @@ def search(connection, query, limit=8):
     return {"groups": [group for group in groups if group["items"]]}
 
 
-def feed(connection):
+def feed(connection, limit=8):
     import server
+    if limit not in (8, 24, 48):
+        raise ValueError("请选择最近 8、24 或 48 条记录")
     reagents = [
         server.public_reagent(item)
         for item in server.rows(connection, "SELECT * FROM reagents WHERE COALESCE(deleted_at, '')='' ORDER BY id DESC")
@@ -167,7 +169,7 @@ def feed(connection):
                JOIN workflows ON workflows.id = runs.workflow_id
                JOIN projects ON projects.id = workflows.project_id
                WHERE COALESCE(projects.deleted_at, '')=''
-               ORDER BY runs.run_date DESC, runs.id DESC LIMIT 12""",
+               ORDER BY runs.run_date DESC, runs.id DESC LIMIT ?""", (limit,),
         ):
             recent.append({
                 "kind": run.get("kind") or "",
@@ -187,7 +189,7 @@ def feed(connection):
             """SELECT records.id, records.title, records.kind, records.record_date, records.project_id, projects.title AS project_title
                FROM records JOIN projects ON projects.id = records.project_id
                WHERE COALESCE(records.deleted_at, '')='' AND COALESCE(projects.deleted_at, '')=''
-               ORDER BY records.record_date DESC, records.id DESC LIMIT 12""",
+               ORDER BY records.record_date DESC, records.id DESC LIMIT ?""", (limit,),
         ):
             recent.append({
                 "kind": record.get("kind") or "",
@@ -203,8 +205,25 @@ def feed(connection):
     recent.sort(key=lambda item: (item.get("date") or "", item.get("sort") or 0), reverse=True)
     for item in recent:
         item.pop("sort", None)
+    # Show only saved layouts belonging to the visible feed. Exclude patient,
+    # sample, file and result fields from the dashboard projection.
+    recent = recent[:limit]
+    plates = [item["run_id"] for item in recent if item["kind"] == "qpcr" and item["step"] == "qpcr"]
+    if plates and _table(connection, "plate_wells"):
+        layouts = {key: [] for key in plates}
+        for well in server.rows(connection, f"""
+            SELECT run_id, row_letter || col_num AS position, gene
+            FROM plate_wells WHERE run_id IN ({','.join('?' for _ in plates)})
+            ORDER BY row_letter, col_num""", tuple(plates)):
+            layouts[well.pop("run_id")].append(well)
+        for item in recent:
+            if item.get("run_id") in layouts:
+                item["wells"] = layouts[item["run_id"]]
+    # Only box names are needed until the user requests a storage view.
+    boxes = server.rows(connection, "SELECT id, name FROM storage_boxes ORDER BY temp, freezer, id") if _table(connection, "storage_boxes") else []
     return {
+        "boxes": boxes,
         "kpis": {"reagents": len(reagents), "alerts": alert_total, "projects": project_count, "active": active},
         "attention": attention,
-        "recent": recent[:8],
+        "recent": recent,
     }

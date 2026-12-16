@@ -73,7 +73,10 @@
   }
 
   async function deleteBottle(bottleId) {
-    if (!confirm("删除这一瓶？合计库存会跟着变。")) return;
+    if (!await root.LabDialogs.ask({
+      title: "删除这一瓶？", message: "删除后将重新计算这支试剂的合计库存。",
+      accept: "删除", destructive: true
+    })) return;
     await bridge().api("DELETE", `/api/bottles/${bottleId}`);
     const data = await bridge().api("GET", "/api/bootstrap");
     bridge().state.reagents = data.reagents;

@@ -46,28 +46,28 @@
     }
     workspace.querySelectorAll("[data-stock-mode]").forEach(tab =>
       tab.addEventListener("click",() => switchTo(tab.dataset.stockMode)));
-    slot.innerHTML = `<div class="row"><h2>在库批次</h2><span class="help">按存放位置排序 · 勾选仅供核对和打印</span>
-        <button type="button" class="btn-secondary small right" data-inventory="tiles"></button></div>
-      <div data-inventory-groups></div>
+    slot.innerHTML = `<div data-inventory-groups aria-label="按分组查看" role="group"></div>
+      <div class="stack inventory-body">
       <div class="filters">
-        <label class="search-label">搜索<input type="search" id="lot-query" placeholder="样本、批次、分组或位置" value="${esc(view.query)}"></label>
-        <label>材料<select id="lot-kind"><option value="">全部材料</option>${kinds.map(k=>`<option ${k===view.kind?"selected":""}>${esc(k)}</option>`).join("")}</select></label>
-        <label>冻存孔位<select id="lot-place"><option value="">全部位置</option><option value="yes">已定位</option><option value="no">未关联孔位</option></select></label>
-        <button type="button" class="btn-ghost" data-inventory="reset">重置筛选</button>
-      </div><div class="row">
-        <strong id="lot-count" aria-live="polite"></strong>
+        <input type="search" aria-label="筛选在库批次" id="lot-query" placeholder="样本、批次、分组或位置" value="${esc(view.query)}">
+        <select id="lot-kind" aria-label="按材料筛选"><option value="">全部材料</option>${kinds.map(k=>`<option ${k===view.kind?"selected":""}>${esc(k)}</option>`).join("")}</select>
+        <select id="lot-place" aria-label="按冻存孔位筛选"><option value="">全部位置</option><option value="yes">已定位</option><option value="no">未关联孔位</option></select>
+        <button type="button" class="btn-ghost small" data-inventory="reset">重置</button>
+        <button type="button" class="btn-secondary small right" data-inventory="tiles"></button>
+      </div><div class="row inventory-selection">
+        <span id="lot-count" class="help" aria-live="polite"></span>
+        <button type="button" class="btn-secondary small" data-inventory="all">全选筛选结果</button>
         <button type="button" class="btn-ghost small" data-inventory="only">只看已选</button>
         <button type="button" class="btn-ghost small" data-inventory="clear">清空勾选</button>
-        <button type="button" class="btn-secondary right" data-inventory="list">核对单</button>
-        <button type="button" class="btn" data-inventory="labels">预览标签</button>
+        <button type="button" class="btn-secondary small right" data-inventory="list">核对单</button>
+        <button type="button" class="btn small" data-inventory="labels">预览标签</button>
       </div>
-      <div class="row"><button type="button" class="btn-secondary small" data-inventory="all">全选筛选结果</button>
-        <div class="row right" data-pages></div></div>
+      <div class="row right" data-pages></div>
       <div class="sample-grid" data-lot-tiles></div>
       <div class="table-wrap lot-scroll"><table><thead><tr>
         <th><input type="checkbox" id="lot-all" aria-label="全选当前筛选结果" title="全选当前筛选结果"></th>
         <th>样本 / 分组</th><th>批次</th><th>材料</th><th>余量</th><th>存放位置</th>
-      </tr></thead><tbody></tbody></table></div>`;
+      </tr></thead><tbody></tbody></table></div></div>`;
     const find = css => slot.querySelector(css);
     find("#lot-place").value = view.place;
     const chosen = () => rows.filter(r => view.selected.has(r.id));
@@ -77,16 +77,20 @@
       find("#lot-all").checked = !!count && count === visible.length;
       find("#lot-all").disabled = !visible.length;
       find("#lot-all").indeterminate = !!count && count < visible.length;
-      find("#lot-count").textContent = `显示 ${visible.length} / ${rows.length}　已选 ${view.selected.size}${count < view.selected.size ? `（含 ${view.selected.size-count} 项筛选外批次）` : ""}`;
-      for (const action of ["only","clear","list","labels"]) find(`[data-inventory=${action}]`).disabled = !view.selected.size;
+      const chosenText = view.selected.size ? `　已选 ${view.selected.size}${count < view.selected.size ? `（含 ${view.selected.size-count} 项筛选外批次）` : ""}` : "　按位置排序 · 勾选后可核对和打印";
+      find("#lot-count").textContent = `在库 ${visible.length} / ${rows.length}${chosenText}`;
+      for (const action of ["only","clear","list","labels"]) find(`[data-inventory=${action}]`).hidden = !view.selected.size;
       const only = find("[data-inventory=only]");
       only.setAttribute("aria-pressed",String(view.only));
       only.textContent = view.only ? "返回筛选结果" : "只看已选";
+      const toggle = find("[data-inventory=tiles]");
+      const toolbar = find(view.only ? ".inventory-selection" : ".filters");
+      if (toggle.parentElement !== toolbar) toolbar.append(toggle);
       find(".filters").hidden = view.only;
       find("[data-inventory-groups]").hidden = view.only;
       find("[data-inventory=all]").hidden = !view.tiles || view.only;
       find("[data-inventory=all]").disabled = !visible.length;
-      find("[data-inventory=tiles]").textContent = view.tiles ? "切换到表格" : "切换到方块";
+      toggle.textContent = view.tiles ? "切换至表格" : "切换至方块";
     }
     function paint() {
       if (!view.selected.size) view.only = false;

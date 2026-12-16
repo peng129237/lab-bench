@@ -15,7 +15,7 @@ import sqlite3
 from contextlib import closing
 import threading
 from datetime import datetime, timedelta
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as _ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -53,6 +53,22 @@ WORKFLOW_MODULES = {
     "cell_culture": {"steps": ["cell_log"]},
 }
 CODE_RE = re.compile(r"^[A-Za-z0-9]{1,6}$")
+
+
+class ThreadingHTTPServer(_ThreadingHTTPServer):
+    # A cold WebView loads all the local CSS and JavaScript concurrently.
+    request_queue_size = 64
+
+
+def initial_theme():
+    """Use the notebook preference before the first paint, even on a new loopback port."""
+    if DB_PATH.is_file():
+        try:
+            with LOCK, closing(connect()) as connection:
+                return workspace_service.get_preferences(connection).get("theme", "graphite")
+        except sqlite3.Error:
+            pass
+    return "graphite"
 
 
 def now():
@@ -2537,9 +2553,12 @@ def dispatch(method, path, body):
     parts = [part for part in path.split("/") if part]
     if parts == ["api", "health"] and method == "GET":
         return {"ok": True}
-    if parts == ["api", "dashboard"] and method == "GET":
-        with LOCK, closing(connect()) as connection:
-            return catalog_search.feed(connection)
+    if parts == ["api", "dashboard"] and method in {"GET", "PUT"}:
+        with LOCK, closing(connect()) as connection, connection:
+            choices = workspace_service.dashboard_options(connection, (body or {}) if method == "PUT" else None)
+            if method == "PUT":
+                return choices
+            return {**catalog_search.feed(connection, choices["limit"]), "choices": choices}
     if parts == ["api", "search"] and method == "POST":
         with LOCK, connect() as connection:
             return catalog_search.search(connection, (body or {}).get("q") if isinstance(body, dict) else "")
@@ -3121,6 +3140,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         data = target.read_bytes()
+        if rel == "index.html" and initial_theme() == "graphite-dark":
+            data = data.replace(b'data-theme="graphite"', b'data-theme="graphite-dark"', 1)
         mime = {".html": "text/html", ".css": "text/css", ".js": "text/javascript"}.get(target.suffix) \
             or mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         self.send_response(200)

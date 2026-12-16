@@ -46,6 +46,12 @@ class WorkspaceUpgradeTests(unittest.TestCase):
             worker = threading.Thread(target=http.serve_forever, daemon=True)
             worker.start()
             try:
+                url = f"http://127.0.0.1:{http.server_port}/"
+                with urlopen(url, timeout=3) as response:
+                    self.assertIn(b'data-theme="graphite"', response.read())
+                self.call("PUT", "/api/workspace/appearance", {"theme":"graphite-dark"})
+                with urlopen(url, timeout=3) as response:
+                    self.assertIn(b'data-theme="graphite-dark"', response.read())
                 for route in ("/api/boxes", "/api/sops", "/api/lots/unboxed"):
                     with urlopen(f"http://127.0.0.1:{http.server_port}{route}", timeout=3) as response:
                         self.assertEqual(json.load(response), [])
@@ -57,8 +63,8 @@ class WorkspaceUpgradeTests(unittest.TestCase):
         path = "/api/workspace/timers"
         look = "/api/workspace/appearance"
         self.assertEqual(self.call("GET",path), {"items":[]})
-        for theme in ("pine", "night", "vector", "ion"):
-            body = {"theme":theme, "density":"compact", "accents":{"vector":"#00AACC"}}
+        for theme in ("graphite", "graphite-dark"):
+            body = {"theme":theme}
             self.assertEqual(self.call("PUT",look,body),body)
         timers = {"items":[{"label":"计时 A","end":1760000123456,"length":30000,"left":None},
                            {"label":"计时 B","end":None,"length":70000,"left":12000}]}
@@ -69,6 +75,33 @@ class WorkspaceUpgradeTests(unittest.TestCase):
         self.call("PUT",path,{"items":[]})
         self.assertEqual(self.call("GET",path),{"items":[]})
         self.assertEqual(self.call("GET",look),body)
+
+    def test_legacy_appearance_keeps_only_brightness(self):
+        look = "/api/workspace/appearance"
+        self.assertEqual(self.call("GET", look), {})
+        dashboard = {"mode": "calendar", "limit": 24}
+        self.call("PUT", "/api/dashboard", dashboard)
+        with server.connect() as conn:
+            conn.execute("INSERT OR REPLACE INTO workspace_preferences VALUES ('appearance', '{')")
+            conn.commit()
+            self.assertEqual(self.call("GET", look), {})
+            for old in ("ion", "night", "paper", "vector", "graphite", "unknown"):
+                expected = "graphite-dark" if old in ("ion", "night") else "graphite"
+                body = {"theme": old, "density": "compact", "accents": {old: "#CCAA00"}}
+                conn.execute("INSERT OR REPLACE INTO workspace_preferences VALUES ('appearance', ?)",
+                             (json.dumps(body),))
+                conn.commit()
+                self.assertEqual(self.call("GET", look), {"theme": expected})
+                previous = conn.execute("SELECT value FROM workspace_preferences WHERE key='appearance'").fetchone()
+                self.assertEqual(json.loads(previous["value"]), body)
+            self.assertEqual(self.call("PUT", look, dict(body, theme="graphite-dark")), {"theme":"graphite-dark"})
+            saved = conn.execute("SELECT value FROM workspace_preferences WHERE key='appearance'").fetchone()
+            self.assertEqual(json.loads(saved["value"]), {"theme":"graphite-dark"})
+            for invalid in ("ion", "night", "missing", None, []):
+                with self.assertRaises(ValueError):
+                    self.call("PUT", look, {"theme": invalid})
+                self.assertEqual(self.call("GET", look), {"theme":"graphite-dark"})
+        self.assertEqual(self.call("GET", "/api/dashboard")["choices"], dashboard)
 
     def test_invalid_timer_payload_cannot_replace_valid_list(self):
         path = "/api/workspace/timers"
