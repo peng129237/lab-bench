@@ -17,16 +17,24 @@
     return [...wells].sort((a,b)=>key(a[0])-key(b[0]));
   }
   function matchTube(pack,code){
-    const m=/^LB1:LOT:(\d+):(\d+):(.+)$/.exec(code);
-    if (!m) throw Error("请扫描 LabBench 冻存管标签");
+    const m=/^LB1:LOT:([1-9]\d*):([1-9]\d*):(.+)$/.exec(code);
+    if (!m || !Number.isSafeInteger(+m[1]) || !Number.isSafeInteger(+m[2])) throw Error("请扫描 LabBench 冻存管标签");
     if(!pack?.project || Number(m[1])!==pack.project.id) throw Error("该标签不属于当前随身包的项目");
     const lot=pack.lots.find(t=>t.id===Number(m[2]));
     if(!lot || encodeURIComponent(lot.code)!==m[3]) throw Error("当前清单中没有此批次，请核对标签或更新随身包");
     return lot.id;
   }
   function queryList(rows,query){
-    const terms=query.trim().toLocaleLowerCase().split(/[\t\n,，；;]+/).map(s=>s.trim()).filter(Boolean);
-    const seen=new Set(), exact=terms.length>1;
+    // Each pasted spreadsheet cell may be a complete ID, including its own punctuation.
+    const cells=query.trim().toLocaleLowerCase().split(/[\t\r\n]+/).map(s=>s.trim()).filter(Boolean);
+    const identifiers=new Set();
+    if(cells.some(s=>/[,，；;]/.test(s))){
+      for(const row of rows)for(const value of [row.sample,row.code,row.name,row.lot]){
+        if(value)identifiers.add(String(value).toLocaleLowerCase());
+      }
+    }
+    const terms=[...new Set(cells.flatMap(s=>identifiers.has(s)?[s]:s.split(/[,，；;]+/).map(t=>t.trim()).filter(Boolean)))];
+    const seen=new Set(), exact=terms.length>1 || cells.length>1 || identifiers.has(terms[0]);
     const wanted=new Set(terms);
     const result=rows.filter(row=>{
       const fields=(exact ? [row.sample,row.code,row.name,row.lot] :
@@ -70,7 +78,7 @@
   const noPack=()=>`<p class="hint">在电脑的「手机助手」选好孔板、安排、冻存盒或 SOP，再用这部手机扫码或打开加密文件。</p>${receiveBtn()}`;
   let state, selected=new Set(), query="", category="lots", limit=40, spot=0;
   let wake=null,wantsWake=false,storage=false,ready=false,updateReady=false,saveId=0;
-  let notifyTimer,writeTimer,photoBusy=false,hiddenAt=0,installPrompt,audio,active=false;
+  let notifyTimer,writeTimer,photoJob=null,photoError="",hiddenAt=0,installPrompt,audio,active=false;
   let pageEl=$("page");
   const mode=matchMedia("(prefers-color-scheme: dark)");
   function theme(){
@@ -340,7 +348,7 @@
   }
   function beginNote(text="",context=""){
     if(text.length>12000)throw Error("所选内容超过 12,000 字，请分批记录");
-    if(state.draft && (state.draft.text.trim()||state.draft.photo||state.draft.edit)){
+    if(state.draft && (state.draft.text.trim()||state.draft.photo||state.draft.edit||photoJob)){
       if (text || context){
         if (state.draft.ref!==(state.pack?.project?.ref||"") || state.draft.edit) {
           jump("notes");toast("请先处理当前草稿，再记录新内容",true);return false;
@@ -369,7 +377,7 @@
           <input type="file" accept="image/*" id="gallery" hidden>
           ${action("camera",ico("scan",18)+"拍照","text")}${action("gallery","相册","text")}
           ${action("reset-note","取消","text")}
-          ${action("save-note",d.edit?"保存修改":"保存","primary",photoBusy?"disabled":"")}
+          ${action("save-note",photoJob?"处理中":d.edit?"保存修改":"保存","primary",photoJob?"disabled":"")}
         </div>
         <small>照片将压缩并移除元数据，请另存原件。速记保存在此浏览器，记得及时回传。</small>
       </section>
@@ -387,7 +395,7 @@
           ${selected.size?action("delete-selected","删除已选 "+selected.size+" 条","text danger"):""}`:""}`;
   }
   function storeNote(){
-    if(photoBusy)return;
+    if(photoJob)return;
     const d=state.draft||draftFor();
     d.text=$("body-text").value.trim();
     if(d.text.length>12000)throw Error("每条速记最多 12,000 字，请分批记录");
@@ -426,6 +434,23 @@
       }
       throw Error("照片压缩后仍过大，请换一张");
     }finally{URL.revokeObjectURL(url);}
+  }
+  function showPhotoError(){
+    if(!photoError || !active || document.hidden)return;
+    toast(photoError,true);photoError="";
+  }
+  async function finishPhoto(job,file){
+    let photo,error;
+    try {photo=await compressPhoto(file);}
+    catch(e){error=e.message||"照片未能保存，请重新选择";}
+    // A cancelled or replaced draft no longer owns this asynchronous result.
+    if(photoJob!==job || state?.draft!==job.draft)return;
+    photoJob=null;
+    if(photo)job.draft.photo=photo;
+    else photoError=error;
+    if(active && state.page==="notes")draw();
+    showPhotoError();
+    await save();
   }
 
 
@@ -542,15 +567,16 @@
   async function clearAll(){
     if(!confirm("清空这里的随身包、草稿、速记、照片、计时和设置？请先回传。电脑上的记录会保留。"))return;
     clearTimeout(writeTimer);
-    active=false;
+    active=false;photoJob=null;photoError="";
     try { if(storage)await V.clear();location.reload(); }
-    catch(e){active=!!state;toast(e.message,true);}
+    catch(e){active=!!state;if(active)draw();toast(e.message,true);}
   }
   async function lockNow(){
     if(!active||!V.protected)return;
     active=false;
     document.body.style.visibility="hidden";
     for (const dialog of document.querySelectorAll("dialog[open]"))dialog.close();
+    if(photoJob)await photoJob.done;
     if(writeTimer)await save();
     await V.suspend(state);
     state=null;query="";spot=0;selected.clear();wantsWake=false;
@@ -578,7 +604,7 @@
       state=init();storage=false;warn("临时模式。当前浏览器无法保存数据，离开前请回传速记。");
     }
     if(state.pack)T.validate(state.pack,"pack");
-    active=true;theme();draw();
+    active=true;theme();draw();showPhotoError();
     if(location.protocol!=="file:") history.replaceState({page:state.page},"");
     if(state.sound)document.addEventListener("pointerdown",enableAudio,{once:true});
   }
@@ -674,15 +700,16 @@
         beginNote("",state.page==="home"&&f ? label(f.title,f.plate?"#"+f.plate.id:null,
           f.selected?(f.plate?f.selected[0]:"第 "+f.selected[0]+" 步"):"",f.selected?.[1]):"");return;
       case "to-journal":pageEl.querySelector(".note-tools")?.scrollIntoView({block:"start"});return;
-      case "photo":if(beginNote())$("camera").click();return;
-      case "gallery":case "camera":if(!photoBusy)$(what).click();return;
-      case "unphoto":if(state.draft)state.draft.photo="";break;
+      case "photo":if(beginNote()&&!photoJob)$("camera").click();return;
+      case "gallery":case "camera":if(!photoJob)$(what).click();return;
+      case "unphoto":photoJob=null;if(state.draft)state.draft.photo="";break;
       case "reset-note":
-        if(state.draft && (state.draft.text||state.draft.photo) && !confirm("放弃这份草稿？已保存的速记不会被删除。"))return;
-        state.draft=null;break;
+        if(state.draft && (state.draft.text||state.draft.photo||photoJob) && !confirm("放弃这份草稿？已保存的速记不会被删除。"))return;
+        photoJob=null;state.draft=null;break;
       case "save-note":storeNote();return;
       case "edit-note":
-        if(state.draft && (state.draft.text||state.draft.photo||state.draft.edit) && !confirm("替换当前未保存的草稿？"))return;
+        if(state.draft && (state.draft.text||state.draft.photo||state.draft.edit||photoJob) && !confirm("替换当前未保存的草稿？"))return;
+        photoJob=null;
         state.draft={...entry,edit:entry.issued?null:entry.id};
         delete state.draft.id;delete state.draft.issued;
         if(entry.issued){state.draft.date=day();state.draft.time=time();}
@@ -721,17 +748,14 @@
     else if(t.id==="all-notes")selected=t.checked?new Set(state.notes.map(e=>e.id)):new Set();
     else if(t.dataset.choose){if(t.checked)selected.add(t.dataset.choose);else selected.delete(t.dataset.choose);}
     else if(t.id==="camera" || t.id==="gallery"){
-      if(!t.files[0])return;
+      if(!t.files[0] || photoJob)return;
       const d=state.draft ||= draftFor();
       if(d.photo&&!confirm("替换当前草稿中的照片？")){t.value="";return;}
-      photoBusy=true;
-      try {
-        const saveBtn=pageEl.querySelector('[data-do="save-note"]');
-        if(saveBtn)saveBtn.disabled=true;
-        d.photo=await compressPhoto(t.files[0]);
-      }catch(err){toast(err.message,true);}
-      finally{photoBusy=false;}
-      if(state.page!=="notes"){void save();return;}
+      const saveBtn=pageEl.querySelector('[data-do="save-note"]');
+      if(saveBtn){saveBtn.disabled=true;saveBtn.textContent="处理中";}
+      const job=photoJob={draft:d};
+      job.done=finishPhoto(job,t.files[0]);
+      return job.done;
     }else return;
     draw();void save();
   });
@@ -744,7 +768,7 @@
         await lockNow();
         return;
       }
-      tick();void requestWake();
+      tick();void requestWake();showPhotoError();
     }
   });
   root.addEventListener("pagehide",()=>{if(active && writeTimer)void save();});
