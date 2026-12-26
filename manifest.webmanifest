@@ -1,0 +1,19 @@
+{
+  "name": "LabBench 实验助手",
+  "short_name": "LabBench",
+  "description": "在实验台旁查找样本、跟读孔板和步骤、并行计时，离线保存现场速记。",
+  "lang": "zh-CN",
+  "dir": "ltr",
+  "id": "./",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "theme_color": "#1c1d22",
+  "background_color": "#1c1d22",
+  "categories": ["productivity", "utilities"],
+  "icons": [
+    {"src": "./icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+    {"src": "./icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+    {"src": "./icon-maskable.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}
+  ]
+}

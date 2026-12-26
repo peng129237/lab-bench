@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#f4f4f5">
+  <meta name="apple-mobile-web-app-title" content="LabBench">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; connect-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; manifest-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <title>LabBench · 随身实验台</title>
+  <link rel="icon" href="./icon-192.png">
+  <link rel="apple-touch-icon" href="./apple-touch-icon.png">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="stylesheet" href="./mobile.css">
+  <link rel="stylesheet" href="./math_tools.css">
+  <link rel="stylesheet" href="./transfer.css">
+  <script defer src="./vendor/qrcode.js"></script>
+  <script defer src="./vendor/jsQR.js"></script>
+  <script defer src="./icons.js"></script>
+  <script defer src="./record_tools.js"></script>
+  <script defer src="./transfer.js"></script>
+  <script defer src="./math_tools.js"></script>
+  <script defer src="./vault.js"></script>
+  <script defer src="./mobile.js"></script>
+</head>
+<body>
+  <div id="pocket">
+    <header id="cap">
+      <div class="brand">
+        <svg viewBox="0 0 36 36" width="29" height="29" aria-hidden="true"><path fill="currentColor" d="m2 10 16-9 16 9v7l-16-9-10 6v9l10 6 10-6v-2l-10-6-5 3v-6l5-3 16 9v8l-16 9L2 26Z"/><path fill="var(--rose)" d="m12 20 6-3.5 6 3.5-6 3.5Z"/></svg>
+        <strong>LabBench</strong>
+      </div>
+      <div id="actions"></div>
+    </header>
+    <div id="storage-warning" role="alert" hidden></div>
+    <button id="alarm" data-jump="timers" hidden aria-live="polite"></button>
+    <main id="page" tabindex="-1">
+      <p>正在打开本机工作区…</p>
+      <noscript>需要启用 JavaScript 才能使用随身实验台。</noscript>
+    </main>
+    <nav id="rail" aria-label="随身实验台" hidden></nav>
+    <div role="status" id="notice" hidden></div>
+  </div>
+</body>
+</html>

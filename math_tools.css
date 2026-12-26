@@ -1,0 +1,139 @@
+/* LabBench tokens when present, independent fallbacks for the offline page. */
+#lb-math {
+  --math-bg:var(--bg-surface,#fafafb); --math-tray:var(--bg-canvas,#ececee);
+  --math-ink:var(--ink,#18181b); --math-muted:var(--muted,#64666e);
+  --math-line:var(--line-strong,#19192033); --math-rose:var(--rose,#d94a60);
+  --math-error:var(--danger-fg,#aa2e44); --math-radius:var(--r-sm,10px);
+  --math-pad:24px; --math-height:100vh; --math-top:0px;
+  position:fixed; inset:var(--math-top) 0 calc(100% - var(--math-top) - var(--math-height));
+  width:min(480px,100%); max-width:none; max-height:none;
+  margin:auto; padding:0; border:0; border-radius:var(--r-lg,22px);
+  background:var(--math-bg); color:var(--math-ink); color-scheme:light;
+  box-shadow:0 24px 90px #06070d45;
+  font:14px/1.5 var(--font-sans,"Segoe UI","PingFang SC","Microsoft YaHei UI",sans-serif);
+  font-variant-numeric:tabular-nums; text-align:left; overflow:hidden; overscroll-behavior:contain;
+}
+[data-theme=graphite-dark] #lb-math {
+  color-scheme:dark;
+  --math-bg:var(--bg-surface,#1b1c21); --math-tray:var(--bg-canvas,#111216);
+  --math-ink:var(--ink,#f4f4f5); --math-muted:var(--muted,#a9aab3);
+  --math-line:var(--line-strong,#ffffff32); --math-rose:var(--rose,#f17a8f);
+  --math-error:var(--danger-fg,#ff96a6);
+}
+#lb-math::backdrop {background:#11121765; backdrop-filter:blur(4px)}
+#lb-math, #lb-math * {box-sizing:border-box}
+#lb-math [hidden] {display:none}
+#lb-math .math-panel {
+  display:flex; flex-direction:column;
+  max-height:calc(var(--math-height) - max(20px,env(safe-area-inset-top)) - env(safe-area-inset-bottom));
+}
+#lb-math .math-heading, #lb-math .math-body {
+  padding-inline:max(var(--math-pad),env(safe-area-inset-left)) max(var(--math-pad),env(safe-area-inset-right));
+}
+#lb-math .math-body {
+  min-height:0; padding-bottom:var(--math-pad); overflow:auto; overscroll-behavior:contain;
+  scroll-padding-block:12px;
+}
+#lb-math :is(button,input,select,textarea) {
+  min-height:44px; min-width:44px; margin:0; border:1px solid var(--math-line);
+  border-radius:var(--math-radius); background:var(--math-bg); color:var(--math-ink);
+  font:inherit; font-variant-numeric:tabular-nums; line-height:1.35;
+  letter-spacing:normal; box-shadow:none; touch-action:manipulation;
+}
+#lb-math :is(input,select,textarea) {width:100%; font-size:16px; padding:8px 11px}
+#lb-math select {appearance:auto; padding-inline:9px 4px; cursor:pointer}
+#lb-math input::placeholder {color:var(--math-muted)}
+#lb-math button {
+  display:inline-flex; justify-content:center; align-items:center; gap:6px;
+  padding:6px 10px; border:0; background:transparent; cursor:pointer;
+  font-weight:550; transition:color .14s,background-color .14s;
+}
+#lb-math button:enabled:active {opacity:.75}
+#lb-math :is(input,select,textarea):focus, #lb-math button:focus-visible {
+  outline:2px solid var(--math-rose); outline-offset:1px;
+}
+#lb-math [aria-invalid=true] {border-color:var(--math-error)}
+#lb-math .math-heading {display:flex; align-items:center; padding-block:11px 8px}
+#lb-math h2 {
+  display:flex; align-items:center; gap:10px; flex:1; margin:0;
+  font:inherit; font-size:19px; font-weight:650; color:var(--math-ink); outline:none;
+}
+#lb-math h2 svg {color:var(--math-rose); width:22px; height:22px}
+#lb-math [data-math-action=close] {margin-right:-10px}
+#lb-math [data-math-action=close] svg {width:22px; height:22px}
+#lb-math [data-math-action=clear] {color:var(--math-muted)}
+#lb-math .math-modes {
+  display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:2px; padding:3px;
+  border-radius:calc(var(--math-radius) + 3px); background:var(--math-tray);
+}
+#lb-math .math-modes button {padding-inline:1px; color:var(--math-muted)}
+#lb-math .math-modes [aria-pressed=true] {
+  background:var(--math-bg); color:var(--math-ink); font-weight:650; box-shadow:0 1px 4px #0001;
+}
+#lb-math .math-fields {display:grid; gap:12px; padding-block:21px}
+#lb-math .math-row {display:grid; grid-template-columns:86px minmax(0,1fr) 126px; align-items:center; gap:10px}
+#lb-math .math-row > :nth-child(2):last-child {grid-column:2 / -1}
+#lb-math .math-row > :first-child {display:block; font:inherit; color:var(--math-ink); cursor:default}
+#lb-math .math-row > span:nth-child(3) {padding-left:11px; color:var(--math-muted)}
+#lb-math [data-math-action=swap] {justify-self:start; padding-inline:9px}
+#lb-math .math-rule {display:flex; justify-content:space-between; flex-wrap:wrap; gap:4px; font-size:13px; color:var(--math-muted)}
+#lb-math [data-math-long]:not(:empty) {
+  margin:-4px 0 12px; font-size:14px; overflow-wrap:anywhere;
+  font-family:var(--font-mono,"Consolas",monospace);
+}
+#lb-math .math-output {
+  display:grid; align-content:center; min-height:98px; padding:15px 18px;
+  border-radius:var(--r-md,15px); background:var(--math-tray);
+  background:color-mix(in srgb,var(--math-rose) 7%,var(--math-bg));
+  overflow-wrap:anywhere; user-select:text;
+}
+#lb-math [data-math-results] > div {
+  display:flex; align-items:baseline; justify-content:space-between; gap:8px;
+  font-size:14px; margin-top:4px;
+}
+#lb-math [data-math-results] span {flex-shrink:0}
+#lb-math [data-math-results] strong {min-width:0; text-align:right; font-weight:550}
+#lb-math [data-math-results] > div:first-child {display:block; margin:0; font-size:13px; color:var(--math-muted)}
+#lb-math [data-math-results] > div:first-child strong {
+  display:block; margin:2px 0; color:var(--math-ink); text-align:left;
+  font-size:clamp(23px,5.6vw,30px); font-weight:650; line-height:1.25;
+}
+#lb-math #lb-math-message {color:var(--math-muted)}
+#lb-math #lb-math-message.math-error {color:var(--math-error)}
+#lb-math [data-math-results]:not(:empty) + #lb-math-message:not(:empty) {margin-top:7px; font-size:13px}
+#lb-math .math-footer {display:flex; gap:9px; align-items:center; margin-top:16px}
+#lb-math .math-footer select {width:84px}
+#lb-math [data-math-action=copy] {margin-left:auto; padding-inline:20px; color:var(--math-bg); background:var(--math-ink)}
+#lb-math [data-math-action=copy]:disabled {background:var(--math-tray); color:var(--math-muted); cursor:default}
+#lb-math [data-math-feedback]:not(:empty) {margin-top:10px; color:var(--math-error)}
+#lb-math textarea {margin-top:8px; height:116px; resize:vertical; user-select:text}
+@media (hover:hover) {
+  #lb-math button:enabled:hover:not([aria-pressed=true]):not([data-math-action=copy]) {
+    color:var(--math-ink); background:var(--accent-soft,#8882);
+  }
+  #lb-math [data-math-action=copy]:enabled:hover {background:var(--accent-hover,var(--math-ink))}
+}
+@media (max-width:510px) {
+  #lb-math {--math-pad:clamp(14px,4.6vw,22px); width:100%; border-radius:21px 21px 0 0; margin-bottom:0}
+  #lb-math .math-panel {max-height:calc(var(--math-height) - max(8px,env(safe-area-inset-top)))}
+  #lb-math .math-heading {padding-block:6px}
+  #lb-math .math-body {padding-bottom:calc(var(--math-pad) + env(safe-area-inset-bottom))}
+  #lb-math .math-fields {gap:10px; padding-block:16px}
+  #lb-math .math-row {grid-template-columns:76px minmax(0,1fr) 108px; gap:8px}
+  #lb-math .math-output {padding:13px 15px; min-height:86px}
+  #lb-math .math-footer {margin-top:12px}
+}
+@media (max-width:360px) {
+  #lb-math {font-size:13px}
+  #lb-math .math-row {grid-template-columns:66px minmax(0,1fr) 100px; gap:6px}
+  #lb-math input, #lb-math select {padding-inline:6px 2px}
+  #lb-math [data-math-action=copy] {padding-inline:12px}
+  #lb-math .math-rule {font-size:12px}
+}
+@media (prefers-reduced-motion:no-preference) {
+  #lb-math[open] {animation:lb-math-enter .16s var(--ease-drawer,ease-out)}
+  @keyframes lb-math-enter {from {opacity:0; transform:translateY(8px)}}
+}
+@media (prefers-reduced-motion:reduce) {
+  #lb-math button {transition:none}
+}
