@@ -229,7 +229,8 @@
       stage.innerHTML=root.LabPlatePreview.drawing(wells)+controls()+
         (genes.length ? `<div class="map-pin gene-pin">${selectView("gene","按靶标查看孔位",label,
           [["","全部靶标"],...genes.map(g=>[g,g+" · "+wells.filter(w=>w.gene===g).length+" 孔"])],gene)}</div>` : "")+
-        `<div class="map-note" aria-live="polite">${title}<span></span></div>`;
+        `<div class="map-note" aria-live="polite">${title}<span></span></div>
+          <button type="button" class="plate-import" data-quick="cq" data-project="${selected.project_id}" data-flow="${selected.workflow_id}" data-run="${selected.run_id}" title="给这块孔板导入结果">${icon("upload",15)} 导入本板</button>`;
       highlight();
     }
     function highlight() {
@@ -495,7 +496,7 @@
     const stamp = `${date.getFullYear()}.${num(date.getMonth()+1)}.${num(date.getDate())}　星期${"日一二三四五六"[date.getDay()]}`;
     host.innerHTML = `<div class="desk-top page-head">
         <div><h1>项目工作台</h1><time>${stamp}</time></div>
-        <button type="button" class="btn" data-act="open-project-dialog">${icon("plus",17)} 新建项目</button>
+        ${root.LabShortcuts.toolbar()}
       </div>
       <div class="desk-overview">
         <section class="desk-projects" aria-label="项目概览"></section>
@@ -510,6 +511,7 @@
         <section class="card desk-panel monitor-panel">${inventory()}</section>
       </div>`;
     showProjects(host.querySelector(".desk-projects"),bridge().state.projects);
+    root.LabShortcuts.mount(host);
     const recent = host.querySelector(".recent-panel"), stage = host.querySelector(".plate-stage");
     saving.then(()=>bridge().api("GET","/api/dashboard")).then(data=>{
       if (recent.isConnected) showRecent(recent,stage,data);

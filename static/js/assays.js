@@ -2,7 +2,12 @@
 (function (root) {
   const memory = {};
   const hydrated = new Set(), loading = new Map(), queues = new Map();
-  let draftTimer = null;
+  // 打开、查看历史和切换步骤都会填充默认值。只有编辑操作才触发自动暂存。
+  const changedDrafts = new Set(), draftTimers = new Map();
+  function cancelDraftTimer(id) {
+    clearTimeout(draftTimers.get(id));
+    draftTimers.delete(id);
+  }
   const draftKeys = ["elisa","bca","wb","animal","cell","step","sopId","sopSnapshot","runIds","operations"];
   function draftOf(data) {
     const draft = Object.fromEntries(draftKeys.map((key) => [key,data[key]]));
@@ -18,13 +23,18 @@
   }
   function saveLocal(id,data,quiet=true) {
     const draft = draftOf(data);
+    cancelDraftTimer(id);
+    changedDrafts.delete(id);
     const previous = queues.get(id) || Promise.resolve();
     const current = previous.catch(() => {}).then(() => bridge().api("PUT",`/api/workflows/${id}/draft`,{draft}));
     queues.set(id,current);
     current.then(() => {
+      if (current !== queues.get(id) || changedDrafts.has(id)) return;
       const node=field("assay-draft-state");
       if (node && workflow()?.id===id) node.textContent="草稿已保存";
     }).catch((error) => {
+      if (current !== queues.get(id)) return;
+      changedDrafts.add(id);
       if (workflow()?.id===id) {
         const node=field("assay-draft-state");
         if (node) node.textContent="草稿保存失败";
@@ -37,14 +47,14 @@
     const item=workflow();
     if (!item || !hydrated.has(item.id)) return;
     const data=bag();
-    clearTimeout(draftTimer);
-    draftTimer=setTimeout(() => saveLocal(item.id,data),500);
+    changedDrafts.add(item.id);
+    cancelDraftTimer(item.id);
+    draftTimers.set(item.id,setTimeout(() => saveLocal(item.id,data),500));
   }
   function leave() {
     const item=workflow();
-    if (!item || !hydrated.has(item.id) || !field("assay-form")) return;
+    if (!item || !changedDrafts.has(item.id) || !field("assay-form")) return;
     capture();
-    clearTimeout(draftTimer);
     saveLocal(item.id,bag());
   }
   function prepare(item,data) {
@@ -193,7 +203,7 @@
     data.wb.images = read("wb-images", data.wb.images);
     data.wb.control = read("wb-control", data.wb.control);
     data.wb.rowsText = read("wb-rows", data.wb.rowsText);
-    if (document.querySelector("[data-wb-antibody]")) data.wb.antibodies = readAntibodies();
+    if (field("wb-note")) data.wb.antibodies = readAntibodies();
     Object.assign(data.animal, {
       reagentId: read("animal-reagent", data.animal.reagentId),
       dose: read("animal-dose", data.animal.dose),
@@ -249,7 +259,11 @@
       <div class="row"><span id="assay-draft-state" class="help"></span><button type="button" class="btn-secondary" data-act="save-assay-draft">保存草稿</button>
       <button type="button" class="btn-ghost" data-act="assay-sop">引用 SOP</button>
       <details><summary>更多</summary><button type="button" class="btn-danger" data-act="delete-workflow">删除这个流程</button></details></div></div>
-      ${data.sopSnapshot ? `<p class="help">已引用 SOP · ${esc(data.sopSnapshot.title)} v${esc(data.sopSnapshot.version)}</p>` : ""}
+      ${data.sopSnapshot ? `<details class="assay-plan"><summary>已引用 SOP · ${esc(data.sopSnapshot.title)} v${esc(data.sopSnapshot.version)}</summary>
+        <div class="sop-content" data-sop-title="${esc(data.sopSnapshot.title)}">
+          ${data.sopSnapshot.protocol ? `<p class="preserve-lines">${esc(data.sopSnapshot.protocol)}</p>` : ""}
+          <ol>${(data.sopSnapshot.steps || []).map(step => `<li><span data-sop-label>${esc(step.text)}</span> ${root.LabRecordEditor.timerButton(step.text)}</li>`).join("")}</ol>
+        </div></details>` : ""}
       <div class="steps" role="group" aria-label="实验步骤" ${steps.length < 2 ? "hidden" : ""}>${steps.map(([id, label]) => `<button type="button" data-act="assay-step" data-step="${id}" aria-pressed="${data.step===id}" class="${data.step === id ? "active" : ""}">${label}</button>`).join("")}</div>
       <section class="card stack" id="assay-form">${form}</section>
       <div id="assay-result"></div>
@@ -258,9 +272,23 @@
     field("assay-file")?.addEventListener("change", onFile);
     field("wb-attach")?.addEventListener("change",attachImages);
     const formNode = field("assay-form");
-    formNode.addEventListener("input",(e) => { if (!e.isComposing) updateDraftInput(e); });
+    // 文本输入停顿后可能已经自动保存。失焦时的同值 change 不应再次排队。
+    const typed = new WeakMap();
+    formNode.addEventListener("input", event => {
+      if (!event.isComposing && event.target.matches("input:not([type]),input[type=text],input[type=number],textarea")) {
+        typed.set(event.target, event.target.value);
+      }
+      updateDraftInput(event);
+    });
     formNode.addEventListener("compositionend",updateDraftInput);
-    formNode.addEventListener("change",updateDraftInput);
+    formNode.addEventListener("change", event => {
+      if (!typed.has(event.target) || typed.get(event.target) !== event.target.value) updateDraftInput(event);
+    });
+    formNode.querySelectorAll("[data-remove-antibody]").forEach(button => button.addEventListener("click", () => {
+      button.closest("[data-wb-antibody]").remove();
+      capture();
+      scheduleDraft();
+    }));
     field("protein-pick")?.addEventListener("click",()=>{
       root.LabGroups.choose({
         lots:proteinLots(),selected:data.bca.lotIds,heading:"选择材料批次",button:"确认选择",
@@ -273,6 +301,40 @@
       });
     });
     mountEditor(item,data);
+    const module = item.kind === "animal_study" ? data.animal : layoutFor(item,data);
+    root.LabAssayTools.bindPaste(formNode, data.step, module, (changes, mode) => {
+      if (!formNode.isConnected || workflow()?.id !== item.id) throw Error("已离开原实验");
+      capture();
+      Object.assign(module,changes);
+      module.result = data.export = null;
+      if (item.kind === "bca") { module.balance = null; module.quantifiedLots = {}; }
+      if (mode === "elisa") bridge().state.step = "elisa_analysis";
+      if (item.kind === "elisa" && mode === "standards") bridge().state.step = "elisa_plate";
+      render(item);
+      scheduleDraft();
+      const target = field(item.kind + (mode === "standards" ? "-standards" : "-samples"));
+      if (["standards","bca"].includes(mode) && target?.closest("details")) target.closest("details").open = true;
+    });
+    field("copy-elisa-layout")?.addEventListener("click", () => {
+      try {
+        const layout = root.LabLayout.template(data.elisa.layout || root.LabLayout.create());
+        switchPlate(crypto.randomUUID(), layout);
+        bridge().toast("已复制空板，仅保留规格与固定位置。请重新选样和导入读数。");
+      } catch (error) { bridge().toast(error.message,true); }
+    });
+    field("batch-elisa-plates")?.addEventListener("click", () => batchPlates());
+    field("discard-elisa-file")?.addEventListener("click", async () => {
+      const index = Number(field("elisa-pending").value);
+      const pending = data.elisa.pendingFiles?.[index];
+      if (!pending || !await root.LabDialogs.ask({
+        title:"移除待指定文件？", message:`从草稿移除「${pending.raw.name}」。源文件和已绑定的孔板不受影响。`,
+        accept:"移除",destructive:true,
+      }) || !formNode.isConnected || pending !== data.elisa.pendingFiles?.[index]) return;
+      capture();
+      data.elisa.pendingFiles.splice(index,1);
+      render(item);
+      scheduleDraft();
+    });
     if (field("elisa-bottle")) loadBottles(field("elisa-bottle"),data.elisa.kitId,data.elisa.bottleId);
     document.querySelectorAll("[data-wb-antibody]").forEach((row) => loadBottles(row.querySelector("[data-ab-bottle]"),row.querySelector("[data-ab-id]").value,
       data.wb.antibodies[Number(row.dataset.wbAntibody)]?.bottle_id));
@@ -290,8 +352,14 @@
   }
   function updateDraftInput(event) {
     if (!event.target.closest("#assay-form") || event.target.closest("#assay-layout")) return;
+    if (event.target.matches("input[type=file],#elisa-pending")) return;
     if (event.target.id==="elisa-active-plate") {
       if (event.type==="change") switchPlate(event.target.value);
+      return;
+    }
+    if (event.isComposing) {
+      changedDrafts.add(workflow().id);
+      cancelDraftTimer(workflow().id);
       return;
     }
     const data = bag();
@@ -356,14 +424,15 @@
       const material=bridge().state.project.material_types.find((entry) => entry.id===lot.material_type_id);
       return material?.code.toLowerCase()==="pr";
     });
-    root.LabLayout.mount(host,module.layout,lots,() => {
+    root.LabLayout.mount(host,module.layout,lots,(_layout, restore) => {
       module.result=null;
+      field("assay-form")?.dispatchEvent(new CustomEvent("assaylayout"));
       if (item.kind==="bca") module.balance=null;
       if (item.kind==="wb") {
         const data=bag().wb;
         const laneField=field("wb-lanes");
         const old=new Map(pairs(laneField?.value||data.lanesText,2).map((line)=>[line[0],line]));
-        data.lanesText=Object.entries(module.layout.wells).map(([pos,well])=>{
+        data.lanesText=restore?.lanesText ?? Object.entries(module.layout.wells).map(([pos,well])=>{
           const lane=pos.slice(1);
           if (well.role==="marker") return [lane,"Marker","","",""].join(",");
           const lot=lots.find((entry)=>entry.id===Number(well.lot_id));
@@ -376,7 +445,8 @@
       data.export=null;
       if (field("assay-result")) field("assay-result").innerHTML="";
       scheduleDraft();
-    },types,item.kind==="wb"?"泳道排布":"耗材排布");
+    },types,item.kind==="wb"?"泳道排布":"耗材排布",item.kind,
+      item.kind === "wb" ? () => ({lanesText:field("wb-lanes")?.value ?? module.lanesText}) : null);
   }
 
   function gridPayload(plate) {
@@ -452,7 +522,8 @@
     return `<label class="btn-secondary">导入 CSV / Excel<input id="assay-file" type="file" accept=".csv,.txt,.xlsx" ${multi} hidden></label>`;
   }
 
-  const plateFields=["layout","layoutText","blank","signalsText","standardsText","samplesText","rawFile"];
+  const blankPlate = {layout:null,layoutText:"",blank:"",signalsText:"",standardsText:"",samplesText:"",rawFile:null,kitAmount:""};
+  const plateFields=Object.keys(blankPlate);
   function currentPlate(plate) {
     plate.activePlate ||= "initial";
     plate.plateName ||= "板 1";
@@ -469,12 +540,15 @@
       <label>当前孔板<select id="elisa-active-plate">${selected}${others.map(([id,item])=>`<option value="${esc(id)}">${esc(item.name)}</option>`).join("")}</select></label>
       <label>板名<input id="elisa-plate-name" value="${esc(plate.plateName)}" maxlength="70"></label>
       <button type="button" class="btn-secondary small" data-act="new-elisa-plate">新建孔板</button>
+      <button type="button" class="btn-secondary small" id="copy-elisa-layout" title="只复制规格和固定位置，不带样本、用量、结果或原始文件">复制空板</button>
       ${showFiles&&files.length ? `<label>待指定读数<select id="elisa-pending">${files.map((f,index)=>`<option value="${index}">${esc(f.raw.name)}</option>`).join("")}</select></label>
-        <button type="button" class="btn-secondary small" data-act="bind-elisa-readings">绑定到当前板</button>` : ""}
+        <button type="button" class="btn-secondary small" data-act="bind-elisa-readings">绑定到当前板</button>
+        <button type="button" class="btn-secondary small" id="batch-elisa-plates">按文件新建孔板</button>
+        <button type="button" class="btn-ghost small" id="discard-elisa-file">移除待指定文件</button>` : ""}
       ${plate.rawFile ? `<span class="help">原始文件 · ${esc(plate.rawFile.name)}</span>` : ""}</div>`;
   }
 
-  function switchPlate(id) {
+  function switchPlate(id, layout=null) {
     capture();
     const data=bag();
     const plate=currentPlate(data.elisa);
@@ -482,10 +556,10 @@
     plate.others[plate.activePlate]={
       name:plate.plateName,...Object.fromEntries(plateFields.map((key)=>[key,plate[key]])),
     };
-    const saved=plate.others[id] || {name:"板 "+(Object.keys(plate.others).length+1)};
+    const isNew=!plate.others[id];
+    const saved=plate.others[id] || {name:"板 "+(Object.keys(plate.others).length+1),layout};
     for (const key of plateFields) {
-      if (Object.hasOwn(saved,key)) plate[key]=saved[key];
-      else delete plate[key];
+      plate[key] = saved[key] ?? blankPlate[key];
     }
     delete plate.others[id];
     plate.activePlate=id;
@@ -493,7 +567,43 @@
     plate.result=null;
     data.export=null;
     render(workflow());
-    scheduleDraft();
+    if (isNew) scheduleDraft();
+  }
+
+  function batchPlates(failures=[]) {
+    capture();
+    const item = workflow(), data = bag(), form = field("assay-form");
+    const plate = currentPlate(data.elisa);
+    root.LabAssayTools.plateDialog(plate, async (selected, copy) => {
+      if (!form.isConnected || workflow()?.id !== item.id || !selected.length) throw Error("请重新选择文件");
+      const used = new Set(selected.map(row=>row.index));
+      const others = {...plate.others, [plate.activePlate]:{
+        name:plate.plateName, ...Object.fromEntries(plateFields.map(key=>[key,plate[key]])),
+      }};
+      const created = selected.map(row => {
+        const layout = copy ? root.LabLayout.template(plate.layout) : root.LabLayout.create();
+        const addresses = new Set(root.LabLayout.coordinates(layout));
+        if (row.signalsText.split("\n").some(line=>!addresses.has(line.split(",")[0]))) {
+          throw Error(`「${row.source}」的读数超出当前板规格，请取消沿用固定位置`);
+        }
+        return {id:crypto.randomUUID(), name:row.name, data:{
+          ...blankPlate, layout, signalsText:row.signalsText, rawFile:plate.pendingFiles[row.index].raw,
+        }};
+      });
+      const [first, ...rest] = created;
+      for (const entry of rest) others[entry.id] = {name:entry.name,...entry.data};
+      const next = {...plate, ...first.data, others, activePlate:first.id, plateName:first.name, result:null,
+        pendingFiles:plate.pendingFiles.filter((_,index)=>!used.has(index))};
+      // Commit a complete draft first. A size error leaves both the original
+      // plate and every pending file available for correction and retry.
+      await saveLocal(item.id, {...data,elisa:next}, false);
+      data.elisa = next;
+      data.export = null;
+      if (form.isConnected && workflow()?.id===item.id) {
+        render(item);
+        bridge().toast(`已新建 ${selected.length} 块孔板。请逐板核对排布和样本。`);
+      }
+    }, failures);
   }
 
   async function bindReadings() {
@@ -573,7 +683,7 @@
           <label>稀释比<input data-ab-dil value="${esc(row.dilution || "1:1000")}"></label>
           <label>用量<span class="qty-pair"><input data-ab-amount type="number" min="0" step="any" value="${esc(row.amount || "")}"><select data-ab-unit>${unitOptions(row.unit || "μL")}</select></span></label>
           <label class="check"><input data-ab-deduct type="checkbox" ${row.deduct ? "checked" : ""}>扣减库存</label>
-          <button type="button" class="btn-ghost small" data-act="remove-option">移除</button>
+          <button type="button" class="btn-ghost small" data-remove-antibody>移除</button>
         </div>`).join("")}
         <button type="button" class="btn-ghost small" data-act="add-wb-antibody">再加一条抗体</button>
         <label>孵育与转膜备注<textarea id="wb-note">${esc(plate.note)}</textarea></label>
@@ -714,7 +824,14 @@
   }
   function resultTables(payload) {
     const blocks = [];
-    if (payload.summary) blocks.push(table(["样本", "分组", "n", "均值", "CV%", "标记"], payload.summary.map((row) => [row.sample || "", row.group || "", row.n ?? "", num(row.mean), num(row.cv), (row.flags || []).join("、")])));
+    if (Array.isArray(payload.summary)) {
+      blocks.push(table(["样本", "分组", "n", "均值", "CV%", "标记"], payload.summary.map((row) => [row.sample || "", row.group || "", row.n ?? "", num(row.mean), num(row.cv), (row.flags || []).join("、")])));
+    } else if (payload.summary && payload.auc) {
+      const series = Object.entries(payload.summary).flatMap(([group, values]) =>
+        Object.entries(values).sort(([a],[b]) => Number(a)-Number(b))
+          .map(([time, stats]) => [group,num(time),num(stats.mean),num(stats.sd),stats.n]));
+      blocks.push(table(["分组","时间","均值","SD","n"],series));
+    }
     if (payload.rows && payload.rows.some((row) => row.signal_blanked != null || row.ratio != null || row.protein_ul != null)) {
       if (payload.rows.some((row) => row.protein_ul != null)) blocks.push(table(["批次", "浓度", "蛋白 μL", "缓冲液 μL", "补液 μL", "超量"], payload.rows.map((row) => [row.label || "", num(row.concentration), num(row.protein_ul), num(row.buffer_ul), num(row.diluent_ul), row.over ? "是" : ""])));
       else if (payload.rows.some((row) => row.ratio != null)) blocks.push(table(["泳道", "分组", "比值", "相对表达"], payload.rows.map((row) => [row.lane || "", row.group || "", num(row.ratio), num(row.fold)])));
@@ -990,6 +1107,7 @@
     const rows = pairs(plate.rowsText, 4).map((row) => ({ subject: row[0], group: row[1], time: Number(row[2]), value: Number(row[3]) }));
     const payload = await bridge().api("POST", "/api/assays/animal", {
       rows,control:plate.control,time_label:`时间（${plate.timeUnit || "min"}）`,
+      planned_times:plate.times ? plate.times.split(",") : [],
       value_label:`${plate.metric || "观测值"}（${plate.valueUnit || "未标单位"}）`,
     });
     plate.result = payload;
@@ -1051,6 +1169,7 @@
     if (step.startsWith("animal")) {
       if (parsed.format === "series") {
         data.animal.rowsText = linesOf(parsed.rows, (row) => [row.subject, row.group, row.time, row.value].join(","));
+        data.animal.times = (parsed.times || [...new Set(parsed.rows.map(row=>row.time))]).join(",");
       } else if (parsed.format === "samples") {
         data.animal.rowsText = linesOf(parsed.samples, (row) => [row.sample, row.group || "", "", row.signal].join(","));
       } else throw new Error("动物表需要「个体,分组,时间,数值」");
@@ -1083,7 +1202,8 @@
       body.xlsx_base64=btoa(binary);
     } else body.csv=await file.text();
     const parsed=await bridge().api("POST","/api/assays/parse-table",body);
-    return {raw:{name:file.name,size:file.size,...body},parsed};
+    const sourceField = {wells:"signalsText",matrix:"signalsText",samples:"samplesText",standards:"standardsText",series:"rowsText"};
+    return {raw:{name:file.name,size:file.size,field:sourceField[parsed.format],...body},parsed};
   }
 
   async function onFile(event) {
@@ -1115,7 +1235,7 @@
         module.pendingFiles=(module.pendingFiles || []).concat(parsed);
         render(workflow());
         scheduleDraft();
-        bridge().toast("待指定 "+parsed.length+" 份。选择孔板后逐份绑定。"+(errors.length?" "+errors.join("；"):""),Boolean(errors.length));
+        batchPlates(errors);
         return;
       }
       if (module.rawFile && !await root.LabDialogs.ask({
@@ -1182,10 +1302,12 @@
   function addImagePaths(paths) {
     capture();
     const current = bag().wb.images.split(/\n/).map((item) => item.trim()).filter(Boolean);
+    const before = current.length;
     (paths || []).forEach((path) => { if (path && !current.includes(path)) current.push(path); });
     bag().wb.images = current.join("\n");
     if (bridge().state.step !== "wb_blot") bridge().state.step = "wb_blot";
     render(workflow());
+    if (before !== current.length) scheduleDraft();
   }
   function addAntibody() {
     capture();
@@ -1198,7 +1320,8 @@
   root.LabAssays = {
     render, runElisa, runBca, writeBca, balance, saveAssay, extract, runWb, runAnimal, harvest, importBcaLanes, download, printBalance, pdfBalance, addImagePaths,
     forget(id) {
-      clearTimeout(draftTimer);
+      cancelDraftTimer(id);
+      changedDrafts.delete(id);
       hydrated.delete(id);
       queues.delete(id);
       delete memory[id];
@@ -1206,7 +1329,7 @@
     leave, checkPlate, chooseSop, useSop, refreshMatrix, fillRoster, removeImage, bindReadings,
     newPlate() { switchPlate(crypto.randomUUID()); },
     saveDraft() { capture(); return saveLocal(workflow().id,bag(),false); },
-    step(id) { capture(); bridge().state.step = id; render(workflow()); scheduleDraft(); },
+    step(id) { capture(); bridge().state.step = id; render(workflow()); },
     openRun(id) {
       const run = workflow().runs.find((item) => item.id === id);
       if (run) historySheet(run);

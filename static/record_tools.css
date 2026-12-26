@@ -1,0 +1,42 @@
+/* The existing record stays visible while a paste or repeat is being reviewed. */
+@media screen {
+  .record-actions {margin-left:auto}
+  #record-draft-bar {border-bottom:1px solid var(--line);padding-bottom:10px}
+  #record-draft-bar .help {font-variant-numeric:tabular-nums}
+  #record-form [data-step-clock]:empty {display:none}
+  #record-form [data-step-row]:has([data-step-done]:checked) .check {color:var(--ok-fg)}
+  #record-form [data-step-row] [data-step-time], .sop-content [data-step-time] {
+    background:var(--ok-bg);color:var(--ok-fg);border-color:var(--ok-bd);font-variant-numeric:tabular-nums
+  }
+  .sop-content li:has([data-step-time]) {grid-template-columns:26px minmax(0,1fr) max-content;align-items:center}
+  .sop-content [data-step-time] {white-space:nowrap;align-self:start}
+  #record-form [data-undo-table]:not([hidden]) + button, #record-form [data-paste-table] {white-space:nowrap}
+  #record-form [data-undo-table][hidden] + [data-paste-table] {margin-left:auto}
+  .record-pop {
+    box-sizing:border-box;max-width:calc(100vw - 28px);width:490px;
+    margin:auto;padding:clamp(16px, 3vw, 26px);border:0;border-radius:var(--r-lg);
+    color:var(--ink);background:var(--bg-surface);box-shadow:var(--shadow-md);
+    max-height:calc(100dvh - 32px);overflow:auto;overscroll-behavior:contain
+  }
+  .record-pop:has([data-preview]) {width:650px}
+  .record-pop::backdrop {background:#14161d50;backdrop-filter:blur(5px)}
+  .record-pop h2 {font-size:20px;line-height:1.45;margin:0 0 4px}
+  .record-pop p {margin:0;line-height:1.65;overflow-wrap:anywhere}
+  .record-pop form > *, .record-pop input, .record-pop textarea {min-width:0}
+  .record-pop textarea {font:13px/1.6 var(--font-mono);tab-size:6;min-height:84px}
+  .record-pop [data-preview] {max-height:min(260px,35dvh);overflow:auto}
+  .record-pop [data-preview] table {width:100%;min-width:0;border-collapse:collapse}
+  .record-pop [data-preview] :is(td,th) {
+    white-space:pre-wrap;max-width:240px;min-width:5em;padding:6px 9px;
+    word-break:break-word;font-size:13px;font-variant-numeric:tabular-nums;text-align:start
+  }
+  .record-pop [data-preview] th {position:sticky;top:0;background:var(--bg-elevated);z-index:1}
+  .record-pop [role=alert], .record-caution {font-size:13px;color:var(--danger-fg)}
+  .record-pop .row:last-child {margin-top:4px}
+  #timer-panel .timer-heading {margin-bottom:12px;align-items:center}
+  #timer-panel .timer-heading h2 {margin:0}
+  #timer-panel .timer-heading label {font-size:12px}
+  #timer-panel .timer-presets {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;margin-top:6px}
+  #timer-panel .timer-presets button {font-size:12px;padding-inline:3px;white-space:nowrap}
+  #timer-panel #timer-form {margin-bottom:12px}
+}

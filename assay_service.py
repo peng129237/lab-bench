@@ -135,12 +135,20 @@ def grid_from_csv(text):
 
 
 def grid_from_body(body):
-    import base64 as _b64
     import calc
     if body.get("xlsx_base64"):
-        tables = calc._xlsx_rows(_b64.b64decode(body["xlsx_base64"]), max_row=80, max_col=20)
-        if not tables or tables[0].get("error"):
+        try:
+            blob = base64.b64decode(body["xlsx_base64"], validate=True)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("工作簿数据不完整，请重新选择 Excel 文件") from exc
+        calc.check_xlsx(blob)
+        # A two-column plate export occupies 97 rows with the header. Never
+        # silently accept a truncated series or a partial plate.
+        tables = calc._xlsx_rows(blob, max_row=5001, max_col=128, strict_bounds=True, first_sheet_only=True)
+        if not tables:
             raise ValueError("这个 Excel 读不出来")
+        if tables[0].get("error"):
+            raise ValueError("这个 Excel 读不出来，" + tables[0]["error"])
         return [[str(cell or "").strip() for cell in row] for row in (tables[0].get("rows") or [])]
     return grid_from_csv(body.get("csv") or "")
 
@@ -165,7 +173,15 @@ def _well_name(value):
 
 
 def parse_signal_table(grid):
-    rows = [[str(cell or "").strip() for cell in row] for row in grid or []]
+    rows = [[str(cell if cell is not None else "").strip() for cell in row] for row in grid or []]
+    if len(rows) == 8 and all(len(row) == 12 for row in rows) and all(
+        not cell or _number(cell) is not None for row in rows for cell in row
+    ):
+        # Keep empty physical rows in an unlabelled 8 × 12 range.
+        signals = [{"well": f"{chr(65 + i)}{j + 1}", "signal": _number(value)}
+                   for i, row in enumerate(rows) for j, value in enumerate(row) if value]
+        if signals:
+            return {"format": "matrix", "signals": signals}
     rows = [row for row in rows if any(row)]
     if not rows:
         raise ValueError("文件里没有数据")
@@ -177,7 +193,7 @@ def parse_signal_table(grid):
                 return header.index(name)
         return None
 
-    signal_at = column("od", "signal", "信号", "吸光度", "od562", "读数", "value", "数值")
+    signal_at = column("od", "signal", "信号", "吸光度", "od562", "od450", "读数", "value", "数值")
     well_at = column("well", "孔", "孔号", "wellid")
     conc_at = column("浓度", "conc", "concentration", "std")
     subject_at = column("个体", "样本", "subject", "sample", "动物", "名称")
@@ -245,7 +261,7 @@ def parse_signal_table(grid):
                         raise ValueError(f"第 {number} 行的读数无效")
                     series.append({"subject":row[subject_at],"group":row[group_at],"time":time,"value":value})
             if series:
-                return {"format":"series","rows":series}
+                return {"format":"series","rows":series,"times":[time for _,time in times]}
     sample_at = column("批次", "批号", "lot", "lotcode", "名称")
     if sample_at is None and time_at is None:
         sample_at = subject_at
@@ -270,28 +286,51 @@ def parse_signal_table(grid):
         if samples:
             return {"format": "samples", "samples": samples}
     matrix = []
-    for row in rows:
+    columns = list(range(1, 13))
+    for index, row in enumerate(rows):
         letter = str(row[0] if row else "").strip().upper()
         if len(letter) == 1 and "A" <= letter <= "H":
-            numbers = [_number(cell) for cell in row[1:13]]
-            if sum(value is not None for value in numbers) >= 2:
-                if any(entry[0] == letter for entry in matrix):
-                    raise ValueError(f"孔板矩阵中 {letter} 行重复")
-                matrix.append((letter, numbers))
+            if not matrix and index and rows[index-1][0].lower() in {"", "well", "孔", "孔位", "row"}:
+                labels = rows[index-1][1:]
+                while labels and not labels[-1]:
+                    labels.pop()
+                if labels and all(_number(value) is not None for value in labels):
+                    columns = [_number(value) for value in labels]
+                    if len(set(columns)) != len(columns) or not all(c.is_integer() and 1 <= c <= 12 for c in columns):
+                        raise ValueError("孔板矩阵的列号无效或重复")
+                    columns = [int(c) for c in columns]
+            if any(row[len(columns)+1:]):
+                raise ValueError(f"孔板矩阵中 {letter} 行超出列号范围")
+            numbers = [_number(cell) for cell in row[1:len(columns)+1]]
+            if any(cell and value is None for cell, value in zip(row[1:], numbers)):
+                raise ValueError(f"孔板矩阵中 {letter} 行读数无效")
+            if any(entry[0] == letter for entry in matrix):
+                raise ValueError(f"孔板矩阵中 {letter} 行重复")
+            matrix.append((letter, numbers))
     if matrix:
         signals = []
         for letter, numbers in matrix:
-            for index, signal in enumerate(numbers, 1):
+            for index, signal in zip(columns, numbers):
                 if signal is not None:
                     signals.append({"well": f"{letter}{index}", "signal": signal})
+        if not signals:
+            raise ValueError("孔板矩阵没有有效读数")
         return {"format": "matrix", "signals": signals}
     pairs = []
-    for row in rows:
+    seen = set()
+    for number, row in enumerate(rows, 1):
         if len(row) < 2:
+            if pairs or _well_name(row[0]):
+                raise ValueError(f"第 {number} 行缺少读数")
             continue
         well = _well_name(row[0])
         signal = _number(row[1])
+        if well and well in seen:
+            raise ValueError(f"孔位 {well} 在文件中重复")
+        if (pairs or well) and (not well or signal is None):
+            raise ValueError(f"第 {number} 行孔号或读数无效")
         if well and signal is not None:
+            seen.add(well)
             pairs.append({"well": well, "signal": signal})
     if len(pairs) >= 2:
         return {"format": "wells", "signals": pairs}
@@ -356,7 +395,14 @@ def animal_curve(body):
     if not rows:
         raise ValueError("请先录入观测值")
     by_subject = {}
-    planned = set()
+    # An explicitly provided time column remains required even when blank for
+    # every subject. Older submissions without a schedule use observed times.
+    schedule = body.get("planned_times", [])
+    if not isinstance(schedule, list):
+        raise ValueError("计划时间点格式无效")
+    planned = {_number(value) for value in schedule}
+    if None in planned or len(planned) != len(schedule):
+        raise ValueError("计划时间点包含无效值或重复值")
     clean_rows = []
     groups_by_subject = {}
     for item in rows:

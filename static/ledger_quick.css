@@ -1,0 +1,114 @@
+/* 试剂检索与行内操作沿用台账字体、灰阶和选中态。 */
+@media screen {
+  .ledger-search-box {
+    display:flex;flex-direction:row;align-items:center;position:relative;
+    flex:1 1 212px;min-width:min(190px,100%);max-width:350px
+  }
+  .ledger-search-box .icon {position:absolute;left:12px;pointer-events:none;color:var(--muted)}
+  .ledger-search-box #ledger-search {
+    width:100%;min-width:0;border-radius:999px;padding-inline:35px 12px;
+    font-size:13px;min-height:36px
+  }
+  .ledger-controls {justify-content:flex-start}
+  .ledger-expand,.ledger-mobile-value {display:none}
+  .ledger-alerts [data-alert=favorite] [data-alert-count] {color:inherit!important}
+  .ledger-controls>.row {flex-wrap:nowrap}
+  #ledger-filters {grid-template-columns:repeat(3,minmax(0,1fr)) auto}
+  #ledger-filters label:first-child {grid-column:auto}
+  #ledger-card th.ledger-actions,#ledger-card td.ledger-actions {
+    position:sticky;right:0;width:130px;min-width:130px;text-align:right;
+    white-space:nowrap;padding-right:6px
+  }
+  #ledger-card th.ledger-actions {background:var(--bg-elevated);z-index:2;padding-right:20px}
+  #ledger-body td.ledger-actions {background:var(--bg-surface);padding-block:5px}
+  #ledger-body tr:is(:hover,.active) td.ledger-actions {background:var(--bg-elevated)}
+  .ledger-actions button {
+    font-size:12px;min-height:32px;vertical-align:middle;display:inline-flex;align-items:center;
+    justify-content:center;background:transparent;border:0;border-radius:999px;color:var(--ink-2)
+  }
+  .ledger-actions button[data-act=ledger-use] {background:var(--accent-soft);padding-inline:11px}
+  .ledger-actions button[data-act=ledger-favorite] {width:32px;color:var(--muted)}
+  .ledger-actions [data-act=ledger-favorite][aria-pressed=true] {color:var(--warn-fg)}
+  .ledger-actions [data-act=ledger-favorite][aria-pressed=true] svg {fill:currentColor}
+  .ledger-actions button:is(:hover,:focus-visible) {background:var(--ink);color:var(--bg-surface)}
+  .ledger-bottle-hint {display:block;overflow-wrap:anywhere;color:var(--info-fg);font-size:12px;margin-top:3px}
+  #ledger-entry,#ledger-order {overflow-wrap:anywhere}
+  #ledger-entry .sheet-head,#ledger-order .sheet-head {flex-wrap:nowrap}
+  #ledger-entry .sheet-head h2 {min-width:0}
+  #ledger-entry .icon-close,#ledger-order .icon-close {flex:none}
+  .ledger-entry-meta {margin-bottom:18px}
+  #ledger-entry .help,#ledger-order .help {line-height:1.65}
+  .ledger-entry-fields {padding:0;border:0;margin:0;min-width:0;display:grid;gap:18px}
+  .ledger-entry-fields:disabled {opacity:.6}
+  .ledger-entry-fields>:is(.stack,section),.ledger-entry-fields label {min-width:0}
+  .ledger-entry-fields :is(input,select) {font-size:14px;min-width:0;width:100%;max-width:100%}
+  .ledger-entry-modes {
+    display:flex;gap:3px;align-items:center;padding:4px;background:var(--bg-elevated);border-radius:999px
+  }
+  .ledger-entry-modes button {
+    flex:1;background:transparent;border:0;font-weight:500;color:var(--muted);
+    font-size:14px;padding:9px 5px;border-radius:999px;min-height:37px
+  }
+  .ledger-entry-modes button[aria-pressed=true] {background:var(--bg-surface);color:var(--ink)}
+  .ledger-stock-line,.ledger-entry-review,.ledger-last-use,#ledger-recheck {
+    display:flex;align-items:center;gap:10px;flex-wrap:wrap
+  }
+  .ledger-stock-line>div,.ledger-entry-review output,.ledger-last-use>span,#ledger-recheck>span {flex:1 1 140px}
+  .ledger-stock-line>div strong {display:block;margin-top:3px;font:500 25px var(--font-mono)}
+  #ledger-where:empty {display:none}
+  #ledger-where {margin-top:-6px}
+  .ledger-amount-line {display:grid;grid-template-columns:minmax(0,1fr) minmax(98px,26%);gap:10px}
+  .ledger-entry-review {background:var(--bg-elevated);padding:12px 14px;border-radius:var(--r-md)}
+  .ledger-entry-review output {font-variant-numeric:tabular-nums;color:var(--ink-2);font-weight:500}
+  .ledger-entry-review .is-error,#ledger-recheck {color:var(--danger-fg)}
+  #ledger-commit {min-width:95px;min-height:37px}
+  #ledger-recheck {margin-top:16px}
+  .ledger-last-use {padding-top:14px;border-top:1px solid var(--line);font-size:13px}
+  .ledger-last-use small {display:block;color:var(--muted);font-size:12px;margin-bottom:5px}
+  .ledger-order-tools {position:sticky;top:40px;background:var(--bg-surface);z-index:1;padding-block:10px}
+  .ledger-order-tools label {flex-direction:row;align-items:center;gap:10px}
+  .ledger-order-row {
+    display:grid;grid-template-columns:18px minmax(0,1fr) auto;align-items:center;
+    gap:10px;padding:15px 0;border-bottom:1px solid var(--line);cursor:pointer
+  }
+  .ledger-order-row:first-child {border-top:1px solid var(--line)}
+  .ledger-order-row:has(input:not(:checked)) {opacity:.65}
+  .ledger-order-row strong {font-size:14px;font-weight:500;color:var(--ink)}
+  .ledger-order-row small {display:block;color:var(--muted);font-size:12px;margin-top:4px}
+  #ledger-order input[type=checkbox] {width:18px;height:18px;margin:0;cursor:pointer}
+  .ledger-order-qty {text-align:right;font-variant-numeric:tabular-nums}
+  .ledger-order-empty {padding:20px 0;color:var(--ink-2)}
+  #ledger-order textarea {width:100%;min-height:92px}
+  #bottle-list td {overflow-wrap:anywhere}
+}
+@media screen and (max-width:950px) {
+  .ledger-search-box {max-width:none;flex-basis:100%}
+  #ledger-card .table-wrap {max-height:max(245px,calc(100dvh - var(--app-header-height) - 254px))}
+  #ledger-card:has(#ledger-filters:not([hidden])) .table-wrap {max-height:max(220px,calc(100dvh - var(--app-header-height) - 336px))}
+}
+@media screen and (max-width:650px) {
+  .ledger-expand {display:inline-flex;flex-direction:row;align-items:center;gap:6px;padding-inline:8px;white-space:nowrap}
+  #ledger-card:has(#ledger-expand:not(:checked)) .ledger-controls details,
+  #ledger-card:has(#ledger-expand:not(:checked)) :is(td,th):not(:first-child,.ledger-actions),
+  #ledger-card:has(#ledger-expand:not(:checked)) .ledger-main-value {display:none}
+  #ledger-card:has(#ledger-expand:not(:checked)) .ledger-mobile-value {display:block;margin-top:2px;overflow-wrap:anywhere}
+  #ledger-card:has(#ledger-expand:not(:checked)) #ledger-body td:first-child {
+    min-width:0;max-width:none;white-space:normal;font-family:var(--font-sans)
+  }
+  #ledger-card:has(#ledger-expand:checked) :is(.ledger-actions,th.ledger-actions) {right:auto}
+  #ledger-card:has(#ledger-expand:not(:checked)) table {table-layout:fixed}
+  #ledger-card:has(#ledger-expand:not(:checked)) :is(th,td).ledger-actions {min-width:134px;width:134px}
+  #ledger-card .ledger-controls>.row {flex-wrap:wrap;justify-content:flex-end}
+  #ledger-filters {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .ledger-title>.row {gap:6px}
+  .ledger-title>.row :is(button,summary) {padding-inline:11px}
+  #ledger-card .ledger-controls {gap:6px}
+  .ledger-order-tools {top:44px;gap:6px}
+  .ledger-order-tools .small {padding-inline:10px}
+  .ledger-order-row {grid-template-columns:18px minmax(0,1fr) minmax(86px,34%)}
+  .ledger-actions button,.ledger-entry-fields button,#ledger-order button {min-height:42px}
+  .ledger-actions button[data-act=ledger-use] {padding-inline:8px}
+  .ledger-actions button[data-act=ledger-favorite] {width:38px}
+  .ledger-entry-fields :is(input,select),.ledger-search-box #ledger-search {font-size:16px}
+  #ledger-entry .sheet-head h2 {font-size:18px}
+}

@@ -1,0 +1,47 @@
+/* Keep the existing sheet and its graphite palette in both appearance modes. */
+@media screen {
+  .bh-panel {min-width:0;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+  .bh-panel p {margin:0}
+  .bh-panel [data-bh-status]:not(:empty) {padding:10px 0;color:var(--ink-2)}
+  .bh-panel [data-bh-content][aria-busy] {opacity:.55}
+  .bh-panel [data-bh-manual] {width:100%;margin:6px 0;font:13px/1.55 var(--font-mono)}
+  .bh-line {display:flex;gap:8px 14px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+  .bh-line button {flex:none}
+  .bh-lead {padding:10px 0 5px}
+  .bh-lead strong {font-size:clamp(17px,3.3vw,21px);font-weight:550;letter-spacing:-.02em;line-height:1.5}
+  .bh-label,.bh-path,.bh-empty {font-size:13px;color:var(--muted)}
+  .bh-path,.bh-pick {flex-wrap:nowrap;gap:8px}
+  .bh-path {padding:0 0 11px;border-bottom:1px solid var(--line)}
+  .bh-path span {min-width:0;user-select:text}
+  .bh-path button {padding-inline:8px}
+  .bh-pick,.bh-empty {padding-top:16px}
+  .bh-pick select {flex:1;min-width:0;width:0;overflow:hidden;text-overflow:ellipsis;font-size:13px}
+  .bh-result {padding-top:15px;margin-bottom:5px}
+  .bh-result strong {font-size:17px;font-weight:600}
+  .bh-passed {color:var(--ok-fg)}
+  .bh-partial {color:var(--warn-fg)}
+  .bh-failed {color:var(--danger-fg)}
+  .bh-panel .bh-warning {margin:8px 0;padding:10px 12px;border-radius:var(--r-sm);color:var(--warn-fg);background:var(--warn-bg);font-size:13px}
+  .bh-findings,.bh-attachments {font-size:13px;line-height:1.7;color:var(--ink-2)}
+  .bh-panel .bh-attachments {margin:9px 0 17px;padding-left:10px;border-left:2px solid var(--rose)}
+  .bh-counts {table-layout:fixed;width:100%;margin-top:6px;font-size:13px}
+  .bh-counts :is(th,td) {text-align:right;padding:5px 9px;white-space:normal;border:0;border-bottom:1px solid var(--line)}
+  .bh-counts tr th:first-child {width:44%;text-align:left;font-weight:500}
+  .bh-counts tbody th {position:static;background:none;color:inherit}
+  .bh-counts thead th {position:static;color:var(--muted);background:var(--accent-soft)}
+  .bh-counts .bh-diff :is(th,td) {background:var(--warn-bg);color:var(--warn-fg);font-weight:600}
+  .bh-more {display:block;margin:6px auto 0}
+  .bh-panel .bh-foot {margin:10px 0 0}
+  .bh-setting {margin-top:18px;padding:16px 0 8px;border-top:1px solid var(--line)}
+  .bh-setting label {display:inline-flex;flex-direction:row;align-items:center;gap:9px;color:var(--ink);font-size:14px;cursor:pointer}
+  .bh-setting input[type=checkbox] {width:16px;height:16px;margin:0;accent-color:var(--rose)}
+  .bh-setting .help {margin-top:4px}
+}
+@media screen and (max-width:480px) {
+  .bh-lead {align-items:stretch;flex-direction:column}
+  .bh-lead button {width:100%}
+  .bh-line button {min-height:36px}
+  .bh-result strong {font-size:15px}
+  .bh-counts :is(th,td) {padding:6px}
+  .bh-pick select {padding-inline:6px;font-size:12.5px}
+}

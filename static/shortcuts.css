@@ -1,0 +1,109 @@
+/* Workbench operable title row. Existing matrix and date view retain their dimensions. */
+@media screen {
+  :root { --action-ink:#ae3149; }
+  :root[data-theme=graphite-dark], .card { --action-ink:#ff9eb0; }
+  .desk-top.page-head {gap:12px; align-items:center; flex-wrap:wrap}
+  .desk-top h1 {font-weight:600; font-size:29px; letter-spacing:-.03em}
+  .desk-top>div:first-child {gap:13px; align-items:center}
+  .desk-top:has(.draft-count) time {display:none}
+  .desk-top .draft-count {display:flex;align-items:center;gap:5px;color:var(--action-ink);background:var(--danger-bg);
+    font-size:13px;border:0;border-radius:9px;padding:8px 10px;font-weight:600}
+  .desk-tools {display:flex;gap:3px;align-items:center;flex-wrap:wrap}
+  .desk-tools button,.plate-stage .plate-import {
+    display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:38px;
+    border:0; color:var(--ink-2); padding:0 10px; font-size:14px; font-weight:500; background:none;
+    white-space:nowrap; border-radius:10px; line-height:1.3; transition:background-color 140ms, color 140ms;
+  }
+  .desk-tools button:is(:hover,:focus-visible), .desk-top .draft-count:hover {background:var(--accent-soft); color:var(--ink)}
+  .desk-tools .desk-create {background:var(--bg-surface); box-shadow:inset 0 0 0 1px var(--line-strong);padding-inline:14px;margin-left:4px}
+  .desk-tools button.main-quick {color:var(--on-accent); background:var(--accent);padding-inline:16px;font-weight:600;box-shadow:none}
+  .desk-tools button.main-quick:is(:hover,:focus-visible) {background:var(--accent-hover);color:var(--on-accent)}
+  .desk-tools b {background:var(--danger-bg);font-size:12px;font-variant-numeric:tabular-nums;color:var(--action-ink);min-width:18px;border-radius:30px;padding:2px}
+  .plate-stage .plate-import {position:absolute; bottom:4%;left:1.5%;background:var(--bg-surface);
+    color:var(--ink); min-height:34px; font-size:13px;gap:5px;padding:7px 12px;box-shadow:0 3px 16px #17181c12;border-radius:24px}
+  .plate-import:hover {color:var(--action-ink)}
+  .plate-import svg {color:var(--action-ink)}
+  .desk-top.cq-dragging::after {content:"放开以批量核对 qPCR 结果或接收手机速记";position:fixed;inset:12vh 7vw;
+    display:grid;place-items:center;padding:22px;background:color-mix(in srgb,var(--bg-surface) 94%,transparent);
+    z-index:42;pointer-events:none;border:2px dashed var(--rose);border-radius:24px;color:var(--ink);font-size:20px;font-weight:600}
+  .quick-rows,.quick-menu {display:grid;align-content:start}
+  .quick-rows button,.quick-menu button {display:flex;align-items:center;gap:14px;text-align:left;border:none;
+    background:none;border-radius:9px;color:var(--ink);padding:14px 12px;font-size:14px;line-height:1.35}
+  .quick-rows button {justify-content:space-between}
+  .quick-rows button span {display:grid;gap:4px;min-width:0;overflow-wrap:anywhere}
+  .quick-rows button small {font-size:13px;color:var(--muted);line-height:1.55}
+  .quick-rows button:hover,.quick-menu button:hover,.cmd-pair:focus-within,.cmd-pair:hover {background:var(--accent-soft)}
+  .quick-rows .icon,.quick-menu .icon {flex-shrink:0;color:var(--action-ink)}
+  .quick-menu {grid-template-columns:repeat(2,minmax(0,1fr));gap:4px}
+  .cmd-pair {display:flex;align-items:center;border-radius:12px}
+  .cmd-pair .cmdk-hit {flex:1;min-width:0}
+  .cmd-pair .cmdk-hit span,.cmdk-hit span {display:grid;gap:3px;min-width:0}
+  .cmd-side {padding:8px 12px;background:none;border:0;font-size:13px;color:var(--action-ink);margin-inline-end:4px}
+  .cmd-side:hover {background:var(--danger-bg);border-radius:10px}
+  .cmdk-group.cmd-actions {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:3px}
+  .cmdk-group.cmd-actions h3 {grid-column:1/-1}
+  .cmd-actions .cmdk-hit {font-size:13px;gap:8px;min-height:37px;padding:8px}
+  .cmd-actions .cmdk-hit strong {font-weight:500}
+  .cmd-actions .cmdk-hit .icon {color:var(--action-ink)}
+  #cmdk-results {scrollbar-gutter:stable;scroll-padding-block:9px}
+  #cmdk .cmdk-search input {min-width:0}
+  .paste-count {white-space:pre-line;line-height:1.65;font-variant-numeric:tabular-nums}
+  .paste-count.bad {color:var(--danger-fg)}
+  .paste-preview {max-height:40dvh;overflow:auto}
+  .paste-preview table {width:100%;font-variant-numeric:tabular-nums}
+  .paste-preview thead th {position:sticky;top:0;background:var(--bg-elevated)}
+  .data-paste textarea {font:14px/1.55 var(--font-mono);tab-size:10}
+  #plate-draft-bar {gap:6px}
+  #plate-draft-bar .help {font:12px var(--font-mono)}
+  .app :is(button,a,input,textarea,select):focus-visible, .sheet :is(button,a):focus-visible {outline-offset:2px}
+  .app :is(input,textarea,select),.sheet :is(input,textarea,select) {caret-color:var(--action-ink)}
+  .app :is(button,select,.btn):disabled {cursor:not-allowed}
+  ::selection {color:var(--ink);background:color-mix(in srgb,var(--rose) 32%,var(--bg-surface))}
+  @media (max-width:1179px) {
+    .desk-top time {display:none}
+    .desk-top h1 {font-size:26px}
+    .desk-tools button {font-size:13px;padding-inline:8px}
+    .desk-top .draft-count {padding:6px 8px}
+  }
+  @media (max-width:980px) {
+    .desk-top h1 {font-size:24px}
+    .desk-tools {gap:2px}
+    .desk-top .desk-tools button {padding-inline:8px}
+    .desk-top .desk-tools button:not(.main-quick,.desk-create) .icon:has(+span) {display:none}
+  }
+  @media (max-width:820px) {
+    .desk-top .desk-tools {flex-basis:100%;justify-content:flex-start;gap:4px}
+    .desk-tools button {min-height:40px}
+    .desk-top:not(:has(.draft-count)) time {display:inline}
+    .desk-top>div:first-child {flex-direction:row}
+    .desk-top .desk-tools .main-quick {margin-inline-start:auto}
+  }
+  @media (max-width:590px) {
+    .cmdk-group.cmd-actions {grid-template-columns:repeat(2,minmax(0,1fr))}
+    .desk-top .desk-tools button {flex:1 0 auto;min-height:42px;padding-inline:6px}
+    .desk-top .desk-tools .main-quick {margin:0;flex-grow:2}
+    .desk-top .desk-tools .desk-create {margin:0}
+    .desk-top .desk-tools:has(.desk-create:not(.main-quick))::before {content:"";order:1;flex-basis:100%;height:0}
+    .desk-top .desk-tools :is(.main-quick,.desk-create) {order:2}
+    .cmd-side,.cmd-actions .cmdk-hit {min-height:44px}
+    .plate-stage .plate-import {left:0;padding:6px 10px;font-size:12px;bottom:1%}
+    .quick-menu {grid-template-columns:1fr}
+    #cmdk .cmdk-card {max-width:100%;padding:10px}
+  }
+}
+
+
+@media screen {
+  .quick-groups section{border-top:1px solid var(--line);padding-top:12px;margin-top:14px}
+  .quick-groups h3{font-size:13px;color:var(--muted);font-weight:550;line-height:1.5;margin:0 0 4px 10px}
+  .quick-groups .quick-menu button,.pin-editor .quick-menu button{min-height:42px;padding:9px 10px;gap:10px;font-size:14px}
+  .pin-editor #pin-preview{font-size:14px;color:var(--ink);padding:14px 8px;border-block:1px solid var(--line);margin:12px 0}
+  .pin-editor .quick-menu{margin-bottom:18px}
+  .pin-editor [data-pin][aria-pressed=true]{background:var(--accent-soft)}
+  .pin-editor [data-pin] b{margin-inline-start:auto;text-align:center;font:600 13px var(--font-mono);color:var(--action-ink)}
+  .pin-editor .row{border-top:1px solid var(--line);padding-top:16px}
+  @media(min-width:981px) and (max-width:1099px){
+    .desk-tools button:not(.main-quick,.desk-create) .icon:has(+span){display:none}
+    .desk-top .desk-tools button:not(.main-quick,.desk-create){padding-inline:7px}
+  }
+}

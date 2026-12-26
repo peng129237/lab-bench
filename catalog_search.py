@@ -59,14 +59,15 @@ def search(connection, query, limit=8):
         ]})
         lots = server.rows(
             connection,
-            """SELECT lots.id, lots.lot_code, lots.project_id, lots.location, projects.title AS project_title
+            """SELECT lots.id, lots.lot_code, lots.project_id, lots.location, lots.box_id, projects.title AS project_title
                FROM lots JOIN projects ON projects.id = lots.project_id
-               WHERE COALESCE(projects.deleted_at, '')='' AND (lots.lot_code LIKE ? OR lots.location LIKE ?)
-               ORDER BY lots.id DESC LIMIT ?""",
-            (like, like, limit),
+               LEFT JOIN samples ON samples.id=lots.sample_id
+               WHERE COALESCE(projects.deleted_at, '')='' AND (lots.lot_code LIKE ? OR lots.location LIKE ? OR samples.code LIKE ?)
+               ORDER BY lots.lot_code=? DESC, lots.box_id IS NOT NULL DESC, lots.id DESC LIMIT ?""",
+            (like, like, like, str(query).strip(), limit),
         )
         groups.append({"label": "批次", "items": [
-            {"kind": "lot", "id": item["id"], "project_id": item["project_id"], "title": item["lot_code"], "meta": " · ".join(part for part in (item.get("project_title"), item.get("location")) if part)}
+            {"kind": "lot", "id": item["id"], "box_id": item["box_id"], "project_id": item["project_id"], "title": item["lot_code"], "meta": " · ".join(part for part in (item.get("project_title"), item.get("location")) if part)}
             for item in lots
         ]})
     if _table(connection, "records"):
@@ -93,8 +94,19 @@ def search(connection, query, limit=8):
             (like, limit),
         )
         groups.append({"label": "实验流程", "items": [
-            {"kind": "workflow", "id": item["id"], "project_id": item["project_id"], "title": item["name"], "meta": " · ".join(part for part in (item.get("project_title"), item.get("kind")) if part)}
+            {"kind": "workflow", "id": item["id"], "project_id": item["project_id"], "flow_kind": item["kind"], "title": item["name"], "meta": " · ".join(part for part in (item.get("project_title"), item.get("kind")) if part)}
             for item in workflows
+        ]})
+        runs = server.rows(connection, """SELECT r.id AS run_id,r.title,r.run_date,r.step,w.id,w.name,w.kind,
+                         p.title AS project_title,p.id AS project_id FROM runs r JOIN workflows w ON w.id=r.workflow_id
+                         JOIN projects p ON p.id=w.project_id
+                         WHERE COALESCE(p.deleted_at,'')='' AND (r.title LIKE ? OR r.run_date LIKE ?)
+                         ORDER BY r.run_date DESC,r.id DESC LIMIT ?""", (like, like, limit))
+        groups.append({"label": "实验步骤与孔板", "items": [
+            {"kind": "run", "id": r["id"], "run_id": r["run_id"], "step": r["step"],
+             "project_id": r["project_id"], "title": r["title"] or r["name"],
+             "meta": " · ".join(p for p in (r["project_title"], r["name"], r["run_date"]) if p)}
+            for r in runs
         ]})
     if _table(connection, "storage_boxes"):
         boxes = server.rows(

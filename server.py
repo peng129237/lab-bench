@@ -21,15 +21,21 @@ from urllib.parse import urlparse
 
 import analysis_xlsx
 import assay_service
+import assay_templates
 import bottle_ledger
+import ledger_quick
 import calc
 import sop_service
 import storage_service
 import workspace_service
+import field_service
+import bench_tools
+import record_drafts
 import catalog_search
 import export_settings
 import options_store
 import pdf_export
+import qpcr_import
 import reagent_schema
 import release_update
 
@@ -875,6 +881,9 @@ def soft_delete_project(connection, project_id):
     if not project or project.get("deleted_at"):
         raise ValueError("找不到这个实验项目")
     trash_put(connection, "project", project_id, {"title": project.get("title"), "project_type": project.get("project_type")})
+    qpcr_import.clear_project(connection, project_id)
+    bench_tools.clear_project(connection, project_id)
+    record_drafts.clear_project(connection, project_id)
     connection.execute("UPDATE projects SET deleted_at=? WHERE id=?", (now(), project_id))
     audit(connection, "project", project_id, "delete", {"title": project.get("title")}, None)
 
@@ -1169,6 +1178,8 @@ def project_payload(connection, project_id):
                 "SELECT * FROM plate_wells WHERE run_id=? ORDER BY row_letter, col_num",
                 (run["id"],),
             )
+            if workflow["kind"] == "qpcr" and run["step"] in {"qpcr", "analysis"}:
+                run["qpcr_revision"] = qpcr_import.revision(run, run["wells"])
             if run["step"] == "qpcr" and run["wells"]:
                 run["solutions"] = calc.working_solutions([
                     {
@@ -1249,6 +1260,8 @@ def delete_run(connection, run_id, keep_trash=True):
 
 def delete_workflow(connection, workflow_id, keep_trash=True):
     workflow = one(connection, "SELECT * FROM workflows WHERE id=?", (workflow_id,))
+    qpcr_import.clear(connection, workflow_id)
+    bench_tools.clear_plate(connection, workflow_id)
     if keep_trash and workflow:
         trash_put(connection, "workflow", workflow_id, {"name": workflow.get("name"), "kind": workflow.get("kind")})
     run_ids = [row["id"] for row in rows(connection, "SELECT id FROM runs WHERE workflow_id=? ORDER BY id DESC", (workflow_id,))]
@@ -1258,6 +1271,7 @@ def delete_workflow(connection, workflow_id, keep_trash=True):
 
 
 def delete_project(connection, project_id, keep_trash=True):
+    record_drafts.clear_project(connection, project_id)
     for workflow in rows(connection, "SELECT id FROM workflows WHERE project_id=?", (project_id,)):
         delete_workflow(connection, workflow["id"], keep_trash=keep_trash)
     connection.execute("DELETE FROM lots WHERE project_id=?", (project_id,))
@@ -1308,7 +1322,7 @@ def write_sample_profile(connection, sample_id, body):
     connection.execute(f"UPDATE samples SET {assignments} WHERE id=?", [*fields.values(), sample_id])
 
 
-def stock_in(connection, project_id, body):
+def stock_in(connection, project_id, body, *, known_codes=None):
     if not one(connection, "SELECT id FROM projects WHERE id=?", (project_id,)):
         raise ValueError("找不到这个实验项目")
     code = text(body.get("sample_code"))
@@ -1334,7 +1348,7 @@ def stock_in(connection, project_id, body):
         sample_id = sample["id"]
         if body.get("apply_profile"):
             write_sample_profile(connection, sample_id, body)
-    existing = codes_in(connection, project_id)
+    existing = codes_in(connection, project_id) if known_codes is None else known_codes
     created = []
     for item in materials:
         kind = one(
@@ -1801,6 +1815,7 @@ def _cq_points(item, title):
             "raw_well": f"{parsed[0]}{parsed[1]:02d}",
             "cq_raw": str(point.get("cq_raw") if point.get("cq_raw") is not None else (cq if cq is not None else "")),
             "sample_hint": str(point.get("sample_hint") or ""),
+            "target_hint": str(point.get("target_hint") or ""),
         })
     if not points:
         raise ValueError(f"先为「{title}」选择含 Well 和 Cq 的文件")
@@ -1836,10 +1851,17 @@ def prepare_analysis(connection, workflow_id, body):
         run = one(connection, "SELECT * FROM runs WHERE id=?", (int(item.get("run_id")),))
         if not run or run["workflow_id"] != workflow_id or run["step"] != "qpcr":
             raise ValueError("结果文件要对上这条流程里的孔板")
+        if run["id"] in excluded_wells:
+            raise ValueError("一次分析中，同一块孔板只能加入一次")
+        qpcr_import.verify_history(connection, workflow_id, item)
         title = run["title"] or "孔板"
         points, filename = _cq_points(item, title)
         design = []
-        for well in rows(connection, "SELECT * FROM plate_wells WHERE run_id=?", (run["id"],)):
+        wells = rows(connection, "SELECT * FROM plate_wells WHERE run_id=?", (run["id"],))
+        plate_revision = qpcr_import.revision(run, wells)
+        if item.get("plate_revision") and plate_revision != item["plate_revision"]:
+            raise ValueError(f"「{title}」孔板设计已更新，请重新打开流程并核对")
+        for well in wells:
             sample = one(
                 connection,
                 """SELECT groups.code AS group_code
@@ -1883,10 +1905,11 @@ def prepare_analysis(connection, workflow_id, body):
         })
         stored_files.append({
             "run_id": run["id"],
+            "plate_revision": plate_revision,
             "filename": filename,
             "excluded_wells": excluded,
             "points": [
-                {key: point.get(key) for key in ("row", "col", "cq", "cq_raw", "sample_hint")}
+                {key: point.get(key) for key in ("row", "col", "cq", "cq_raw", "sample_hint", "target_hint")}
                 for point in points
             ],
         })
@@ -2094,6 +2117,7 @@ def analysis_workbook(payload, chart, title="", note=""):
 
 
 def save_analysis(connection, workflow_id, body, run_id=None):
+    clear_draft = qpcr_import.before_save(connection, workflow_id, run_id, body)
     payload, chart = prepare_analysis(connection, workflow_id, body)
     if run_id:
         run = one(connection, "SELECT * FROM runs WHERE id=?", (run_id,))
@@ -2112,6 +2136,8 @@ def save_analysis(connection, workflow_id, body, run_id=None):
         run_id = cursor.lastrowid
     view = dict(payload)
     view["id"] = run_id
+    if clear_draft:
+        qpcr_import.clear(connection, workflow_id)
     if chart["genes"]:
         view["plot_png"] = base64.b64encode(analysis_plot(chart)).decode("ascii")
     return view
@@ -2364,6 +2390,7 @@ def public_record(item, connection=None):
             (row["id"],),
         )
         row["reagents"] = rows(connection, "SELECT * FROM reagent_usage WHERE record_id=? ORDER BY id", (row["id"],))
+        row["record_revision"] = record_drafts.revision(row)
     return row
 
 
@@ -2375,7 +2402,15 @@ def project_records(connection, project_id):
         "SELECT * FROM records WHERE project_id=? AND COALESCE(deleted_at, '')='' ORDER BY record_date DESC, id DESC",
         (project_id,),
     )
-    return [public_record(item, connection) for item in items]
+    result = [public_record(item, connection) for item in items]
+    if result and "field_receipts" in table_names(connection):
+        photos = {r[0] for r in connection.execute(
+            "SELECT f.record_id FROM field_receipts f JOIN records r ON r.id=f.record_id "
+            "WHERE r.project_id=? AND f.photo IS NOT NULL", (project_id,))}
+        for item in result:
+            if item["id"] in photos:
+                item["field_photo"] = True
+    return result
 
 
 def replace_record_inputs(connection, record, inputs):
@@ -2396,13 +2431,14 @@ def replace_record_inputs(connection, record, inputs):
 
 
 def save_record(connection, project_id, body, record_id=None):
-    if not one(connection, "SELECT id FROM projects WHERE id=?", (project_id,)):
+    if not one(connection, "SELECT id FROM projects WHERE id=? AND COALESCE(deleted_at, '')=''", (project_id,)):
         raise ValueError("找不到这个实验项目")
     existing = None
     if record_id:
         existing = one(connection, "SELECT * FROM records WHERE id=? AND project_id=?", (record_id, project_id))
         if not existing or existing.get("deleted_at"):
             raise ValueError("找不到这条实验记录")
+        record_drafts.before_save(connection, record_id, body)
     fields = record_fields(body, existing)
     if record_id:
         assignments = ",".join(f"{key}=?" for key in fields)
@@ -2432,6 +2468,8 @@ def save_record(connection, project_id, body, record_id=None):
         )
     elif "sop_ref" in body:
         connection.execute("UPDATE records SET sop_ref=? WHERE id=?", (text(body.get("sop_ref")), record_id))
+    if existing:
+        record_drafts.clear(connection, record_id)
     audit(connection, "record", record_id, "update" if existing else "create", None, {"title": fields["title"], "kind": fields["kind"]})
     return public_record(one(connection, "SELECT * FROM records WHERE id=?", (record_id,)), connection)
 
@@ -2472,6 +2510,7 @@ def delete_record(connection, record_id):
     if not record or record.get("deleted_at"):
         raise ValueError("找不到这条实验记录")
     trash_put(connection, "record", record_id, {"title": record.get("title"), "kind": record.get("kind")})
+    record_drafts.clear(connection, record_id)
     release_record_effects(connection, record_id)
     audit(connection, "record", record_id, "delete", {"title": record.get("title")}, None)
     connection.execute("UPDATE records SET deleted_at=?, updated_at=? WHERE id=?", (now(), now(), record_id))
@@ -2553,6 +2592,21 @@ def dispatch(method, path, body):
     parts = [part for part in path.split("/") if part]
     if parts == ["api", "health"] and method == "GET":
         return {"ok": True}
+    if len(parts) == 3 and parts[0] == "api" and parts[1] in ("daily", "safety", "progress", "record-images"):
+        if parts[1] == "daily":
+            import daily_board as handler
+        elif parts[1] == "progress":
+            import progress_report as handler
+        elif parts[1] == "record-images":
+            import record_images as handler
+        else:
+            import backup_health as handler
+        with LOCK, closing(connect()) as connection, connection:
+            return handler.route(connection, method, parts[2], body)
+    if len(parts) == 3 and parts[:2] in (["api", "field"], ["api", "bench"]):
+        with LOCK, closing(connect()) as connection, connection:
+            handler = field_service if parts[1] == "field" else bench_tools
+            return handler.route(connection, method, parts[2], body)
     if parts == ["api", "dashboard"] and method in {"GET", "PUT"}:
         with LOCK, closing(connect()) as connection, connection:
             choices = workspace_service.dashboard_options(connection, (body or {}) if method == "PUT" else None)
@@ -2565,8 +2619,9 @@ def dispatch(method, path, body):
     if parts == ["api", "bootstrap"] and method == "GET":
         with LOCK, closing(connect()) as connection:
             return {
-                "reagents": [public_reagent(item) for item in rows(connection, "SELECT * FROM reagents WHERE COALESCE(deleted_at, '')='' ORDER BY id DESC")],
+                "reagents": ledger_quick.visible_reagents(connection),
                 "projects": project_list(connection),
+                "toolbar": bench_tools.toolbar(connection),
                 "options": options_store.load_options(),
                 "reagent_schema": reagent_schema.CATEGORY_FIELDS,
                 "reagent_status": list(REAGENT_STATUS),
@@ -2638,11 +2693,23 @@ def dispatch(method, path, body):
             if result["committed"]:
                 connection.commit()
             return result
+    if len(parts) == 4 and parts[:2] == ["api", "reagents"] and parts[3] in ledger_quick.MUTATIONS | {"favorite"}:
+        with LOCK, closing(connect()) as connection, connection:
+            reagent_id = int(parts[2])
+            if parts[3] == "quick-use" and method == "GET":
+                return ledger_quick.context(connection, reagent_id)
+            connection.execute("BEGIN IMMEDIATE")
+            if parts[3] == "favorite" and method == "PUT":
+                return ledger_quick.favorite(connection, reagent_id, body)
+            if parts[3] in ledger_quick.MUTATIONS and method == "POST":
+                return ledger_quick.mutate(connection, reagent_id, parts[3], body)
+            raise ValueError("试剂操作无效")
     if len(parts) == 4 and parts[:2] == ["api", "reagents"] and parts[3] == "bottles" and method == "GET":
         with LOCK, connect() as connection:
             return bottle_ledger.list_bottles(connection, int(parts[2]))
     if len(parts) == 4 and parts[:2] == ["api", "reagents"] and parts[3] == "bottles" and method == "POST":
         with LOCK, connect() as connection:
+            ledger_quick.guard_bottle(connection, int(parts[2]), body or {})
             created = bottle_ledger.add_bottle(connection, int(parts[2]), body or {})
             connection.commit()
             return created
@@ -2665,7 +2732,9 @@ def dispatch(method, path, body):
             if method == "DELETE":
                 soft_delete_reagent(connection, reagent_id)
             else:
-                write_reagent(connection, reagent_fields(body), reagent_id)
+                fields = reagent_fields(body)
+                ledger_quick.guard_edit(connection, reagent_id, body, fields)
+                write_reagent(connection, fields, reagent_id)
             connection.commit()
             return {"ok": True}
     if parts == ["api", "projects"] and method == "POST":
@@ -2769,13 +2838,8 @@ def dispatch(method, path, body):
     if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "sample-template" and method == "GET":
         return {"filename": "样本模板.csv", "csv": storage_service.sample_template()}
     if len(parts) == 4 and parts[:2] == ["api", "projects"] and parts[3] == "sample-import" and method == "POST":
-        with LOCK, connect() as connection:
-            result = storage_service.import_samples(
-                connection, int(parts[2]), (body or {}).get("csv") or "",
-                (body or {}).get("box_id") or None, (body or {}).get("box_start") or "", bool((body or {}).get("preview")),
-            )
-            connection.commit()
-            return result
+        with LOCK, closing(connect()) as connection, connection:
+            return storage_service.import_samples(connection, int(parts[2]), body)
     if parts == ["api", "sops"] and method == "GET":
         with LOCK, closing(connect()) as connection:
             return sop_service.list_sops(connection, "")
@@ -2902,6 +2966,9 @@ def dispatch(method, path, body):
             saved = save_record(connection, int(parts[2]), body)
             connection.commit()
             return saved
+    if len(parts) == 4 and parts[:2] == ["api", "records"] and parts[3] == "draft" and method in {"GET", "PUT"}:
+        with LOCK, closing(connect()) as connection, connection:
+            return record_drafts.access(connection, int(parts[2]), (body or {}) if method == "PUT" else None)
     if len(parts) == 3 and parts[:2] == ["api", "records"] and method == "PUT":
         with LOCK, connect() as connection:
             current = one(connection, "SELECT project_id FROM records WHERE id=?", (int(parts[2]),))
@@ -2941,6 +3008,7 @@ def dispatch(method, path, body):
             return {"plan": plan}
     if len(parts) == 4 and parts[:2] == ["api", "workflows"] and parts[3] == "plate" and method == "POST":
         with LOCK, connect() as connection:
+            bench_tools.consume_plate(connection, int(parts[2]), (body or {}).get("plate_draft_token"), body)
             result = save_plate(connection, int(parts[2]), body)
             connection.commit()
             return result
@@ -2966,6 +3034,11 @@ def dispatch(method, path, body):
     if len(parts) == 4 and parts[:2] == ["api", "workflows"] and parts[3] == "analyze" and method == "POST":
         with LOCK, connect() as connection:
             return analyze_workflow(connection, int(parts[2]), body)
+    if parts == ["api", "qpcr", "inspect"] and method == "POST":
+        return qpcr_import.inspect_file(body)
+    if len(parts) == 4 and parts[:2] == ["api", "workflows"] and parts[3] == "analysis-draft" and method in {"GET", "PUT"}:
+        with LOCK, closing(connect()) as connection, connection:
+            return qpcr_import.access(connection, int(parts[2]), body if method == "PUT" else None)
     if len(parts) == 4 and parts[:2] == ["api", "workflows"] and parts[3] == "analysis" and method == "POST":
         with LOCK, connect() as connection:
             if body.get("save"):
@@ -2990,6 +3063,15 @@ def dispatch(method, path, body):
             if method == "PUT":
                 return workspace_service.save_draft(connection, workflow_id, body or {})
             return workspace_service.get_draft(connection, workflow_id)
+    if parts[:3] == ["api", "assays", "templates"]:
+        with LOCK, closing(connect()) as connection, connection:
+            if len(parts) == 4 and method == "GET":
+                return assay_templates.list_templates(connection, parts[3])
+            if len(parts) == 4 and method == "POST":
+                return assay_templates.create(connection, parts[3], body)
+            if len(parts) == 5 and method == "DELETE":
+                return assay_templates.remove(connection, parts[3], parts[4])
+        raise ValueError("不支持的排布模板操作")
     if parts == ["api", "assays", "parse-table"] and method == "POST":
         return assay_service.parse_signal_table(assay_service.grid_from_body(body or {}))
     if parts == ["api", "assays", "elisa"] and method == "POST":
@@ -3091,7 +3173,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _body(self):
         length = int(self.headers.get("Content-Length") or 0)
-        if length > 16_000_000:
+        if not 0 <= length <= 16_000_000:
             raise ValueError("文件太大")
         raw = self.rfile.read(length) if length else b""
         if not raw:
@@ -3101,7 +3183,7 @@ class Handler(BaseHTTPRequestHandler):
     def _api(self, method):
         try:
             path = "/" + "/".join(part for part in urlparse(self.path).path.split("/") if part)
-            if path in {"/api/export-settings", "/api/export-pdf", "/api/update-check", "/api/update-settings"} or path.endswith("/export-analysis"):
+            if path.startswith("/api/"):
                 port = self.server.server_port
                 host = self.headers.get("Host", "")
                 origin = self.headers.get("Origin")
@@ -3131,6 +3213,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _static(self, path):
         rel = path.lstrip("/") or "index.html"
+        if rel == "mobile/":
+            rel += "index.html"
         target = (STATIC / rel).resolve()
         root = STATIC.resolve()
         if root != target and root not in target.parents:
@@ -3142,7 +3226,8 @@ class Handler(BaseHTTPRequestHandler):
         data = target.read_bytes()
         if rel == "index.html" and initial_theme() == "graphite-dark":
             data = data.replace(b'data-theme="graphite"', b'data-theme="graphite-dark"', 1)
-        mime = {".html": "text/html", ".css": "text/css", ".js": "text/javascript"}.get(target.suffix) \
+        mime = {".html": "text/html", ".css": "text/css", ".js": "text/javascript",
+                ".webmanifest": "application/manifest+json"}.get(target.suffix) \
             or mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         self.send_response(200)
         self.send_header("Content-Type", f"{mime}; charset=utf-8")

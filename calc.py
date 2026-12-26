@@ -369,7 +369,24 @@ def _cell_text(cell, shared):
     return ""
 
 
-def _xlsx_rows(blob, max_row=400, max_col=40):
+def check_xlsx(blob):
+    """Bound package expansion before an import reads worksheet XML."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(blob)) as book:
+            parts = book.infolist()
+            if not any(p.filename.casefold() == "xl/workbook.xml" for p in parts):
+                raise ValueError("缺少 Excel 工作簿，请另存为 XLSX 或 CSV")
+            xml_size = sum(p.file_size for p in parts if p.filename.lower().endswith((".xml", ".rels")))
+            if len(parts) > 4096 or xml_size > 64_000_000 or sum(p.file_size for p in parts) > 128_000_000:
+                raise ValueError("工作簿过大，请单独导出需要的工作表或另存为 CSV")
+            if any(p.flag_bits & 1 for p in parts):
+                raise ValueError("无法读取加密工作簿，请另存为未加密的 XLSX 或 CSV")
+    except (zipfile.BadZipFile, EOFError) as exc:
+        raise ValueError("无法读取工作簿，请重新导出或另存为 CSV") from exc
+
+
+def _xlsx_rows(blob, max_row=400, max_col=40, *, strict_bounds=False, first_sheet_only=False,
+               reject_formulas=False):
     with zipfile.ZipFile(io.BytesIO(blob)) as book:
         # Instrument exporters can lowercase the package part names.
         names = set(book.namelist())
@@ -393,12 +410,14 @@ def _xlsx_rows(blob, max_row=400, max_col=40):
                 target = "xl/" + target
             sheets.append((sheet.attrib["name"], target))
         tables = []
-        for name, target in sheets:
+        for name, target in (sheets[:1] if first_sheet_only else sheets):
             try:
                 root = ET.fromstring(book.read(part(target)))
                 grid = {}
                 for cell in root.findall(".//m:c", NS):
                     ref = cell.attrib.get("r", "")
+                    if reject_formulas and (cell.find("m:f", NS) is not None or cell.attrib.get("t") == "e"):
+                        raise ValueError(f"{name}!{ref or '?'} 含公式或错误值，请核对后复制为值再导入")
                     if not ref:
                         continue
                     letters = "".join(ch for ch in ref if ch.isalpha())
@@ -410,6 +429,8 @@ def _xlsx_rows(blob, max_row=400, max_col=40):
                         col = col * 26 + ord(ch) - 64
                     row = int(numbers)
                     if row > max_row or col > max_col:
+                        if strict_bounds and (_cell_text(cell, shared).strip() or cell.find("m:f", NS) is not None):
+                            raise ValueError(f"{name} 的 {ref} 超过 {max_row} 行 × {max_col} 列，请拆分后导入")
                         continue
                     grid.setdefault(row, {})[col] = _cell_text(cell, shared).strip()
                 rows = []
@@ -464,10 +485,19 @@ def parse_cq_value(text):
 def _header_map(row):
     found = {}
     for index, name in enumerate(row):
-        key = re.sub(r"\s+", " ", str(name).strip().lower())
-        if key in {"ct", "cq value", "ct value", "c(t)", "c(q)"}:
+        key = re.sub(r"[\s_]+", " ", str(name).strip().lower())
+        if key in {"ct", "cq value", "ct value", "c(t)", "c(q)", "ct值", "cq值", "ct 值", "cq 值"}:
             key = "cq"
+        elif key in {"well position", "well location", "well id", "孔位", "孔号"}:
+            key = "well position"
+        elif key in {"样本", "样本名", "样本名称"}:
+            key = "sample name"
+        elif key in {"靶标", "靶基因", "基因名称"}:
+            key = "target name"
         found.setdefault(key, index)
+    # Some instruments export a serial number in Well alongside A1 in Well Position.
+    if "well position" in found:
+        found.setdefault("well", found["well position"])
     return found
 
 
@@ -482,20 +512,29 @@ def extract_cq(rows):
             break
     if header is None:
         raise ValueError("没有找到 Well 和 Cq 列。请使用仪器导出的 Cq 表，或两列表头为 Well、Cq 的文件。")
+    if "well position" in header:
+        position = header["well position"]
+        if any(len(row) > position and parse_well(row[position]) for row in rows[header_at + 1:]):
+            header["well"] = position
 
     sample_index = None
     for key in ("sample", "sample name", "biological set name"):
         if key in header:
             sample_index = header[key]
             break
+    target_index = next((header[key] for key in ("target name", "target", "gene") if key in header), None)
     points = {}
     duplicates = []
+    unsupported = []
     skipped = 0
     for row in rows[header_at + 1:]:
         if header["well"] >= len(row):
             continue
         parsed = parse_well(row[header["well"]])
         if not parsed:
+            token = str(row[header["well"]]).strip().upper().replace(" ", "")
+            if re.fullmatch(r"[A-Z]\d{1,3}", token) and len(unsupported) < 5:
+                unsupported.append(token)
             if any(str(cell).strip() for cell in row):
                 skipped += 1
             continue
@@ -503,6 +542,7 @@ def extract_cq(rows):
         hint = ""
         if sample_index is not None and sample_index < len(row):
             hint = row[sample_index].strip()
+        target = row[target_index].strip() if target_index is not None and target_index < len(row) else ""
         if parsed in points:
             duplicates.append(f"{parsed[0]}{parsed[1]}")
         points[parsed] = {
@@ -512,42 +552,58 @@ def extract_cq(rows):
             "cq_raw": str(cq_text).strip(),
             "raw_well": str(row[header["well"]]).strip(),
             "sample_hint": hint,
+            "target_hint": target,
         }
     if not points:
         raise ValueError("找到了 Well 和 Cq 列，但没有有效孔位（A01–H12）")
     return {
         "points": list(points.values()),
         "duplicate_wells": duplicates,
+        "unsupported_wells": unsupported,
         "skipped_rows": skipped,
     }
 
 
-def parse_cq_file(filename, blob):
+def parse_cq_tables(filename, blob, *, first_only=False):
+    """Return every Cq table in workbook order, skipping summary and setup sheets."""
     name = (filename or "").lower()
     if name.endswith(".xlsx"):
         try:
-            tables = _xlsx_rows(blob)
+            tables = (_xlsx_rows(blob) if first_only else
+                      _xlsx_rows(blob, max_row=2048, max_col=128, strict_bounds=True))
         except (zipfile.BadZipFile, KeyError, ET.ParseError) as exc:
             raise ValueError("无法读取这个 .xlsx 文件。请用 Excel 另存为 .xlsx 或 CSV 后再导入。") from exc
         errors = []
+        found = []
         for table in tables:
             try:
                 if "error" in table:
                     raise ValueError(table["error"])
                 parsed = extract_cq(table["rows"])
                 parsed["sheet"] = table["sheet"]
-                return parsed
+                found.append(parsed)
+                if first_only:
+                    break
             except ValueError as exc:
                 errors.append(f"{table['sheet']}: {exc}")
+                has_header = any({"well", "cq"} <= _header_map(row).keys() for row in table.get("rows", [])[:40])
+                if not first_only and ("error" in table or has_header):
+                    found.append({"sheet": table["sheet"], "error": str(exc)})
+        if found:
+            return found
         raise ValueError("；".join(errors) or "Excel 里没有可用的 Cq 表")
     text = _decode_text(blob)
     errors = []
     for delimiter in (",", "\t", ";"):
         try:
-            return extract_cq(list(csv.reader(io.StringIO(text), delimiter=delimiter)))
+            return [extract_cq(list(csv.reader(io.StringIO(text), delimiter=delimiter)))]
         except (csv.Error, ValueError) as exc:
             errors.append(exc)
     raise ValueError(str(errors[0]))
+
+
+def parse_cq_file(filename, blob):
+    return parse_cq_tables(filename, blob, first_only=True)[0]
 
 
 def align_results(wells, points):

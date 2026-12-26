@@ -1,0 +1,98 @@
+/* 纸面由 tube_labels.js 与离线稿共用。这里仅控制预览窗口。 */
+@media screen {
+  body:has(> #lb-tube-dialog[open]) {overflow:hidden}
+  #lb-tube-dialog {
+    position:fixed; inset:0; margin:auto; padding:0; border:0;
+    width:min(990px, calc(100vw - 40px)); height:min(712px, calc(100dvh - 44px));
+    max-width:none; max-height:none; overflow:hidden; border-radius:var(--r-lg);
+    background:var(--bg-surface); color:var(--ink); font:14px/1.5 var(--font-sans);
+    font-variant-numeric:tabular-nums;
+    box-shadow:0 22px 78px #0b0c1140, inset 0 0 0 1px var(--line);
+  }
+  #lb-tube-dialog[open] {display:flex; flex-direction:column}
+  #lb-tube-dialog::backdrop {background:#12131761; backdrop-filter:blur(5px)}
+  #lb-tube-dialog :is(.tl-head,.tl-foot,.tl-sub,.tl-bar,.tl-notice) {display:flex; align-items:center; gap:10px}
+  #lb-tube-dialog :is(.tl-head,.tl-foot) {padding:14px 22px; flex:none}
+  #lb-tube-dialog .tl-head {border-bottom:1px solid var(--line)}
+  #lb-tube-dialog h2 {margin:0; font:650 18px/1.4 var(--font-sans)}
+  #lb-tube-dialog :is(.tl-head,.tl-foot,.tl-sub,.tl-bar) span {color:var(--muted); font-size:12px}
+  #lb-tube-dialog .tl-head .icon-close {margin-left:auto; background:var(--accent-soft); border:none; color:var(--ink-2)}
+  #lb-tube-dialog .tl-work {flex:1; display:grid; grid-template-columns:304px minmax(0,1fr); min-height:0}
+  #lb-tube-dialog .tl-settings {overflow:auto; padding:20px 22px; overscroll-behavior:contain}
+  #lb-tube-dialog .tl-sub {justify-content:space-between; margin:0 0 10px}
+  #lb-tube-dialog .tl-sub:not(:first-child) {border-top:1px solid var(--line); padding-top:14px; margin-top:17px}
+  #lb-tube-dialog strong {font-weight:650}
+  #lb-tube-dialog :is(.tl-nums,.tl-fields) {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px 12px}
+  #lb-tube-dialog .tl-nums {margin-top:9px}
+  #lb-tube-dialog .tl-three {grid-template-columns:repeat(3,minmax(0,1fr))}
+  #lb-tube-dialog label {min-width:0; color:var(--ink-2)}
+  #lb-tube-dialog :is(input[type=number],select) {
+    width:100%; padding:6px 9px; min-height:34px; border:1px solid var(--line-strong);
+    background:var(--bg-surface); color:var(--ink); font-size:14px; border-radius:8px;
+  }
+  #lb-tube-dialog input:invalid {border-color:var(--danger-fg)}
+  #lb-tube-dialog .tl-fields label {flex-direction:row; align-items:center; gap:8px; cursor:pointer; font-size:13px; min-height:24px}
+  #lb-tube-dialog input[type=checkbox] {accent-color:var(--rose); margin:0; cursor:pointer}
+  #lb-tube-dialog .tl-settings p {font-size:12px; color:var(--muted); margin:14px 0 0; line-height:1.65}
+  #lb-tube-dialog .tl-preview {
+    display:grid; grid-template-rows:auto minmax(100px, .88fr) auto minmax(110px, 1fr);
+    min-height:0; padding:12px 25px 20px; background:var(--bg-canvas);
+    border-left:1px solid var(--line); overflow:auto; overscroll-behavior:contain;
+  }
+  #lb-tube-dialog .tl-bar {padding:3px 0 11px; gap:8px}
+  #lb-tube-dialog .tl-bar button {
+    background:var(--bg-surface); border:1px solid var(--line); border-radius:50%;
+    color:var(--ink); width:30px; height:30px; font:21px/1 Arial,sans-serif; padding:0 0 2px;
+  }
+  #lb-tube-dialog .tl-bar button:first-of-type {margin-left:auto}
+  #lb-tube-dialog .tl-bar button:hover:enabled {background:var(--accent); color:var(--on-accent)}
+  #lb-tube-dialog .tl-bar button + span {min-width:50px; text-align:center; color:var(--ink-2); font-size:13px}
+  #lb-tube-dialog button:disabled {opacity:.42; cursor:default}
+  #lb-tube-dialog .tl-stage {min-height:0; padding:6px 0 22px; display:flex; align-items:center; justify-content:center}
+  #lb-tube-dialog .tl-stage svg {
+    display:block; max-width:95%; max-height:100%; background:white; border-radius:6px;
+    box-shadow:0 9px 20px #17181d14, 0 1px 3px #15161b12;
+  }
+  #lb-tube-dialog .tl-sheet {
+    min-height:0; overflow:auto; overscroll-behavior:contain; background:white;
+    border-radius:3px; box-shadow:0 3px 12px #17181d0c;
+  }
+  #lb-tube-dialog .tl-sheet svg {display:block; width:100%; height:auto}
+  #lb-tube-dialog [data-tl-index] {cursor:pointer}
+  #lb-tube-dialog [data-tl-index]:hover rect {stroke:var(--rose); stroke-width:5}
+  #lb-tube-dialog .tl-notice {
+    flex:none; background:var(--info-bg); color:var(--info-fg);
+    padding:9px 22px; font-size:13px; justify-content:space-between;
+  }
+  #lb-tube-dialog [data-tl-kind=warn] {color:var(--warn-fg); background:var(--warn-bg)}
+  #lb-tube-dialog [data-tl-kind=error] {color:var(--danger-fg); background:var(--danger-bg)}
+  #lb-tube-dialog .tl-notice button {
+    border:0; background:none; padding:2px 0; color:inherit; text-decoration:underline; flex:none;
+  }
+  #lb-tube-dialog .tl-foot {border-top:1px solid var(--line)}
+  #lb-tube-dialog .tl-foot span {margin-right:auto}
+  #lb-tube-dialog .tl-foot button {flex:none; display:inline-flex; gap:5px; align-items:center; border-color:var(--line-strong)}
+  #lb-tube-dialog .tl-foot .btn {padding-inline:22px; color:var(--on-accent); background:var(--accent)}
+  #lb-tube-dialog .tl-foot .btn:hover:enabled {background:var(--accent-hover)}
+  #lb-tube-dialog .tl-foot .btn-ghost:hover:enabled {background:var(--accent-soft)}
+}
+@media screen and (max-width:790px) {
+  #lb-tube-dialog {width:calc(100vw - 18px); height:calc(100dvh - 18px); border-radius:16px}
+  #lb-tube-dialog .tl-work {grid-template-columns:265px minmax(0,1fr)}
+  #lb-tube-dialog .tl-preview {padding:10px 14px 14px}
+  #lb-tube-dialog .tl-settings {padding:16px 14px}
+  #lb-tube-dialog .tl-bar {gap:5px}
+  #lb-tube-dialog .tl-bar [data-tl-grid] {font-size:11px}
+  #lb-tube-dialog :is(.tl-foot,.tl-head,.tl-notice) {padding:10px 14px}
+}
+@media screen and (max-width:665px) {
+  #lb-tube-dialog .tl-work {display:flex; flex-direction:column; overflow:auto; overscroll-behavior:contain}
+  #lb-tube-dialog .tl-preview {order:-1; flex:none; height:clamp(350px,55dvh,480px); border-left:0}
+  #lb-tube-dialog .tl-settings {flex:none; overflow:visible}
+  #lb-tube-dialog .tl-foot {flex-wrap:wrap; justify-content:end; gap:6px}
+  #lb-tube-dialog .tl-foot span {width:100%}
+  #lb-tube-dialog .tl-notice {font-size:12px}
+  #lb-tube-dialog .tl-nums input {font-size:16px}
+  #lb-tube-dialog .tl-fields label {min-height:32px}
+  #lb-tube-dialog .tl-bar [data-tl-grid] {max-width:95px}
+}

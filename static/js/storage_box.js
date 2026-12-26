@@ -20,8 +20,9 @@
       const boxes = await bridge().api("GET", "/api/boxes");
       if (!current()) return;
       state.boxes = boxes;
-      const head = `<div class="page-head"><h1>冻存盒位置</h1>
-        <button type="button" class="btn" data-act="new-box">${icon("plus")} 新建冻存盒</button></div>`;
+      const head = `<div class="page-head"><h1>冻存盒位置</h1><div class="row">
+        <button type="button" class="btn-secondary" data-quick="pick">${icon("pin")} 批量找管</button>
+        <button type="button" class="btn" data-act="new-box">${icon("plus")} 新建冻存盒</button></div></div>`;
       if (!boxes.length) {
         bridge().main().innerHTML = head + `<section class="card resource-empty">${icon("box",30)}
           <h2>还没有冻存盒</h2><p class="help">先建立冻存盒，再选一个空位放入样本批次。</p></section>`;
@@ -213,6 +214,7 @@
       <div class="row">${lot.project_in_trash ? "" : `<button type="button" class="btn-secondary small" data-act="lot-origin" data-project="${lot.project_id}" data-id="${lot.id}">查看样本</button>`}
       <button type="button" class="btn-secondary small" data-act="move-box-lot" data-id="${lot.id}">移动孔位</button>
       <button type="button" class="btn-ghost small" data-act="box-labels" data-id="${lot.id}">预览标签</button>
+      ${lot.project_in_trash ? "" : `<button type="button" class="btn-ghost small" data-lot-qr="${lot.id}">二维码标签</button>`}
       <button type="button" class="btn-ghost small" data-act="box-undo" data-id="${lot.id}">${icon("rotate",14)} 撤销移位</button>
       <button type="button" class="btn-ghost small" data-act="clear-box-lot" data-id="${lot.id}">移出</button></div>`;
   }
@@ -258,22 +260,9 @@
   }
 
   async function importFile(file, boxId) {
-    const projectId = bridge().state.project?.project?.id;
-    if (!projectId) throw new Error("先打开项目");
-    const input={csv:await file.text(),box_id:boxId || null,box_start:document.getElementById("sample-import-start")?.value || ""};
-    const url=`/api/projects/${projectId}/sample-import`;
-    const preview=await bridge().api("POST",url,{...input,preview:true});
-    if (!preview.count) throw new Error("文件内没有可入库的批次");
-    const place=preview.placement;
-    if (bridge().state.project?.project?.id !== projectId) return;
-    if (!await root.LabDialogs.ask({
-      title: "确认批量入库？", message: `将从「${file.name}」导入 ${preview.count} 条批次记录。`,
-      details: place ? `${place.name} · ${place.positions.join("、")}` : "",
-      accept: "入库", icon: "box"
-    })) return;
-    const result = await bridge().api("POST",url,input);
-    await bridge().openProject(projectId, "samples");
-    bridge().toast(`已入库 ${result.count} 条${result.placed?.length ? "，并写入冻存盒" : ""}`);
+    const slot = document.getElementById("sample-import-slot");
+    if (!slot || !bridge().state.project) throw new Error("先在项目中打开样本清单");
+    return root.LabSampleImport.importFile(slot, file, boxId);
   }
 
   function fillBoxSelect(id, boxes) {
@@ -287,21 +276,11 @@
   function mount() {
     const slot = document.getElementById("sample-import-slot");
     if (!slot || !bridge().state.project) return;
-    slot.innerHTML = `<h2>样本清单</h2><p class="help">下载模板后填写编号、分组短码、材料短码和量。可以选择冻存盒，从空位连续排入。</p>
-      <div class="row"><button type="button" class="btn-secondary" data-act="sample-template">下载样本模板</button>
-      <label class="btn-secondary">导入 CSV<input id="sample-import-file" type="file" accept=".csv,.txt" hidden></label>
-      <label>放入冻存盒<select id="sample-import-box"><option value="">不放</option></select></label>
-      <label>起始孔位<input id="sample-import-start" placeholder="留空从第一处空位开始"></label></div>`;
-    bridge().api("GET", "/api/boxes").then((boxes) => {
-      fillBoxSelect("sample-import-box", boxes);
-      fillBoxSelect("batch-box", boxes);
-    }).catch((error) => { if (slot.isConnected) bridge().toast(error.message, true); });
-    document.getElementById("sample-import-file")?.addEventListener("change", (event) => {
-      const file = event.target.files?.[0];
-      if (!file) return;
-      const boxId = document.getElementById("sample-import-box")?.value;
-      importFile(file, boxId).catch((error) => bridge().toast(error.message, true));
+    const boxes = bridge().api("GET", "/api/boxes").then(rows => {
+      if (slot.isConnected) fillBoxSelect("batch-box", rows);
+      return rows;
     });
+    root.LabSampleImport.mount(slot, boxes);
   }
 
   async function searchLots() {
@@ -360,6 +339,15 @@
     state.labelPreview = payload.html;
   }
 
+  document.addEventListener("click", e => {
+    const el = e.target.closest("[data-lot-qr]");
+    if (!el) return;
+    const r = state.lots[Number(el.dataset.lotQr)];
+    if (!r || r.project_in_trash) return;
+    root.LabTubeLabels.open([{id:r.id,project_id:r.project_id,code:r.lot_code,sample:r.sample_code,
+      material:r.material_name,pos:r.box_pos,box:state.boxes.find(b=>b.id===r.box_id)?.name,
+      location:r.location,status:r.status}]);
+  });
   root.LabBoxes = {
     render,
     open(id, lotId) { state.selected = Number(lotId) || null; return renderBox(Number(id)); },

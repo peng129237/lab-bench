@@ -84,12 +84,13 @@
       </div>
       <div class="row">
         <button type="button" class="btn-secondary small" data-act="edit-sop" data-id="${item.id}">编辑</button>
+        <button type="button" class="btn-secondary small" data-pair-sop="${item.id}">${icon("phone",14)} 带到手机</button>
         <button type="button" class="btn-ghost small" data-act="copy-sop" data-id="${item.id}">${icon("copy",14)} 复制新版本</button>
       </div></div>
       <div class="sop-content">
       ${item.change_note ? `<p class="help">版本说明　${esc(item.change_note)}</p>` : ""}
       ${section("目的",item.objective)}${section("方案",item.protocol)}
-      ${steps.length ? `<section><h3>操作步骤</h3><ol>${steps.map(step => `<li>${esc(step.text)}</li>`).join("")}</ol></section>` : ""}
+      ${steps.length ? `<section><h3>操作步骤</h3><ol>${steps.map(step => `<li><span data-sop-label>${esc(step.text)}</span> ${item.status === "在用" ? root.LabRecordEditor.timerButton(step.text) : ""}</li>`).join("")}</ol></section>` : ""}
       ${reagents.length ? `<section><h3>默认试剂</h3>${reagents.map(entry => {
         const reagent=bridge().state.reagents.find((r) => r.id === Number(entry.reagent_id));
         return `<div class="row"><span>${esc(reagent?.name || "已移除试剂")}</span><span class="mono">${esc(entry.amount)} ${esc(entry.unit)}</span>
@@ -125,7 +126,8 @@
     </div>`;
   }
   function form(item) {
-    const steps = (item?.steps || [{ text: "", done: false }]).map((step) => `<div class="row option-row"><input data-sop-step value="${esc(step.text || "")}"><button type="button" class="btn-ghost small" data-act="remove-option">移除</button></div>`).join("");
+    const stepRow = text => `<div class="row option-row"><input data-sop-step aria-label="操作步骤" value="${esc(text || "")}"><button type="button" class="btn-ghost small" data-act="remove-option">移除</button></div>`;
+    const steps = (item?.steps || [{ text: "", done: false }]).map(step => stepRow(step.text)).join("");
     const reagents = (item?.default_reagents || []).map((row) => reagentRow(row)).join("");
     bridge().openSheet(`<div class="sheet-head"><div><h2>${item?.id ? "编辑方案" : "新建方案"}</h2></div><button type="button" class="icon-close" data-act="close-sheet" aria-label="关闭">×</button></div>
       <form class="stack" id="sop-form"><input type="hidden" id="sop-id" value="${item?.id || ""}">
@@ -135,12 +137,20 @@
        <label>变更摘要<input id="sop-change" value="${esc(item?.change_note || "")}"></label></div>
       <label>目的<textarea id="sop-objective">${esc(item?.objective || "")}</textarea></label>
       <label>方案<textarea id="sop-protocol">${esc(item?.protocol || "")}</textarea></label>
-      <div><strong>操作步骤</strong><div id="sop-steps">${steps}</div><button type="button" class="btn-ghost small" data-act="add-sop-step">添加步骤</button></div>
+      <div><strong>操作步骤</strong><div id="sop-steps">${steps}</div><button type="button" class="btn-ghost small" data-act="add-sop-step">添加步骤</button>
+        <button type="button" class="btn-secondary small" data-paste-steps>批量粘贴</button></div>
       <div><strong>默认试剂</strong><p class="help">套用这个方案时，会把下面的试剂和用量写进记录。</p><div id="sop-reagents">${reagents}</div>
       <button type="button" class="btn-ghost small" data-act="add-sop-reagent">添加默认试剂</button></div>
       <label>备注<input id="sop-note" value="${esc(item?.params_note || "")}"></label>
       <label>标签<input id="sop-tags" value="${esc(item?.tags || "")}"></label>
       <button type="button" class="btn" data-act="save-sop">保存</button></form>`);
+    root.LabRecordEditor.bindStepPaste(document.getElementById("sop-form"), "[data-sop-step]", lines => {
+      const list = document.getElementById("sop-steps");
+      for (const input of list.querySelectorAll("[data-sop-step]")) {
+        if (!input.value.trim()) input.closest(".option-row").remove();
+      }
+      list.insertAdjacentHTML("beforeend", lines.map(stepRow).join(""));
+    });
   }
 
   async function save() {
@@ -212,7 +222,7 @@
         draft.sopId = chosen.id;
         draft.reapplySop = true;
         const box = document.getElementById("record-steps");
-        if (box) box.innerHTML = draft.steps.map((step, index) => `<div class="added-row" data-step-row><label class="check"><input data-step-done type="checkbox">完成</label><input data-step-text value="${esc(step.text)}"><button type="button" class="btn-ghost small" data-act="remove-step" data-index="${index}">移除</button></div>`).join("");
+        if (box) box.innerHTML = root.LabRecordEditor.stepsHtml(draft.steps);
         if ((chosen.default_reagents || []).length) {
           draft.reagents = chosen.default_reagents.filter((item) => item.reagent_id).map((item) => ({
             reagent_id: Number(item.reagent_id),

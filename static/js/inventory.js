@@ -165,8 +165,15 @@
           <p class="help">${esc(project.title)} · 不改变库存或孔位</p></div>
           <button type="button" class="icon-close" data-act="close-sheet" aria-label="关闭">×</button></div>
           <div class="row"><button type="button" class="btn" id="lot-print">打印</button>
-          <button type="button" class="btn-secondary" id="lot-pdf">导出 PDF</button></div>
+          <button type="button" class="btn-secondary" id="lot-pdf">导出 PDF</button>
+          <button type="button" class="btn-secondary" id="lot-qr-labels">二维码标签</button>
+          <button type="button" class="btn-secondary" id="lot-phone">带到手机</button></div>
           <div class="lot-preview">${html}</div>`);
+        document.getElementById("lot-phone").onclick = () => root.LabField.open({project:project.id,lots:selected.map(r=>r.id)});
+        document.getElementById("lot-qr-labels").onclick = () => root.LabTubeLabels.open(selected.map(r=>({
+          id:r.id,project_id:project.id,code:r.lot_code,sample:r.code,material:r.kind,pos:r.box_pos,
+          box:r.box_name,location:r.location,status:r.status
+        })));
         document.getElementById("lot-print").onclick = () => {
           const target = document.getElementById("print-root");
           target.className = "";

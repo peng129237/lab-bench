@@ -337,70 +337,13 @@ def sample_template():
     return buffer.getvalue()
 
 
-def _sample_rows(text):
-    reader = csv.DictReader(io.StringIO(text or ""))
-    rows = []
-    for raw in reader:
-        mapped = {}
-        for key, value in raw.items():
-            name = SAMPLE_KEYS.get(str(key or "").strip())
-            if name:
-                mapped[name] = str(value or "").strip()
-        if any(mapped.values()):
-            rows.append(mapped)
-    return rows
-
-
 def import_samples(connection, project_id, text, box_id=None, box_start="", preview=False):
-    import server
-    project = server.one(connection, "SELECT id FROM projects WHERE id=?", (project_id,))
-    if not project:
-        raise ValueError("找不到这个实验项目")
-    groups = server.rows(connection, "SELECT * FROM groups WHERE project_id=?", (project_id,))
-    materials = server.rows(connection, "SELECT * FROM material_types WHERE project_id=?", (project_id,))
-    parsed = []
-    errors = []
-    for index, row in enumerate(_sample_rows(text), 1):
-        group = next((item for item in groups if item.get("code") == row.get("group") or item.get("name") == row.get("group")), None)
-        material = next((item for item in materials if str(item.get("code") or "").lower() == str(row.get("material") or "").lower()), None)
-        row_errors = []
-        if not row.get("code"):
-            row_errors.append("没有编号")
-        if not group:
-            row_errors.append("分组不存在")
-        if not material:
-            row_errors.append("材料短码不存在")
-        if row_errors:
-            errors.append({"line": index, "errors": row_errors})
-        else:
-            parsed.append((row, group, material))
-    if errors:
-        raise ValueError("；".join(f"第 {item['line']} 行{'、'.join(item['errors'])}" for item in errors))
-    if preview:
-        placement=preview_placement(connection,int(box_id),len(parsed),box_start) if box_id and parsed else None
-        return {"count":len(parsed),"placement":placement}
-    lot_ids = []
-    for row, group, material in parsed:
-        created = server.stock_in(connection, project_id, {
-            "sample_code": row.get("code"),
-            "group_id": group["id"],
-            "received_date": "",
-            "subject_id": row.get("subject_id") or "",
-            "sex": row.get("sex") or "",
-            "birth_or_age": row.get("birth_or_age") or "",
-            "weight": row.get("weight") or "",
-            "timepoint": row.get("timepoint") or "",
-            "materials": [{
-                "material_type_id": material["id"],
-                "volume": row.get("amount") or 0,
-                "unit": row.get("unit") or "μL",
-            }],
-        })
-        lot_ids.extend(created["lot_ids"])
-    placed = []
-    if box_id and lot_ids:
-        placed = place_lots(connection, int(box_id), lot_ids, box_start)["placed"]
-    return {"count": len(lot_ids), "lot_ids": lot_ids, "placed": placed}
+    """Retain the CSV call signature for local callers as well as the preview/commit API."""
+    import sample_import
+    payload = text if isinstance(text, dict) else {
+        "csv": text, "box_id": box_id, "box_start": box_start, "preview": preview,
+    }
+    return sample_import.handle(connection, project_id, payload)
 
 
 def label_html(connection, lot_ids):

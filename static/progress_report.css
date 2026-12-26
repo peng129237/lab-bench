@@ -1,0 +1,119 @@
+/* The report uses the existing graphite drawer, including its two theme palettes. */
+#sheet-body:has(> #progress-report) {padding:0; overflow:hidden}
+#progress-report {
+  --pr-pad:23px;
+  display:flex; flex-direction:column; height:100%; min-height:0; color:var(--ink);
+  font-size:14px; line-height:1.55; font-variant-numeric:tabular-nums; overflow-wrap:anywhere;
+}
+#progress-report .sheet-head {
+  margin:0; padding:18px var(--pr-pad) 12px; align-items:center; position:static; gap:10px;
+}
+#progress-report .sheet-head h2 {margin:0 auto 0 0; font-size:20px; outline:none}
+#progress-report button {
+  display:inline-flex; align-items:center; justify-content:center; gap:5px; flex:none;
+  white-space:nowrap; font-size:13px; font-weight:550; line-height:1.45;
+}
+#progress-report button:not(.btn,.btn-secondary,.icon-close) {
+  background:none; color:var(--ink-2); padding:7px 10px; min-height:34px; border:0; border-radius:var(--r-sm);
+}
+#progress-report button:not(.btn,.btn-secondary,.icon-close):enabled:hover {
+  background:var(--accent-soft); color:var(--ink);
+}
+#progress-report :is(button,input,textarea,select):focus-visible {
+  outline:2px solid var(--ink); outline-offset:2px;
+}
+#progress-report :is(input,textarea,select) {min-width:0; color:var(--ink)}
+#progress-report :is(button,textarea,select,input) {scroll-margin-block:10px}
+#progress-report .pr-scroll {
+  flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; padding:0 var(--pr-pad) 14px;
+  scrollbar-width:thin; scrollbar-color:var(--line-strong) transparent;
+}
+#progress-report .pr-project {
+  display:flex; align-items:center; flex-direction:row; gap:14px;
+  font-size:14px; color:var(--ink-2); font-weight:550; white-space:nowrap;
+}
+#progress-report select {width:100%; min-height:39px; text-overflow:ellipsis}
+#progress-report .pr-dates {
+  display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-top:13px;
+}
+#progress-report .pr-periods {
+  display:flex; background:var(--accent-soft); padding:3px; border-radius:12px; gap:2px;
+}
+#progress-report .pr-periods button[data-pr] {min-height:32px; padding:5px 14px; border-radius:9px}
+#progress-report .pr-periods button[data-pr][aria-pressed=true] {
+  color:var(--on-accent); background:var(--accent); font-weight:600;
+}
+#progress-report .pr-range {font-size:13px; color:var(--ink-2)}
+#progress-report .pr-range:empty {display:none}
+#progress-report form {
+  margin-top:12px; display:grid; grid-template-columns:1fr 1fr auto; gap:10px; align-items:end;
+}
+#progress-report form label {min-width:0; gap:4px; font-size:13px}
+#progress-report form :is(input,button) {width:100%; min-height:38px}
+#progress-report .pr-group {margin-top:22px}
+#progress-report h3 {
+  display:flex; justify-content:space-between; margin:0; padding:0 0 5px; border-bottom:1px solid var(--line-strong);
+}
+#progress-report h3 button[data-pr=fold] {padding:4px 2px 4px 9px; color:var(--muted); font-weight:450}
+#progress-report h3 button[aria-expanded=true] svg {transform:rotate(90deg)}
+#progress-report :is(h3,footer) label {
+  display:inline-flex; flex-direction:row; align-items:center; gap:10px;
+  color:var(--ink); font-weight:600; font-size:15px; cursor:pointer; min-height:30px;
+}
+#progress-report input[type=checkbox] {margin:0; width:16px; height:16px; cursor:pointer; flex:none}
+#progress-report h3 small {font-size:13px; font-weight:450; color:var(--muted)}
+#progress-report .pr-row {
+  display:flex; align-items:center; gap:6px; border-bottom:1px solid var(--line);
+}
+#progress-report .pr-row label {
+  flex:1; min-width:0; display:flex; align-items:baseline; flex-direction:row; gap:10px;
+  padding:11px 0; cursor:pointer; font-size:14px; font-weight:400;
+}
+#progress-report .pr-row:has(label:hover) {background:var(--accent-soft)}
+#progress-report .pr-row label input {align-self:flex-start; margin-top:3px}
+#progress-report .pr-row time {color:var(--ink-2); flex:none; font-size:13px}
+#progress-report .pr-item {min-width:0; display:grid; gap:3px}
+#progress-report .pr-item strong {font-weight:550; color:var(--ink)}
+#progress-report .pr-meta {display:flex; flex-wrap:wrap; gap:0 12px; color:var(--muted); font-size:12.5px}
+#progress-report .pr-done {color:var(--ok-fg)}
+#progress-report .pr-pending {color:var(--warn-fg)}
+#progress-report .pr-urgent {color:var(--danger-fg); font-weight:550}
+#progress-report .pr-row:has(input:not(:checked)) .pr-item :is(strong,.pr-meta span) {color:var(--muted)}
+#progress-report .pr-row button[data-pr] {padding-inline:7px 1px; font-weight:450; gap:3px; font-size:12.5px}
+#progress-report .pr-row button[data-pr]:hover {text-decoration:underline; text-underline-offset:3px}
+#progress-report .pr-note {font-size:12.5px; color:var(--muted); margin:18px 0 5px}
+#progress-report .pr-info {margin:30px 0 15px; color:var(--ink-2)}
+#progress-report .pr-empty {
+  display:grid; justify-items:center; text-align:center; margin:12vh auto 0; max-width:29em;
+  gap:8px; font-size:13px; color:var(--muted);
+}
+#progress-report .pr-empty strong {font-size:16px; color:var(--ink); margin-top:6px}
+#progress-report textarea {
+  margin-top:20px; width:100%; min-height:220px; height:calc(100% - 174px);
+  padding:15px; font-size:14px; line-height:1.9; resize:vertical;
+}
+#progress-report .pr-notice {
+  margin:0 var(--pr-pad) 10px; padding:10px; color:var(--warn-fg); background:var(--warn-bg);
+  border-radius:var(--r-sm); font-size:13px;
+}
+#progress-report footer {
+  display:flex; align-items:center; gap:9px; padding:14px var(--pr-pad) 18px;
+  background:var(--bg-surface); flex-wrap:wrap; border-top:1px solid var(--line-strong);
+}
+#progress-report footer label {font-size:13px; font-weight:500; white-space:nowrap}
+#progress-report .pr-count {font-size:13px; color:var(--ink-2); margin-right:auto; white-space:nowrap}
+#progress-report footer :is(.btn,.btn-secondary) {min-height:39px; padding-inline:13px}
+#progress-report footer button[data-pr=preview][aria-pressed=true] {background:var(--accent-soft)}
+@media (max-width:620px) {
+  #progress-report {--pr-pad:15px}
+  #progress-report .pr-periods {width:100%}
+  #progress-report .pr-periods button[data-pr] {flex:1; padding-inline:5px}
+  #progress-report form {grid-template-columns:repeat(2,minmax(0,1fr))}
+  #progress-report form button {grid-column:span 2}
+  #progress-report .pr-row label {display:grid; grid-template-columns:auto 1fr; gap:1px 8px}
+  #progress-report .pr-row label input {grid-row:span 2}
+  #progress-report .pr-row button[data-pr] {font-size:12px}
+  #progress-report footer {gap:7px; padding-block:8px 12px}
+  #progress-report footer :is(.btn,.btn-secondary) {flex:1 1 42%}
+  #progress-report footer button[data-pr=preview] {margin-left:auto}
+}

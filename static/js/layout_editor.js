@@ -24,6 +24,41 @@
     return {type,strips:2,transpose:type === "strip8",shape:"round",labels:"address",wells:{}};
   }
 
+  // Templates include only geometry and fixed controls. Do not copy arbitrary
+  // properties from a live layout, even when exporting an older JSON file.
+  function template(source, allowed = Object.keys(presets), omitSamples = true) {
+    if (!source || !allowed.includes(source.type)) throw Error("模板规格不适用");
+    const next = create(source.type);
+    if (next.type === "strip8") {
+      next.strips = Number(source.strips ?? 2);
+      if (!Number.isInteger(next.strips) || next.strips < 1 || next.strips > 12) throw Error("请输入 1 到 12 的整数条数");
+    }
+    next.transpose = source.transpose === true;
+    next.shape = source.shape === "square" ? "square" : "round";
+    next.labels = source.labels === "name" ? "name" : "address";
+    const valid = new Set(coordinates(next));
+    if (!source.wells || typeof source.wells !== "object" || Array.isArray(source.wells)) throw Error("模板缺少有效排布");
+    for (const [position, well] of Object.entries(source.wells)) {
+      if (omitSamples && well?.role === "sample") continue;
+      if (!valid.has(position) || !["standard","blank","marker","qc"].includes(well?.role)) throw Error("无法使用孔位 "+position);
+      next.wells[position] = {role:well.role};
+      if (well.role === "standard") {
+        if (!Number.isFinite(well.concentration) || well.concentration < 0) throw Error("模板标准浓度无效");
+        next.wells[position].concentration = well.concentration;
+      }
+    }
+    return next;
+  }
+
+  function describe(layout) {
+    const wells = Object.entries(layout.wells);
+    const type = presets[layout.type][0] + (layout.type === "strip8" ? ` · ${layout.strips} 条` : "");
+    const lines = wells.map(([id, well]) => `<span>${esc(id)}　${esc(roles[well.role])}${well.role==="standard"?" "+esc(well.concentration):""}</span>`);
+    return `<p>${type} · ${wells.length} 个固定位置</p>${lines.length
+      ? `<div class="template-positions">${lines.join("")}</div>`
+      : '<p class="help">仅保存规格和显示方式。样本位置会留空。</p>'}`;
+  }
+
   function matches(config, text) {
     const signals = new Map(), invalid = [];
     String(text || "").split(/\r?\n/).forEach((line,index) => {
@@ -46,7 +81,7 @@
     };
   }
 
-  function mount(host, config, lots, onChange, allowed, label) {
+  function mount(host, config, lots, onChange, allowed, label, kind, captureExtra) {
     if (!host) return;
     const choices = [...new Set(allowed || ["plate96","strip8","plate24","plate12","plate6"])];
     let selected = coordinates(config)[0], message = "", history = [];
@@ -58,7 +93,7 @@
     const lotOption = (lot,active) => option(lot.id,[lot.lot_code,samples.get(lot.sample_id)?.group_code,lot.location].filter(Boolean).join(" · "),active);
     const compact = lots.length>24;
     const save = () => {
-      history.push(JSON.parse(JSON.stringify(config)));
+      history.push({config:JSON.parse(JSON.stringify(config)), extra:captureExtra?.()});
       if (history.length > 30) history.shift();
     };
     function render(focus) {
@@ -92,7 +127,9 @@
         opt("方向","transpose",option("false","列号在上",String(t))+option("true","字母在上",String(t)))+
         opt("孔形","shape",option("round","圆孔",config.shape)+option("square","圆角孔",config.shape))+
         opt("孔内","labels",option("address","孔号",config.labels)+option("name","内容",config.labels))+
-        button("另存模板","export")+'<label class="btn-secondary small">套用模板<input type="file" accept=".json" hidden data-grid-import></label></div>'+
+        '</div><div class="row template-actions">'+
+        (kind ? button("模板库","library")+button("存为模板","store") : "")+
+        button("导出 JSON","export")+'<label class="btn-secondary small">导入 JSON<input type="file" accept=".json" hidden data-grid-import></label></div>'+
         '<div class="physical-case"><div class="physical-grid '+(config.type==="strip8"?"is-strip ":"")+(t?"transposed":"")+'" data-shape="'+esc(config.shape)+
         '" style="--columns:'+h+'">'+grid.join("")+'</div></div>'+
         '<p class="help">样本（绿） · 标准（蓝） · 质控（黄） · 空白（虚线） <span class="mono">'+esc(message)+'</span></p>'+
@@ -115,10 +152,72 @@
       host.querySelectorAll("[data-grid-role]").forEach((node) => { node.hidden = node.dataset.gridRole !== role; });
     }
 
-    function complete(note) {
+    function complete(note, restore) {
       message = note;
-      onChange(config);
+      onChange(config, restore);
       render('[data-grid="select"][data-pos="'+selected+'"]');
+    }
+
+    const endpoint = "/api/assays/templates/" + kind;
+    async function useTemplate(next, name) {
+      if (!host.isConnected) return;
+      if (Object.keys(config.wells).length && !await root.LabDialogs.ask({
+        title:"替换当前排布？", message:`将套用「${name}」，当前样本位置会被清空。可以撤销。`,
+        accept:"替换", icon:"grid",
+      })) return false;
+      if (!host.isConnected) return;
+      save();
+      Object.assign(config,next);
+      selected = coordinates(next)[0];
+      complete("已套用模板，样本需重新选择");
+    }
+    function storeTemplate(empty=false) {
+      const layout = template(config, choices);
+      root.LabRecordEditor.dialog(empty ? "模板库为空，保存当前排布" : "存为排布模板",
+        `<label>模板名称<input name="name" required maxlength="60" autofocus placeholder="输入便于查找的名称"></label>
+          ${describe(layout)}<p class="help">保存在本机台账，同类实验均可使用。不保存样本、批次、读数或原始文件。</p>`,
+        "保存模板", async box => {
+          if (!host.isConnected) throw Error("已离开这项实验");
+          await root.LabBridge.api("POST", endpoint, {name:box.querySelector("input").value.trim(), layout});
+          root.LabBridge.toast("已存入模板库");
+        });
+    }
+    async function library() {
+      const templates = await root.LabBridge.api("GET", endpoint);
+      if (!host.isConnected) return;
+      if (!templates.length) { storeTemplate(true); return; }
+      const {box, report, accept} = root.LabRecordEditor.dialog("排布模板库",
+        `<label>选择模板<select autofocus>${templates.map(item=>option(item.id,item.name,templates[0].id)).join("")}</select></label>
+          <div class="stack" data-description></div>
+          <div class="row"><p class="help" data-saved-at></p><button type="button" class="right btn-ghost small" data-delete-template>删除模板</button></div>
+          <p class="help">套用后按新排布重新选样。已有孔位读数保留，请在计算前核对。</p>`,
+        "套用模板", () => useTemplate(template(current().layout, choices, false), current().name));
+      const select = box.querySelector("select"), remove = box.querySelector("[data-delete-template]");
+      const current = () => templates.find(item=>item.id===select.value);
+      function show() {
+        const item = current();
+        report("");
+        box.querySelector("[data-description]").innerHTML = describe(template(item.layout, choices, false));
+        box.querySelector("[data-saved-at]").textContent = "保存于 " + item.updated_at;
+      }
+      select.addEventListener("change", show);
+      remove.addEventListener("click", async () => {
+        const item = current();
+        if (!await root.LabDialogs.ask({
+          title:"删除模板？", message:`「${item.name}」将从模板库移除。已套用的实验不受影响。`,
+          accept:"删除模板", destructive:true,
+        })) return;
+        remove.disabled = select.disabled = accept.disabled = true;
+        try {
+          await root.LabBridge.api("DELETE", endpoint + "/" + item.id);
+          if (!box.open) return;
+          select.selectedOptions[0].remove();
+          if (select.options.length) show(); else box.close();
+          root.LabBridge.toast("已删除模板");
+        } catch (error) { report(error.message); }
+        finally { remove.disabled = select.disabled = accept.disabled = false; }
+      });
+      show();
     }
 
     host.addEventListener("change",async (event) => {
@@ -129,33 +228,19 @@
           if (file.size>64000) throw new Error("排布模板过大");
           const contents=JSON.parse(await file.text());
           if (contents.schema!=="labbench-layout-v1" || !choices.includes(contents.type)) throw new Error("模板版本或规格不适用");
-          const next=create(contents.type);
-          next.strips=Math.max(1,Math.min(12,Number(contents.strips)||2));
-          next.transpose=Boolean(contents.transpose);
-          next.shape=contents.shape==="square"?"square":"round";
-          next.labels=contents.labels==="name"?"name":"address";
-          const valid=new Set(coordinates(next));
-          for (const [position,source] of Object.entries(contents.wells||{})) {
-            if (!valid.has(position)||!source||!["blank","qc","standard","marker"].includes(source.role)) throw new Error("无法使用孔位 "+position);
-            if (source.role==="standard" && (!Number.isFinite(source.concentration)||source.concentration<0)) throw new Error("模板标准浓度无效");
-            next.wells[position]=source.role==="standard"?{role:"standard",concentration:source.concentration}:{role:source.role};
-          }
-          if (!host.isConnected) return;
-          if (Object.keys(config.wells).length && !await root.LabDialogs.ask({
-            title: "替换当前排布？", message: `将套用模板「${file.name}」。替换后可以撤销。`,
-            accept: "替换", icon: "grid"
-          })) return;
-          if (!host.isConnected) return;
-          save();
-          Object.assign(config,next);
-          selected=coordinates(next)[0];
-          complete("已套用模板");
+          await useTemplate(template(contents, choices, false), file.name);
         } catch(error) { root.LabBridge.toast(error.message,true); }
+        finally { event.target.value = ""; }
         return;
       }
       const key = event.target.dataset.gridSetting;
       if (!key) return;
       if (key === "role") { updateRole(event.target.value); return; }
+      if (key === "strips" && (!event.target.value || !event.target.checkValidity())) {
+        root.LabBridge.toast("请输入 1 到 12 的整数条数",true);
+        event.target.value = config.strips;
+        return;
+      }
       const next = {...config,[key]:key==="transpose"?event.target.value==="true":event.target.value};
       const valid = new Set(coordinates(next));
       const invalid = Object.keys(config.wells).filter((pos) => !valid.has(pos));
@@ -201,9 +286,12 @@
         } else if (action==="select") {
           selected=node.dataset.pos;
           render('[data-grid="select"][data-pos="'+selected+'"]');
+        } else if (action==="store") {
+          storeTemplate();
+        } else if (action==="library") {
+          await library();
         } else if (action==="export") {
-          const wells=Object.fromEntries(Object.entries(config.wells).filter(([,well])=>well.role!=="sample"));
-          const blob=new Blob([JSON.stringify({schema:"labbench-layout-v1",...config,wells},null,2)],{type:"application/json"});
+          const blob=new Blob([JSON.stringify({schema:"labbench-layout-v1",...template(config,choices)},null,2)],{type:"application/json"});
           const url=URL.createObjectURL(blob),link=document.createElement("a");
           link.href=url;link.download="LabBench-排布模板.json";link.click();
           setTimeout(()=>URL.revokeObjectURL(url),2000);
@@ -211,9 +299,9 @@
         } else if (action==="undo") {
           const previous = history.pop();
           if (!previous) return;
-          Object.assign(config,previous);
+          Object.assign(config,previous.config);
           if (!coordinates(config).includes(selected)) selected=coordinates(config)[0];
-          complete("已撤销");
+          complete("已撤销", previous.extra);
         } else if (action==="lot") {
           const projectId = root.LabBridge.state.project.project.id;
           await root.LabBridge.openSample(projectId,null,config.wells[selected].lot_id);
@@ -258,5 +346,5 @@
     render();
   }
 
-  root.LabLayout = {create,mount,matches,coordinates};
+  root.LabLayout = {create,mount,matches,coordinates,template};
 })(globalThis);

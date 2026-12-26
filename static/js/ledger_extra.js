@@ -34,55 +34,87 @@
   function paint(item) {
     const slot = document.getElementById("bottle-slot");
     if (!slot) return;
+    const form = slot.closest("form");
+    const stock = form.elements.namedItem("stock_qty");
+    const unit = form.elements.namedItem("stock_unit");
+    const expiry = form.elements.namedItem("expiry_date");
+    stock.disabled = unit.disabled = expiry.disabled = false;
+    form.dataset.stockSnapshot = item ? JSON.stringify([item.stock_qty, item.stock_unit, item.status, item.open_date, item.expiry_date]) : "";
     if (!item) {
       slot.innerHTML = `<p class="help">保存这支试剂之后，可以按批号再加瓶子。没加瓶子时，仍按上面的单行库存扣减。</p>`;
       return;
     }
-    slot.innerHTML = `<div class="stack"><h3>瓶子 / 批号</h3><p class="help">加上第一瓶之后，库存改为各在用瓶余量之和，扣减默认先用最早到期的一瓶。</p><div id="bottle-list"><p class="help">正在读取…</p></div>
+    slot.innerHTML = `<div class="stack"><h3>瓶子 / 批号</h3><p class="help" id="bottle-help">按瓶管理后，库存由各在用瓶的余量合计，实验默认先扣最早到期的一瓶。</p><div id="bottle-list"><p class="help">正在读取…</p></div>
       <div class="grid-3">
         <label>批号<input id="bottle-lot"></label>
-        <label>余量<input id="bottle-qty" type="number" min="0" step="any" value="${esc(item.stock_qty ?? "")}"></label>
+        <label>余量<input id="bottle-qty" type="number" min="0" step="any"></label>
         <label>单位<select id="bottle-unit">${(bridge().state.options?.quantity_units || ["μL", "mL", "g", "份"]).map((unit) => `<option ${unit === (item.stock_unit || "μL") ? "selected" : ""}>${esc(unit)}</option>`).join("")}</select></label>
         <label>有效期<input id="bottle-expiry" type="date"></label>
         <label>位置<input id="bottle-location" value="${esc(item.location || "")}"></label>
       </div>
-      <button type="button" class="btn-secondary" data-act="add-bottle">添加新瓶/批</button></div>`;
+      <button type="button" class="btn-secondary" data-act="add-bottle" disabled>添加新瓶/批</button></div>`;
+    const list = slot.querySelector("#bottle-list");
     bridge().api("GET", `/api/reagents/${item.id}/bottles`).then((rows) => {
-      const list = document.getElementById("bottle-list");
-      if (!list) return;
-      list.innerHTML = rows.length ? `<table><thead><tr><th>批号</th><th>余量</th><th>有效期</th><th>状态</th><th></th></tr></thead><tbody>${rows.map((row) => `<tr><td class="mono">${esc(row.lot || "—")}</td><td class="num">${esc(row.qty ?? "—")} ${esc(row.unit || "")}</td><td class="mono">${esc(row.expiry_date || "—")}</td><td>${esc(row.status || "")}</td><td><button type="button" class="btn-ghost small" data-act="delete-bottle" data-id="${row.id}">删除</button></td></tr>`).join("")}</tbody></table>` : `<p class="help">还没有单独的瓶子。</p>`;
-    }).catch((error) => bridge().toast(error.message, true));
+      if (!list.isConnected || bridge().state.reagentId !== item.id) return;
+      stock.disabled = unit.disabled = rows.length > 0;
+      expiry.disabled = rows.some(row => row.expiry_date && !["用完","报废"].includes(row.status));
+      const add = slot.querySelector("[data-act=add-bottle]");
+      add.disabled = false;
+      if (!rows.length && item.stock_qty > 0) {
+        add.textContent = "将现有库存登记为第一瓶";
+        for (const [key, value] of [["qty",item.stock_qty],["lot",item.lot],["expiry",item.expiry_date]]) {
+          const input = slot.querySelector("#bottle-" + key);
+          if (!input.value) input.value = value ?? "";
+        }
+      }
+      list.innerHTML = rows.length ? `<table><thead><tr><th>批号与位置</th><th>余量</th><th>有效期</th><th>状态</th><th></th></tr></thead><tbody>${rows.map((row) => `<tr><td>${esc(row.lot || "—")} · #${row.id}<div class="help">${esc(row.location)}</div></td><td class="num">${esc(root.LabLedgerQuick.number(row.qty))} ${esc(row.unit || "")}</td><td class="mono">${esc(row.expiry_date || "—")}</td><td>${esc(row.status || "")}<div class="help">${row.open_date ? `${esc(row.open_date)} 开封` : ""}</div></td><td><button type="button" class="btn-ghost small" data-act="delete-bottle" data-id="${row.id}">删除</button></td></tr>`).join("")}</tbody></table>` : `<p class="help">还没有分瓶。登记新到货时，使用台账中的「领用 / 到货」可保留原库存。</p>`;
+    }).catch(error => { if (list.isConnected) list.textContent = error.message; });
+  }
+
+  async function refreshBottles(id, form) {
+    await bridge().refreshStockViews();
+    if (!form.isConnected || bridge().state.reagentId !== id) return;
+    const item = bridge().state.reagents.find(entry => entry.id === id);
+    if (!item) return;
+    for (const name of ["stock_qty", "stock_unit", "expiry_date"]) form.elements.namedItem(name).value = item[name] ?? "";
+    paint(item);
   }
 
   async function addBottle() {
     const id = bridge().state.reagentId;
     if (!id) throw new Error("先保存这支试剂");
-    await bridge().api("POST", `/api/reagents/${id}/bottles`, {
+    const form = document.getElementById("reagent-form");
+    const item = bridge().state.reagents.find(entry => entry.id === id);
+    const first = !document.querySelector("#bottle-list tbody");
+    const fields = {
       lot: document.getElementById("bottle-lot").value,
       qty: document.getElementById("bottle-qty").value,
       unit: document.getElementById("bottle-unit").value,
       expiry_date: document.getElementById("bottle-expiry").value,
       location: document.getElementById("bottle-location").value,
-    });
-    await bridge().api("GET", "/api/bootstrap").then((data) => { bridge().state.reagents = data.reagents; });
-    const item = bridge().state.reagents.find((entry) => entry.id === id);
-    paint(item);
-    bridge().renderLedgerRows();
-    bridge().updateNavBadge();
+    };
+    if (first && item.stock_qty > 0) {
+      if (!await root.LabDialogs.ask({
+        title: "将现有库存登记为第一瓶？", accept: "登记第一瓶",
+        message: `${item.name} 的库存将从 ${item.stock_qty} ${item.stock_unit || ""} 改为 ${fields.qty || 0} ${fields.unit}。`,
+        details: "此处直接设置现有库存。要在原有库存上增加一瓶，请取消并使用台账中的「领用 / 到货」。"
+      })) return;
+      Object.assign(fields, {open_date:item.open_date, open_shelf_days:item.open_shelf_days, status:item.status});
+    }
+    await bridge().api("POST", `/api/reagents/${id}/bottles`, {...fields, expected_stock:JSON.parse(form.dataset.stockSnapshot)});
+    await refreshBottles(id, form);
     bridge().toast("已添加瓶子，库存已按各瓶合计");
   }
 
   async function deleteBottle(bottleId) {
+    const form = document.getElementById("reagent-form");
+    const id = bridge().state.reagentId;
     if (!await root.LabDialogs.ask({
       title: "删除这一瓶？", message: "删除后将重新计算这支试剂的合计库存。",
       accept: "删除", destructive: true
     })) return;
     await bridge().api("DELETE", `/api/bottles/${bottleId}`);
-    const data = await bridge().api("GET", "/api/bootstrap");
-    bridge().state.reagents = data.reagents;
-    paint(bridge().state.reagents.find((entry) => entry.id === bridge().state.reagentId));
-    bridge().renderLedgerRows();
-    bridge().updateNavBadge();
+    await refreshBottles(id, form);
     bridge().toast("已删除瓶子");
   }
 

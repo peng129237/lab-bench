@@ -189,6 +189,8 @@ class DesktopDialogs:
 
 def create_desktop_window(url, title=TITLE, *, hidden=False, width=1280, height=860):
     webview.settings["DRAG_REGION_DIRECT_TARGET_ONLY"] = True
+    # Local Blob downloads (templates, handoff packs and CSV) need the WebView save dialog.
+    webview.settings["ALLOW_DOWNLOADS"] = True
     dialogs = DesktopDialogs(url)
     dialogs._window = webview.create_window(
         title, url, width=width, height=height, min_size=MIN_SIZE, js_api=dialogs, hidden=hidden,

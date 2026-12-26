@@ -1,0 +1,3 @@
+# Preserve redistributable QR libraries and licenses exactly as provided upstream.
+static/mobile/vendor/** -text linguist-vendored
+static/mobile/vendor/jsQR-LICENSE.txt whitespace=-blank-at-eof

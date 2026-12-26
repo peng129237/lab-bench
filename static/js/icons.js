@@ -1,6 +1,14 @@
 /* 离线线性图标。统一 24 视口，描边用 currentColor。 */
 (function (root) {
   var paths = {
+    phone: '<rect x="6" y="2" width="12" height="20" rx="3"/><path d="M10 18h4M10 5h4"/>',
+    calendar: '<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18M8 15l2 2 5-4"/>',
+    clock: '<circle cx="12" cy="13" r="8.5"/><path d="M12 8v5l3 2M10 2h4"/>',
+    calculator: '<rect x="4" y="2" width="16" height="20" rx="3"/><path d="M8 7h8M8 12h.1m3.9 0h.1m3.9 0h.1M8 17h.1m3.9 0h.1m3.9 0h.1"/>',
+    scan: '<path d="M3 8V5a2 2 0 0 1 2-2h3m8 0h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m8 0h3a2 2 0 0 0 2-2v-3M4 12h16"/>',
+    pin: '<path d="M19 10c0 4.5-7 12-7 12S5 14.5 5 10a7 7 0 1 1 14 0Z"/><circle cx="12" cy="10" r="2.5"/>',
+    more: '<path d="M5 12h.1m6.9 0h.1m6.9 0h.1" stroke-width="3.5"/>',
+    note: '<path d="M16 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2V9M18 2l4 4-10 10-5 1 1-5Z"/>',
     paw: '<ellipse cx="4" cy="10" rx="1.65" ry="2.3"/><ellipse cx="20" cy="10" rx="1.65" ry="2.3"/><ellipse cx="9" cy="5" rx="1.6" ry="2.4"/><ellipse cx="15" cy="5" rx="1.6" ry="2.4"/><path d="M6 16q6-11 12 0c2 5-2 6-6 4-4 2-8 1-6-4z"/>',
     cell: '<path d="M21 12c0 5-3 9-8 9S3 18 3 13q0-6 5-9c5-3 13 1 13 8Z"/><circle cx="10" cy="11" r="3"/><path d="M16 14v.4M12 17v.4M16 8v.4"/>',
     users: '<circle cx="9" cy="8" r="3.5"/><path d="M2 20v-1a6 5 0 0 1 6-5h2a6 5 0 0 1 6 5v1M16 5a3 3 0 1 1 0 6m1 3q5 0 5 6"/>',
